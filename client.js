@@ -114,6 +114,19 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   box-shadow:0 8px 22px rgba(0,0,0,.5);user-select:none}
 .cfs-node.sel{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong),0 10px 26px rgba(0,0,0,.55)}
 .cfs-node.miss{border-color:#7a5a2a}
+/* 运行中的节点：外框发光 + 顶部进度；完成的节点在下方挂产物缩略图 */
+.cfs-node.running{border-color:var(--cfs-accent-strong);
+  box-shadow:0 0 0 1px var(--cfs-accent-strong),0 0 18px rgba(127,214,162,.45),0 10px 26px rgba(0,0,0,.55)}
+.cfs-nrun{position:absolute;left:0;right:0;top:0;height:3px;border-radius:7px 7px 0 0;
+  background:#1c2724;overflow:hidden;z-index:2}
+.cfs-nrun i{display:block;height:100%;background:var(--cfs-accent-strong);transition:width .35s linear}
+.cfs-nout{position:absolute;right:0;top:calc(100% + 4px);display:flex;gap:4px;flex-wrap:wrap;
+  justify-content:flex-end;max-width:288px;z-index:2}
+.cfs-nout img,.cfs-nout video{width:64px;height:64px;object-fit:cover;border-radius:5px;
+  border:1px solid var(--cfs-border-strong);background:#0b0f0e;display:block;
+  box-shadow:0 4px 14px rgba(0,0,0,.65);cursor:zoom-in;transition:transform .12s ease,border-color .12s ease}
+.cfs-nout img:hover,.cfs-nout video:hover{transform:scale(1.25);transform-origin:right top;
+  border-color:var(--cfs-accent-strong);z-index:3}
 .cfs-head{height:30px;display:flex;align-items:center;gap:6px;padding:0 8px;background:#1c2624;
   border-radius:7px 7px 0 0;cursor:grab;font-size:11px;font-weight:700;letter-spacing:.02em}
 .cfs-head .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -167,7 +180,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 .cfs-tab{padding:4px 10px;font-size:10px;color:var(--cfs-text-dim);background:none;border:1px solid transparent;
   border-radius:5px 5px 0 0;cursor:pointer;font-family:inherit}
 .cfs-tab.on{color:var(--cfs-accent);background:var(--cfs-tab-on-bg);border-color:var(--cfs-border);border-bottom-color:transparent}
-.cfs-body{flex:1;overflow:auto;padding:6px 9px;display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap}
+.cfs-body{flex:1;overflow:auto;padding:6px 9px;display:flex;gap:10px;align-items:flex-start;
+  align-content:flex-start;flex-wrap:wrap}
 .cfs-job{display:flex;gap:8px;align-items:center;padding:3px 8px;background:#111817;
   border:1px solid #1e2725;border-radius:5px;font-size:10px}
 .cfs-job b{color:var(--cfs-accent-strong);font-weight:600}
@@ -384,6 +398,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   display:flex;align-items:center;justify-content:center;padding:16px}
 .cfs-overlay img{max-width:90vw;max-height:84vh;border-radius:var(--cfs-radius-3);
   border:1px solid var(--cfs-border-strong);background:var(--cfs-bg)}
+.cfs-overlay .cfs-pvid{max-width:90vw;max-height:84vh;border-radius:var(--cfs-radius-3);
+  background:#000;border:1px solid var(--cfs-border-strong)}
 /* 图库预览：容器给足宽度，原生 controls 才有得排（86px 格子里进度条会占掉大半）。 */
 .cfs-gvmask{align-items:flex-end;justify-content:center;padding:10px 10px 8vh}
 .cfs-gvbox{display:flex;flex-direction:column;gap:6px;width:min(94vw,1500px);
@@ -540,15 +556,11 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const nodes = {};
     for (const [id, raw] of Object.entries(graph)) {
       if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue;
-      const ui = raw.__ui !== null && typeof raw.__ui === 'object' ? raw.__ui : {};
       nodes[id] = {
         class_type: typeof raw.class_type === 'string' ? raw.class_type : 'unknown',
         inputs: raw.inputs !== null && typeof raw.inputs === 'object' && !Array.isArray(raw.inputs) ? {...raw.inputs} : {},
-        __ui: {
-          ...(Number.isFinite(ui.x) ? {x: ui.x} : {}),
-          ...(Number.isFinite(ui.y) ? {y: ui.y} : {}),
-          ...(Number.isFinite(ui.w) ? {w: ui.w} : {}),
-        },
+        // 故意不复制 __ui：画布坐标动辄跨几千像素，沿用会把整张图缩成一条线（实测 8%）。
+        // 详情预览一律交给 layout() 按依赖深度重新排。
       };
     }
     const links = [];
@@ -795,7 +807,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 
   /* --------------------------- node card --------------------------- */
 
-  function NodeCard({id, node, def, selected, onSelect, onDragStart, onPortDown, onValue, onDisconnect, onRename, onResize}) {
+  function NodeCard({id, node, def, selected, running, progress, outputs, onPreview, onSelect, onDragStart, onPortDown, onValue, onDisconnect, onRename, onResize}) {
     const [editing, setEditing] = useState(false);
     const size = measure(node, def);
     const title = (node.__ui && node.__ui.title) || (def ? id + ' · ' + node.class_type : node.class_type);
@@ -808,20 +820,27 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       rows.push({row, height, value, linked, top: cursor});
       cursor += height;
     }
-    const outputs = size.rows.outputs.map((output, index) => ({output, index, top: cursor + index * ROW}));
+    const outRows = size.rows.outputs.map((output, index) => ({output, index, top: cursor + index * ROW}));
+
+    const media = Array.isArray(outputs) ? outputs.filter((item) => item && typeof item.url === 'string' && item.url !== '') : [];
+    const percent = Number.isFinite(Number(progress)) ? Math.max(0, Math.min(100, Number(progress))) : 0;
 
     return h('div', {
-      className: 'cfs-node' + (selected ? ' sel' : '') + (def ? '' : ' miss'),
+      className: 'cfs-node' + (selected ? ' sel' : '') + (def ? '' : ' miss') + (running ? ' running' : ''),
       style: {left: node.__ui.x, top: node.__ui.y, width: size.width, height: size.height},
       onPointerDown: (event) => {
         event.stopPropagation();
         if (!selected) onSelect(id, event.shiftKey);
         // 节点本体也能拖：表单控件 / 端口 / 缩放手柄自己处理指针，别抢它们的按下。
         const target = event.target;
-        if (target && target.closest && target.closest('input,textarea,select,button,a,[data-port],.cfs-resize')) return;
+        if (target && target.closest && target.closest('input,textarea,select,button,a,img,video,[data-port],.cfs-resize')) return;
         onDragStart(event, id);
       },
     },
+      running
+        ? h('div', {className: 'cfs-nrun', title: '正在执行这个节点'},
+          h('i', {style: {width: Math.max(3, percent) + '%'}}))
+        : null,
       h('div', {className: 'cfs-head', onPointerDown: (event) => {
         event.stopPropagation();
         if (!selected) onSelect(id, event.shiftKey);
@@ -851,7 +870,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
                 h('button', {title: '断开连线', onPointerDown: (event) => event.stopPropagation(),
                   onClick: () => onDisconnect(id, row.name)}, '✕'))
             : h(Widget, {row, value, onChange: (next) => onValue(id, row.name, next)}))),
-        outputs.map(({output, index, top}) => h('div', {key: 'out' + index, className: 'cfs-row', style: {height: ROW}},
+        outRows.map(({output, index, top}) => h('div', {key: 'out' + index, className: 'cfs-row', style: {height: ROW}},
           h('span', {className: 'cfs-oname', style: {color: TYPE_COLOR[output.type] || 'var(--cfs-text-dim)'}, title: output.type + ' · 槽位 ' + index}, output.name),
           h('span', {
             className: 'cfs-port out on',
@@ -860,6 +879,17 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             title: '输出 ' + index + '：' + output.type,
             onPointerDown: (event) => onPortDown(event, 'out', id, String(index)),
           })))),
+      // 这个节点产出的图/视频：直接贴在节点下方，跑完一眼看得到。
+      media.length > 0
+        ? h('div', {className: 'cfs-nout'},
+          media.slice(0, 4).map((item, index) => (item.kind === 'video'
+            ? h('video', {key: 'o' + index, src: item.url, muted: true, preload: 'metadata',
+              title: '点击查看：' + (item.filename || '输出视频'),
+              onClick: () => onPreview && onPreview(item)})
+            : h('img', {key: 'o' + index, src: item.url, alt: item.filename || '输出图像', loading: 'lazy',
+              title: '点击查看：' + (item.filename || '输出图像'),
+              onClick: () => onPreview && onPreview(item)}))))
+        : null,
       h('span', {className: 'cfs-resize', title: '拖动改宽度', onPointerDown: (event) => {
         event.stopPropagation();
         onResize(event, id);
@@ -872,6 +902,17 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
    * workflow 传 record.workflow（API 格式）；defs 传页面的 nodes（可缺省）。
    */
   function GraphPreview({workflow, defs, height}) {
+    const hostRef = useRef(null);
+    const [viewW, setViewW] = useState(720);
+    useEffect(() => {
+      const el = hostRef.current;
+      if (!el) return undefined;
+      setViewW(el.clientWidth || 720);
+      if (typeof ResizeObserver !== 'function') return undefined;
+      const ro = new ResizeObserver(() => setViewW(el.clientWidth || 720));
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
     const box = useMemo(() => {
       const built = previewGraph(workflow, defs);
       const ids = Object.keys(built.workflow);
@@ -902,7 +943,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       const width = Math.max(1, maxX - minX + pad * 2);
       const full = Math.max(1, maxY - minY + pad * 2);
       const viewH = Number.isFinite(height) && height > 0 ? height : 190;
-      const k = Math.max(0.02, Math.min(1, viewH / full));
+      // 同时卡宽度与高度：只按高度缩会把宽图压成一根竖条。
+      const k = Math.max(0.02, Math.min(1, viewH / full, (Number.isFinite(viewW) && viewW > 0 ? viewW : 720) / width));
       const paths = [];
       for (const link of built.links) {
         const src = built.workflow[link.from];
@@ -915,12 +957,12 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           color: TYPE_COLOR[type] || '#41564f'});
       }
       return {cards, paths, width, full, k, minX, minY, viewH};
-    }, [workflow, defs, height]);
+    }, [workflow, defs, height, viewW]);
     if (box === null) {
       return h('div', {className: 'cfs-empty', style: {padding: '2px 0', textAlign: 'left'}},
         '这份记录里没有可画的工作流（老记录或别处提交的任务）');
     }
-    return h('div', {className: 'cfs-gview', style: {height: box.viewH}},
+    return h('div', {className: 'cfs-gview', ref: hostRef, style: {height: box.viewH}},
       h('div', {className: 'cfs-gfit',
         style: {width: Math.round(box.width * box.k), height: Math.round(box.full * box.k)}},
         h('div', {className: 'cfs-gworld',
@@ -1143,6 +1185,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   /** 任务记录一屏多少条（「显示更多」按这个步长放行）。 */
   const JOB_PAGE_SIZE = 20;
   const JOB_RECIPE_FOLD_KEY = 'dsh-comfy-studio:jobs-recipe-folded';
+  /** 「运行记录」是唯一的分组（配方只是预载参数的画布任务），折叠状态单独记。 */
+  const JOB_ALL_FOLD_KEY = 'dsh-comfy-studio:runs-all-folded';
   const JOB_CANVAS_FOLD_KEY = 'dsh-comfy-studio:jobs-canvas-folded';
   /** 图库「包含画布产物」开关：默认关，开了才让服务端多扫 ComfyUI 的 output 目录。 */
   const GALLERY_CANVAS_KEY = 'dsh-comfy-studio:gallery-canvas';
@@ -2171,10 +2215,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const onToggleNodes = pick('onToggleNodes');
     const onRefresh = pick('onRefresh');
     const onClose = pick('onClose');
-    const onToggleGraph = pick('onToggleGraph');
-    // 默认看图（不传也当图）；传 graph:false 才是参数表。
-    const graphOn = options.graph !== false;
-    const defs = options.nodes !== null && typeof options.nodes === 'object' ? options.nodes : null;
+    // 详情不再画图：图是画布的事，这里只给一张可读的节点表 + 一个「载入画布」入口。
+    const onLoadCanvas = pick('onLoadCanvas');
 
     if (record === null) {
       if (phase === 'loading') {
@@ -2216,6 +2258,13 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           key: 'refresh', type: 'button', className: 'cfs-btn', disabled: options.busy === true,
           onClick: () => onRefresh(promptId),
         }, '刷新')
+        : null,
+      record.workflow !== null && typeof record.workflow === 'object' && Object.keys(record.workflow).length > 0
+        ? h('button', {
+          key: 'tocanvas', type: 'button', className: 'cfs-btn p',
+          title: '把这张图载入画布：在画布上看它跑到哪个节点、产出了什么',
+          onClick: () => onLoadCanvas(record),
+        }, '载入画布')
         : null,
       h('button', {key: 'close', type: 'button', className: 'cfs-btn', onClick: () => onClose(promptId)}, '关闭'));
 
@@ -2262,21 +2311,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const workflowSection = h('div', {key: 'workflow', className: 'cfs-dsec'},
       h('h4', {},
         h('span', {}, '工作流 · ' + nodeList.length + ' 节点'),
-        h('span', {className: 'cfs-dswitch'},
-          h('button', {
-            type: 'button', className: 'cfs-btn' + (graphOn ? ' on' : ''),
-            title: '按连线画出这张图（只读缩略图）',
-            onClick: () => onToggleGraph(true),
-          }, '图'),
-          h('button', {
-            type: 'button', className: 'cfs-btn' + (graphOn ? '' : ' on'),
-            title: '看原始节点表（id / classType / summary）',
-            onClick: () => onToggleGraph(false),
-          }, '参数表'))),
-      graphOn
-        ? h(GraphPreview, {key: 'gprev', workflow: record.workflow, defs, height: 200})
-        : tableNode,
-      graphOn ? null : foldNode);
+        h('span', {className: 'cfs-tag'}, '要看图就「载入画布」')),
+      tableNode,
+      foldNode);
 
     const outputsSection = h('div', {key: 'outputs', className: 'cfs-dsec'},
       h('h4', {}, '输出'),
@@ -3288,9 +3325,42 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   function Page() {
     const [status, setStatus] = useState(undefined);
     const [nodes, setNodes] = useState({});
+    // 画布当前承载的运行（从队列/记录载入时设置）：节点高亮、进度与产物都按它取。
+    const [canvasRun, setCanvasRun] = useState(null);
+    // 详情请求的序号：连点两条记录时，先发的那个回来得晚也不能覆盖后点的。
+    const detailSeqRef = useRef(0);
+
+    // 画布承载的运行跑完后，monitor 会转 idle（运行态的 live 产物随之消失），
+    // 这里补拉一次落盘记录，把 record.outputs 接上——节点产物不该跑完就没了。
+    const canvasPollId = canvasRun && typeof canvasRun.promptId === 'string' ? canvasRun.promptId : '';
+    // 注意：从队列/记录载入运行中的任务时 record 已经存在（status=queued、outputs 为空），
+    // 所以判据必须是「有没有产物」，不是「有没有 record」——否则补拉永远不会启动。
+    const canvasHasOutputs = Boolean(canvasRun && canvasRun.record
+      && canvasRun.record.outputs !== null && typeof canvasRun.record.outputs === 'object'
+      && Object.keys(canvasRun.record.outputs).length > 0);
+    useEffect(() => {
+      if (canvasPollId === '' || canvasHasOutputs) return undefined;
+      let alive = true;
+      let tries = 0;
+      const timer = setInterval(async () => {
+        tries += 1;
+        try {
+          const data = await api('GET', 'run?id=' + encodeURIComponent(canvasPollId));
+          if (!alive) return;
+          if (data && typeof data === 'object' && Object.keys(data.outputs || {}).length > 0) {
+            setCanvasRun((prev) => (prev && prev.promptId === canvasPollId ? {...prev, record: data} : prev));
+            clearInterval(timer);
+          }
+        } catch { /* 还没落盘：下一轮再试 */ }
+        if (tries >= 100) clearInterval(timer);
+      }, 3000);
+      return () => { alive = false; clearInterval(timer); };
+    }, [canvasPollId, canvasHasOutputs]);
     const [workflow, setWorkflow] = useState({});
     const [name, setName] = useState('未命名工作流');
-    const [mode, setMode] = useState('create');
+    // 创作台已下线，模式恒为工作流：GraphBar（含「运行」）只在 graph 模式渲染，
+    // 初值若还是 'create'，首屏就没有运行入口。
+    const [mode, setMode] = useState('graph');
     const [libId, setLibId] = useState(undefined);
     const [selected, setSelected] = useState([]);
     const [view, setView] = useState({x: 40, y: 24, k: 0.95});
@@ -3313,7 +3383,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     // 库/模板/配方现在一共上百项，没搜索框找不动。
     const [libQuery, setLibQuery] = useState('');
     const [tab, setTab] = useState('queue');
-    const [result, setResult] = useState(null);
+
     const [toast, setToast] = useState(null);
     const [busy, setBusy] = useState('');
     const [panning, setPanning] = useState(false);
@@ -3355,11 +3425,11 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     // 折叠与开关都从 localStorage 恢复，缺值 / 坏值退回「展开 / 关」（readFlag 兜底）。
     const [jobQuery, setJobQuery] = useState('');
     const [jobShown, setJobShown] = useState(JOB_PAGE_SIZE);
-    const [jobRecipeFolded, setJobRecipeFolded] = useState(() => readFlag(JOB_RECIPE_FOLD_KEY, false));
-    const [jobCanvasFolded, setJobCanvasFolded] = useState(() => readFlag(JOB_CANVAS_FOLD_KEY, false));
+    const [jobAllFolded, setJobAllFolded] = useState(() => readFlag(JOB_ALL_FOLD_KEY, false));
+
     const [galleryCanvas, setGalleryCanvas] = useState(() => readFlag(GALLERY_CANVAS_KEY, false));
     // Task 15：运行记录列表（GET runs）+ 运行详情（GET run，只读持久化记录）。
-    const [jobUnknownFolded, setJobUnknownFolded] = useState(() => readFlag(JOB_UNKNOWN_FOLD_KEY, false));
+
     const [runs, setRuns] = useState([]);
     const [runsLegacy, setRunsLegacy] = useState(false);
     const [runSel, setRunSel] = useState('');
@@ -3463,6 +3533,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       const selection = snapshot && Array.isArray(snapshot.sel) ? snapshot.sel : [];
       setWorkflow(restored);
       setSelected(selection.filter((id) => restored[id] !== undefined));
+      // 撤销/重做换的也是另一张图：运行态一起清掉。
+      setCanvasRun(null);
     }
 
     function undo() {
@@ -3555,10 +3627,14 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       setDetailExpanded(false);
       if (quiet !== true) setRunDetail({phase: 'loading', promptId: id, record: null, error: ''});
       setRunDetailBusy(true);
+      const seq = ++detailSeqRef.current;
       try {
         const data = await api('GET', 'run?id=' + encodeURIComponent(id));
+        if (seq !== detailSeqRef.current) return undefined;   // 期间又点了别的记录
         setRunDetail({phase: 'ready', promptId: id, record: data, error: ''});
+        return data;
       } catch (error) {
+        if (seq !== detailSeqRef.current) return undefined;
         // 刷新失败不清屏：还在用上一次读到的记录，只提醒一句。
         if (quiet === true) notify('刷新失败（先看上一次读到的记录）：' + error.message, 'err');
         else setRunDetail({phase: 'error', promptId: id, record: null, error: error.message});
@@ -3603,9 +3679,47 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     }
 
     /**
-     * 「用这些参数再生成」：把侧车的 {recipe, params} 递给创作台并切到创作模式。
-     * 创作台那边按 token 只套用一次，改坏了再点一次同样能重新灌。
+     * 回填参数：把侧车里的 params 按配方的 bind 写进对应节点的 inputs，再载入画布。
+     * 只回填标量（字符串/数字/布尔）——数组/对象（loras、参考图等）原样写在节点里才安全，
+     * 硬塞会把图写坏；跳过的数量会在提示里说清楚，不假装全量恢复。
      */
+    async function applyRecipeParams(recipeId, params) {
+      const id = String(recipeId === undefined || recipeId === null ? '' : recipeId).trim();
+      if (id === '') return false;
+      try {
+        const data = await api('POST', 'recipe', {id});
+        if (!data || data.workflow === null || typeof data.workflow !== 'object') throw new Error('这份配方没有节点图');
+        const workflow = JSON.parse(JSON.stringify(data.workflow));
+        const bind = data.bind !== null && typeof data.bind === 'object' ? data.bind : {};
+        const source = params !== null && typeof params === 'object' ? params : {};
+        let applied = 0;
+        let skipped = 0;
+        for (const [key, target] of Object.entries(bind)) {
+          if (!Object.hasOwn(source, key)) continue;
+          const value = source[key];
+          if (value === null || typeof value === 'object') { skipped += 1; continue; }
+          const ref = typeof target === 'string' ? target.split('.') : [];
+          if (ref.length !== 2) { skipped += 1; continue; }
+          const node = workflow[ref[0]];
+          if (!node || node.inputs === null || typeof node.inputs !== 'object') { skipped += 1; continue; }
+          node.inputs[ref[1]] = value;
+          applied += 1;
+        }
+        const label = data.label || data.name || id;
+        const ok = openWorkflowOnCanvas(workflow, label + ' · 配方');
+        if (ok) {
+          setShowBottom(false);
+          notify('已载入配方「' + label + '」：回填 ' + applied + ' 个参数'
+            + (skipped > 0 ? '，' + skipped + ' 个结构化参数请在该节点上确认' : ''));
+        }
+        return ok;
+      } catch (error) {
+        notify('回填参数失败：' + error.message, 'err');
+        return false;
+      }
+    }
+
+    /** 「用这些参数再生成」：侧车的 {recipe, params} → 回填到节点 → 载入画布。 */
     function reuseParams(item) {
       const meta = item && item.meta;
       if (!meta || typeof meta !== 'object') {
@@ -3616,13 +3730,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         notify('侧车没记录配方 id，无法回填', 'err');
         return;
       }
-      setPrefill({
-        token: String(Date.now()) + ':' + String(item.taskId),
-        recipe: meta.recipe,
-        params: meta.params && typeof meta.params === 'object' ? meta.params : {},
-      });
-      setMode('create');
-      notify('已把「' + meta.recipe + '」的参数回填到创作台');
+      applyRecipeParams(meta.recipe, meta.params);
     }
 
     /** 打开大图/播放器预览：底部详情与预览浮层共享同一个选中态，两处永远一致。 */
@@ -3638,9 +3746,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
      */
     function defaultsFor(kind) {
       const wanted = kind === 'video' ? 'video' : 'image';
-      setDefaultsReq({token: String(Date.now()) + ':defaults:' + wanted, kind: wanted});
-      setMode('create');
-      notify('已切到创作台：参数是' + (wanted === 'video' ? '视频' : '图像') + '配方的默认值（这条产物没有记录参数）');
+      openRecipeOnCanvas(DEFAULT_RECIPE_BY_KIND[wanted]);
+      notify('这条产物没有记录参数：已载入' + (wanted === 'video' ? '视频' : '图像') + '的默认配方到画布');
     }
 
     async function loadLibrary() {
@@ -3706,31 +3813,6 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       const timer = setInterval(loadQueue, 5000);
       return () => clearInterval(timer);
     }, [online]);
-
-    const resultId = result && result.promptId;
-    const resultState = result && result.status;
-
-    useEffect(() => {
-      // queued 也要盯：排队中的任务同样会自己跑完，用户不必手动点刷新。
-      if (!resultId || (resultState !== 'running' && resultState !== 'queued')) return;
-      const timer = setInterval(async () => {
-        try {
-          const data = await api('GET', 'history?id=' + encodeURIComponent(resultId));
-          if (data.status && data.status !== 'unknown') {
-            // 函数式更新：只换状态与产物，别把已经拿到的详情快照（参数/工作流/输出）冲掉。
-            setResult((prev) => (prev === null ? prev : {
-              ...prev,
-              status: data.status,
-              files: Array.isArray(data.files) ? data.files : prev.files,
-              error: data.error,
-            }));
-            if (data.status === 'done') notify('任务完成，共 ' + (data.files || []).length + ' 个产物');
-            if (data.status === 'error') notify('任务失败：' + (data.error || '未知错误'), 'err');
-          }
-        } catch { /* keep polling */ }
-      }, 1800);
-      return () => clearInterval(timer);
-    }, [resultId, resultState]);
 
     /* ------------------------- graph editing ------------------------- */
 
@@ -4183,9 +4265,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       try {
         const data = await api('POST', 'prompt', {workflow: wfRef.current, name: nameRef.current, libraryId: libIdRef.current});
         notify('已入队 #' + (data.number || '') + ' · ' + String(data.promptId).slice(0, 8));
-        setResult({promptId: data.promptId, status: 'running', files: []});
-        setTab('result');
-        setShowBottom(true);
+        // 画布自己就是结果视图：把这次 promptId 挂上，节点会高亮、跑完出产物。
+        setCanvasRun({promptId: String(data.promptId), record: null});
         if (Array.isArray(data.nodeErrors) && data.nodeErrors.length > 0) notify(data.nodeErrors.slice(0, 5).join('\n'), 'err');
         else if (Array.isArray(data.warnings) && data.warnings.length > 0) notify(data.warnings.slice(0, 3).join('\n'));
         loadQueue();
@@ -4216,7 +4297,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         await api('POST', 'cancel', {clear: true});
         notify(running.length ? '已中断 ' + running.length + ' 个任务并清空队列' : '已清空等待队列');
         loadQueue();
-        if (result && result.status === 'running') setResult({...result, status: 'cancelled'});
+        setCanvasRun(null);
       } catch (error) {
         notify(error.message, 'err');
       }
@@ -4268,6 +4349,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         setSelected([]);
         setName(file.name.replace(/\.json$/i, ''));
         setLibId(undefined);
+        setCanvasRun(null);
         notify('已导入 ' + file.name + '（' + Object.keys(wf).length + ' 节点）');
       } catch (error) {
         notify('导入失败：' + error.message, 'err');
@@ -4295,6 +4377,58 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
      * 打开一个 base 工作流：把它的节点图载入画布，参数手填、直接跑。
      * 组里没有内嵌 workflow，所以取该组第一份配方的全量记录（配方基于这张图，图就是本体）。
      */
+    /**
+     * 画布是唯一入口：任何来源（模板/库/配方/运行记录）都走这里。
+     * runInfo = {promptId, record}：带上它，节点才会显示运行高亮与产物。
+     */
+    function openWorkflowOnCanvas(workflow, label, runInfo) {
+      const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : null;
+      if (graph === null) return false;
+      const wf = normalize(graph, nodesRef.current);
+      if (Object.keys(wf).length === 0) return false;
+      pushUndo();
+      setWorkflow(wf);
+      setSelected([]);
+      setName(label || '载入的工作流');
+      setLibId(undefined);
+      setCanvasRun(runInfo || null);
+      setMode('graph');
+      return true;
+    }
+
+    /** 从一条运行记录载入它的节点图，并记住 promptId（画布据此做高亮与产物）。 */
+    function loadRecordToCanvas(record) {
+      if (!record || typeof record !== 'object') return;
+      const pid = String(record.promptId === undefined || record.promptId === null ? '' : record.promptId);
+      const ok = openWorkflowOnCanvas(record.workflow, '运行 ' + (pid === '' ? '记录' : pid.slice(0, 8)), {
+        promptId: pid,
+        record,
+      });
+      if (ok) notify('已载入画布：' + (pid === '' ? '这条记录' : pid.slice(0, 8)) + '（节点上会显示运行状态与产物）');
+      else notify('这条记录没有可用的节点图', 'err');
+    }
+
+    /**
+     * 配方 → 画布：配方就是「预置了参数的图」，所以直接装进画布，
+     * 参数在节点的 widget 上改，点「运行」就提交（不再有第二套表单）。
+     */
+    async function openRecipeOnCanvas(recipeId) {
+      const id = String(recipeId === undefined || recipeId === null ? '' : recipeId).trim();
+      if (id === '') return false;
+      try {
+        const data = await api('POST', 'recipe', {id});
+        if (!data || data.workflow === null || typeof data.workflow !== 'object') throw new Error('这份配方没有节点图');
+        const ok = openWorkflowOnCanvas(data.workflow, (data.label || data.name || id) + ' · 配方');
+        if (!ok) throw new Error('节点图里没有可用的节点');
+        setShowBottom(false);
+        notify('已把配方「' + (data.label || data.name || id) + '」载入画布：参数已预置，改节点后点「运行」');
+        return true;
+      } catch (error) {
+        notify('载入配方失败：' + error.message, 'err');
+        return false;
+      }
+    }
+
     /** 打开任意工作流节点（模板 / 库 / 配方 base）：载入画布，参数手填。 */
     async function openWorkflowNode(node) {
       const source = node && typeof node.source === 'string' ? node.source : '';
@@ -4304,15 +4438,11 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         const data = await api('GET', 'workflows?id=' + encodeURIComponent(id)
           + (source === '' ? '' : '&source=' + encodeURIComponent(source)));
         if (!data || data.workflow === null || typeof data.workflow !== 'object') throw new Error('这份工作流没有节点图');
-        const wf = normalize(data.workflow, nodesRef.current);
-        pushUndo();
-        setWorkflow(wf);
-        setSelected([]);
-        setName(data.name || id);
+        const ok = openWorkflowOnCanvas(data.workflow, data.name || id);
+        if (!ok) throw new Error('节点图里没有可用的节点');
         setLibId(source === 'library' ? id : undefined);
-        setMode('graph');
         setShowBottom(false);
-        notify('已载入 ' + Object.keys(wf).length + ' 节点的工作流：参数手填，点「运行」提交');
+        notify('已载入画布：' + Object.keys(data.workflow).length + ' 节点，参数手填后点「运行」');
       } catch (error) {
         notify('打开工作流失败：' + error.message, 'err');
       }
@@ -4355,6 +4485,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       setSelected([]);
       setName('未命名工作流');
       setLibId(undefined);
+      // 换了图：上一次运行的产物与高亮绝不能再挂到这张新图上。
+      setCanvasRun(null);
     }
 
     /** 在已加载的图库里按 taskId 找这条记录的产物（找不到就是 undefined）。 */
@@ -4390,89 +4522,27 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         notify('这条记录没写配方 id，无法确定用哪份配方重跑', 'err');
         return;
       }
-      setPrefill({token: String(Date.now()) + ':rerun:' + id, recipe: id, params: {}});
-      setMode('create');
-      notify('已切到创作台并选中「' + id + '」：参数是这份配方的默认值，确认后点生成');
+      openRecipeOnCanvas(id);
     }
 
     /**
-     * 「查看」：先用记录自身的信息把详情铺满（时间 / promptId / 配方 / 节点数），再去问
-     * ComfyUI 的 /history。它今天重启过好几次，大多数记录已经查不到——那不叫空面板：
-     * 记录块照常渲染，并明说详情丢了、给出「跳图库」或「再跑一次」两条出路。
-     */
-    /**
-     * 看一条任务：落盘快照 → live /history → 队列存活，三源按可靠性排序。
-     * 原来只查 /history，于是「还没跑完」和「ComfyUI 重启过」都被判成「详情已丢失」。
+     * 「查看」一条运行：只做一件事——把它的节点图放回画布。
+     * 运行中会被高亮、跑完节点上直接出产物；结果 tab 已下线。
      */
     async function loadJob(promptId) {
-      const record = Array.isArray(jobs) ? jobs.find((job) => job && job.promptId === promptId) : undefined;
-      const aliveNow = () => [...(queue.running || []), ...(queue.pending || [])]
-        .some((item) => String(item && item.promptId !== undefined && item.promptId !== null ? item.promptId : '') === String(promptId));
-      const base = {promptId, record, snap: null, files: [], status: 'loading', lost: false, error: undefined};
-      setResult(base);
-      setTab('result');
-      setShowBottom(true);
-
-      // 1) 落盘快照：完整参数 + 节点图，ComfyUI 重启也不影响。
+      const id = String(promptId === undefined || promptId === null ? '' : promptId);
+      if (id === '') return;
       let snap = null;
       try {
-        const data = await api('GET', 'run?id=' + encodeURIComponent(promptId));
+        const data = await api('GET', 'run?id=' + encodeURIComponent(id));
         if (data !== null && typeof data === 'object') snap = data;
-      } catch { snap = null; }   // 没有快照的老记录，走下一步
-      if (snap !== null) {
-        const snapStatus = typeof snap.status === 'string' && snap.status !== '' ? snap.status : 'queued';
-        setResult({promptId, record: snap, snap, files: [], status: snapStatus, lost: false, error: undefined});
-        // 快照只记到「提交那一刻」。还在排队/运行的就再对一次 /history：
-        // 轮询器满了（maxPollers）或 DSH 中途重启过时，记录不会永远停在 queued。
-        if (snapStatus !== 'queued' && snapStatus !== 'running') return;
-        try {
-          const data = await api('GET', 'history?id=' + encodeURIComponent(promptId));
-          const liveStatus = data && typeof data.status === 'string' ? data.status : '';
-          if (liveStatus !== '' && liveStatus !== 'unknown' && liveStatus !== snapStatus) {
-            setResult((prev) => (prev === null ? prev : {
-              ...prev,
-              status: liveStatus,
-              files: data && Array.isArray(data.files) ? data.files : prev.files,
-              error: data && data.error,
-            }));
-          }
-        } catch { /* 对账失败不影响快照展示 */ }
+      } catch { snap = null; }
+      if (snap === null || snap.workflow === null || typeof snap.workflow !== 'object'
+        || Object.keys(snap.workflow).length === 0) {
+        notify('这条记录没有落盘的节点图（老记录或别处提交），载不到画布', 'err');
         return;
       }
-
-      // 2) 没有快照才问 live /history；3) 队列里还在 = 正在排队/生成，绝不判丢失。
-      try {
-        const data = await api('GET', 'history?id=' + encodeURIComponent(promptId));
-        const files = data && Array.isArray(data.files) ? data.files : [];
-        const rawStatus = data === null || data === undefined || data.status === undefined || data.status === null
-          ? '' : String(data.status);
-        const alive = aliveNow();
-        const known = ['running', 'done', 'error', 'cancelled', 'canceled', 'success', 'completed']
-          .includes(rawStatus.toLowerCase());
-        setResult({
-          promptId, record, snap: null, files,
-          status: alive ? 'queued' : (rawStatus === '' ? 'unknown' : rawStatus),
-          error: data && data.error,
-          lost: files.length === 0 && !alive && !known,
-        });
-      } catch (error) {
-        setResult({...base, status: aliveNow() ? 'queued' : 'unknown', lost: !aliveNow(), error: error.message});
-      }
-    }
-
-    /** 创作台的产物塞进结果 tab：沿用 {promptId, status, files:[{kind,url,filename}]} 这一份形状。 */
-    function applyRecipeResult(data) {
-      const kind = data && data.kind === 'video' ? 'video' : 'image';
-      const url = data && typeof data.url === 'string' ? data.url : '';
-      setResult({
-        promptId: data && data.taskId ? data.taskId : '',
-        status: (data && data.status) || 'done',
-        files: url === '' ? [] : [{kind, url, filename: String((data && data.taskId) || kind)}],
-      });
-      setTab('result');
-      setShowBottom(true);
-      loadQueue();
-      loadRuns();
+      loadRecordToCanvas(snap);
     }
 
     /* ------------------------- render ------------------------- */
@@ -4504,21 +4574,47 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       ? portPoint(workflow[pending.toInput.id], nodes[(workflow[pending.toInput.id] || {}).class_type], 'in', pending.toInput.name)
       : null;
 
+    // 画布运行态：只有画布承载的正是这次运行时才挂高亮与产物，避免串台。
+    const canvasRunId = canvasRun && canvasRun.promptId !== undefined && canvasRun.promptId !== null
+      ? String(canvasRun.promptId) : '';
+    const livePromptId = live && live.current && live.current.promptId !== undefined && live.current.promptId !== null
+      ? String(live.current.promptId) : '';
+    const canvasLive = canvasRunId !== '' && livePromptId === canvasRunId
+      && live.current.source !== 'idle' && live.current.stage !== 'idle' ? live.current : null;
+    const canvasRunningNode = canvasLive && canvasLive.nodeId !== undefined && canvasLive.nodeId !== null
+      ? String(canvasLive.nodeId) : '';
+
+    const canvasOutputs = new Map();
+    // (a) 运行中：monitor 的 executed 事件已经缓存了「跑完的那个节点」的产物，先挂上，
+    //     这样存图分支跑完就能看到图，不必等整条 prompt 结束。
+    if (canvasLive && canvasLive.outputs !== null && typeof canvasLive.outputs === 'object') {
+      for (const group of flattenOutputs(canvasLive.outputs, [])) {
+        if (!Array.isArray(group.items) || group.items.length === 0) continue;
+        const prev = canvasOutputs.get(String(group.nodeId)) || [];
+        canvasOutputs.set(String(group.nodeId), [...group.items, ...prev]);
+      }
+    }
+    // (b) 已完成：落盘记录的 outputs 是最终真相，合并在后（同节点排在前面的位置）。
+    if (canvasRun && canvasRun.record && canvasRun.record.outputs !== null && typeof canvasRun.record.outputs === 'object') {
+      for (const group of flattenOutputs(canvasRun.record.outputs, canvasRun.record.executed || [])) {
+        if (!Array.isArray(group.items) || group.items.length === 0) continue;
+        const prev = canvasOutputs.get(String(group.nodeId)) || [];
+        canvasOutputs.set(String(group.nodeId), [...prev, ...group.items]);
+      }
+    }
+
     const selectedNode = selected.length === 1 ? workflow[selected[0]] : undefined;
     const selectedId = selected.length === 1 ? selected[0] : undefined;
 
     /* ------------------------- 运行记录 tab ------------------------- */
 
     const runFiltered = filterRuns(runs, jobQuery);
-    const runBuckets = groupRuns(runFiltered);
-    const runRows = {
-      recipe: jobsPage(runBuckets.recipe, jobShown),
-      canvas: jobsPage(runBuckets.canvas, jobShown),
-      unknown: jobsPage(runBuckets.unknown, jobShown),
-    };
-    const runMatched = runBuckets.recipe.length + runBuckets.canvas.length + runBuckets.unknown.length;
-    const runShownCount = runRows.recipe.length + runRows.canvas.length + runRows.unknown.length;
-    const runShownIds = new Set([...runRows.recipe, ...runRows.canvas, ...runRows.unknown]
+    // 现在所有任务本质都是「画布任务」：配方只是预加载了参数的同一张图。
+    // 所以不再分「配方任务 / 画布任务 / 未知来源」三桶，来源改由每行的标签说明。
+    const runShownRows = jobsPage(runFiltered, jobShown);
+    const runMatched = runFiltered.length;
+    const runShownCount = runShownRows.length;
+    const runShownIds = new Set(runShownRows
       .map((run) => String(run && run.promptId !== undefined && run.promptId !== null ? run.promptId : '')));
 
     const runRowNode = (run) => {
@@ -4530,13 +4626,20 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         type: 'button',
         className: 'cfs-run' + (runSel !== '' && pid === runSel ? ' on' : ''),
         title: pid + ' · ' + summary + ' · ' + relativeTime(run.at),
-        onClick: () => {
+        onClick: async () => {
           if (run.legacy === true) {
-            // 老记录没有工作流与输出：详情仍是原来那条「记录 + live history」的路。
-            loadJob(pid);
+            // 老记录没有节点图（旧接口只有元数据），载不进画布；产出去图库看。
+            notify('这条是旧记录，没有节点图可载入画布；产物请到「图库」看', 'err');
             return;
           }
-          loadRunDetail(pid);
+          // 再点同一条 = 收起；第一次点 = 展开详情 + 把这张图放回画布。
+          if (runSel === pid) {
+            setRunSel('');
+            setRunDetail(null);
+            return;
+          }
+          const record = await loadRunDetail(pid);
+          if (record !== undefined && record !== null) loadRecordToCanvas(record);
         },
       },
         h('span', {className: 'when'}, relativeTime(run.at)),
@@ -4549,35 +4652,31 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       ...runDetailSections(runDetail, {
         expanded: detailExpanded,
         busy: runDetailBusy,
-        graph: detailGraph,
-        nodes,
         onCopy: copyPromptId,
         onPreview: (item) => setPreview(item),
         onToggleNodes: () => setDetailExpanded(!detailExpanded),
-        onToggleGraph: (on) => { setDetailGraph(on); writeFlag(DETAIL_GRAPH_KEY, on); },
+        onLoadCanvas: (record) => loadRecordToCanvas(record),
         onRefresh: () => loadRunDetail(runSel, true),
         onClose: () => { setRunSel(''); setRunDetail(null); },
       }));
 
     const rowPid = (run) => String(run && run.promptId !== undefined && run.promptId !== null ? run.promptId : '');
 
-    const runGroupBlock = (key, title, folded, onToggle, rows, emptyText) => {
-      const detailHere = runSel !== '' && rows.some((run) => rowPid(run) === runSel);
-      return [
-        h('button', {key: 'rgh:' + key, className: 'cfs-drawer',
-          title: (folded ? '展开' : '收起') + title,
-          onClick: onToggle},
-          (folded ? '▸ ' : '▾ ') + title + ' · ' + rows.length),
-        folded
-          // 组收起来了但选中行在这一组：详情跟着组头留在原地，不凭空消失。
-          ? (detailHere ? runDetailBlock(runSel) : null)
-          : (rows.length === 0
-            ? h('div', {key: 'rge:' + key, className: 'cfs-empty'}, emptyText)
-            : rows.flatMap((run) => (rowPid(run) === runSel
-              ? [runRowNode(run), runDetailBlock(runSel)]
-              : [runRowNode(run)]))),
-      ];
-    };
+    const runGroupBlock = (key, title, folded, onToggle, rows, emptyText) => [
+      h('button', {key: 'rgh:' + key, className: 'cfs-drawer',
+        title: (folded ? '展开' : '收起') + title,
+        onClick: onToggle},
+        (folded ? '▸ ' : '▾ ') + title + ' · ' + rows.length),
+      // 组收起：整块（含已展开的详情）一起藏起来；runSel 不动，
+      // 所以再展开时原来那条仍然是展开状态。
+      folded
+        ? null
+        : (rows.length === 0
+          ? h('div', {key: 'rge:' + key, className: 'cfs-empty'}, emptyText)
+          : rows.flatMap((run) => (rowPid(run) === runSel
+            ? [runRowNode(run), runDetailBlock(runSel)]
+            : [runRowNode(run)]))),
+    ];
     const jobsNodes = runs.length === 0 && !runsLegacy
       ? [h('div', {key: 'rempty', className: 'cfs-empty'}, '没有任务记录')]
       : [
@@ -4592,21 +4691,11 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           ? h('div', {key: 'rlegacy', className: 'cfs-empty',
             style: {padding: '0', textAlign: 'left', width: '100%'}}, RUN_LEGACY_NOTICE)
           : null,
-        ...runGroupBlock('recipe', '配方任务', jobRecipeFolded, () => {
-          const next = !jobRecipeFolded;
-          setJobRecipeFolded(next);
-          writeFlag(JOB_RECIPE_FOLD_KEY, next);
-        }, runRows.recipe, '没有配方任务的记录'),
-        ...runGroupBlock('canvas', '画布任务', jobCanvasFolded, () => {
-          const next = !jobCanvasFolded;
-          setJobCanvasFolded(next);
-          writeFlag(JOB_CANVAS_FOLD_KEY, next);
-        }, runRows.canvas, '没有画布任务的记录'),
-        ...runGroupBlock('unknown', '未知来源', jobUnknownFolded, () => {
-          const next = !jobUnknownFolded;
-          setJobUnknownFolded(next);
-          writeFlag(JOB_UNKNOWN_FOLD_KEY, next);
-        }, runRows.unknown, '没有来源未知的记录'),
+        ...runGroupBlock('all', '运行记录', jobAllFolded, () => {
+          const next = !jobAllFolded;
+          setJobAllFolded(next);
+          writeFlag(JOB_ALL_FOLD_KEY, next);
+        }, runShownRows, '还没有运行记录'),
         runMatched === 0
           ? h('div', {key: 'rnone', className: 'cfs-empty'}, '没有匹配的运行记录：换个关键词，或清空搜索框')
           : null,
@@ -4616,64 +4705,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             '显示更多（还剩 ' + (runMatched - runShownCount) + ' 条）')
           : null,
         // 兜底：选中行被分页挤出本页时，详情仍然能看到（否则点了没反应）。
-        runSel !== '' && !runShownIds.has(runSel) ? runDetailBlock(runSel) : null,
-      ];
-
-    /* ------------------------- 结果 tab ------------------------- */
-
-    const resultRecord = result && result.record ? result.record : undefined;
-    const resultLost = Boolean(result && result.lost);
-    const resultPick = resultLost ? galleryPickOf(gallery, result && result.promptId) : undefined;
-    const resultRecipe = resultRecord ? jobRecipeId(resultRecord) : '';
-    const resultNodes = result === null
-      ? [h('div', {key: 'empty', className: 'cfs-empty'}, '还没有运行结果。点右上「运行」提交当前工作流。')]
-      : [
-        h('div', {key: 'head', className: 'cfs-job'},
-          h('b', {}, jobStatusText(result.status)),
-          h('span', {}, String(result.promptId ?? '').slice(0, 8)),
-          result.error ? h('span', {style: {color: '#f0a39c'}}, String(result.error)) : null),
-        // 落盘快照优先：完整参数 + 工作流 + 输出，不依赖 /history（ComfyUI 重启也在）。
-        result && result.snap
-          ? h('div', {key: 'runsnap', className: 'cfs-detail'},
-            ...runDetailSections({phase: 'ready', record: result.snap}, {
-              expanded: detailExpanded,
-              busy: false,
-              graph: detailGraph,
-              nodes,
-              onCopy: copyPromptId,
-              onPreview: (item) => setPreview(item),
-              onToggleNodes: () => setDetailExpanded(!detailExpanded),
-              onToggleGraph: (on) => { setDetailGraph(on); writeFlag(DETAIL_GRAPH_KEY, on); },
-              onRefresh: () => loadJob(result.promptId),
-              onClose: () => setResult(null),
-            }))
-          : resultRecord ? jobRecordNodes(resultRecord) : null,
-        resultLost
-          ? h('div', {key: 'lost', className: 'cfs-lost'},
-            h('div', {}, JOB_LOST_DETAIL + '。'),
-            h('div', {style: {marginTop: 4, color: 'var(--cfs-text-soft)'}},
-              resultPick
-                ? '这条运行的产物还在图库里，可以直接跳过去看。'
-                : resultRecipe !== ''
-                  ? '要复现这次运行，就用同样的配方再跑一次。'
-                  : (jobKeyFacts(resultRecord) !== ''
-                    ? '没有配方 id，但记录里有可复现的关键参数：' + jobKeyFacts(resultRecord)
-                    : '这条记录没有配方 id，也没有可跳转的产物。')),
-            (resultPick || resultRecipe !== '')
-              ? h('div', {style: {display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6}},
-                resultPick
-                  ? h('button', {className: 'cfs-btn p', onClick: () => jumpToGallery(resultPick)}, '跳到图库里的这条产物')
-                  : h('button', {className: 'cfs-btn', onClick: () => rerunRecipe(resultRecipe)}, '用同样的配方再跑一次'))
-              : null)
-          : null,
-        ...((result && result.files) || []).map((file, index) => file.kind === 'image'
-          ? h('a', {key: index, href: file.url, target: '_blank', rel: 'noreferrer'},
-              h('img', {className: 'cfs-thumb', src: file.url, alt: file.filename, title: file.filename}))
-          : file.kind === 'video'
-            ? h('video', {key: index, className: 'cfs-vid', src: file.url, controls: true})
-            : file.kind === 'audio'
-              ? h('audio', {key: index, src: file.url, controls: true})
-              : h('a', {key: index, className: 'cfs-job', href: file.url, target: '_blank', rel: 'noreferrer'}, file.filename)),
+        runSel !== '' && !runShownIds.has(runSel) && !jobAllFolded ? runDetailBlock(runSel) : null,
       ];
 
     /* ------------------------- 图库 tab ------------------------- */
@@ -4927,13 +4959,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     function jumpRecipe(item) {
       const id = String(item && item.id ? item.id : '');
       if (id === '') return;
-      // 旧的「用这些参数再生成 / 用默认值生成」还没消费完时，会在重挂后把选中改回别的配方。
-      setPrefill(null);
-      setDefaultsReq(null);
       rememberRecipe(id);
-      setMode('create');
-      setCreatorNonce((count) => count + 1);
-      notify('已切到创作台并选中配方「' + (item.label || item.name || id) + '」');
+      // 配方就是预置了参数的图：直接载入画布，不再切第二套表单。
+      openRecipeOnCanvas(id);
     }
 
     /* ------------------------- 队列 tab ------------------------- */
@@ -5078,8 +5106,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         !online ? h('button', {className: 'cfs-btn p', disabled: busy !== '', onClick: startService}, busy || '启动 ComfyUI') : null,
         online ? h('button', {className: 'cfs-btn', onClick: stopVideo, disabled: busy !== '', title: '杀掉 8188 上的进程树并释放显存'}, '停止视频实例') : null,
         h('span', {className: 'cfs-mode'},
-          h('button', {className: mode === 'create' ? 'on' : '', onClick: () => setMode('create')}, '创作'),
-          h('button', {className: mode === 'graph' ? 'on' : '', onClick: () => setMode('graph')}, '工作流')),
+          h('span', {className: 'cfs-tag'}, '工作流（画布）')),
         h('span', {className: 'cfs-sp'}),
         // 工作流工具条只在工作流模式渲染（创作模式下画布是隐藏的，运行会提交看不见的图）。
         h(GraphBar, {
@@ -5097,14 +5124,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           onFile,
         })),
 
-      h(CreatorPane, {
-        // nonce 变一次就重挂：从「模板/库」点配方时，创作台要重新按「上次选择」选中它。
-        key: 'creator-' + creatorNonce,
-        mode, onNotify: notify, onGenerated: applyRecipeResult, prefill, defaultsReq,
-        sidebarWidth, onSidebarDrag, onSidebarReset: resetSidebarWidth,
-      }),
-
-      h('div', {className: 'cfs-main', style: mode === 'create' ? {display: 'none'} : undefined},
+      // 创作台已下线：配方就是预置参数的图，统一在画布上改与运行。
+      h('div', {className: 'cfs-main'},
         h(Palette, {nodes, categories: [], onAdd: addNode, onReload: () => { loadStatus(true); loadNodes(true); }}),
 
         h('div', {className: 'cfs-canvas' + (panning ? ' panning' : ''), ref: canvasRef, onPointerDown: onCanvasDown},
@@ -5118,6 +5139,10 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
                 strokeWidth: 1.8, strokeDasharray: '5 4', opacity: 0.9}) : null),
             Object.entries(workflow).map(([id, node]) => h(NodeCard, {
               key: id, id, node, def: nodes[node.class_type], selected: selected.includes(id),
+              running: canvasRunningNode !== '' && canvasRunningNode === id,
+              progress: canvasRunningNode !== '' && canvasRunningNode === id ? canvasLive.percent : undefined,
+              outputs: canvasOutputs.get(id) || [],
+              onPreview: (item) => setPreview(item),
               onSelect: select,
               onDragStart: onNodeDragStart,
               onPortDown,
@@ -5160,7 +5185,6 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         h('div', {className: 'cfs-tabs'},
           h('button', {className: 'cfs-tab' + (tab === 'queue' ? ' on' : ''), onClick: () => { setTab('queue'); setShowBottom(true); }},
             '队列 ' + (queue.running.length + queue.pending.length)),
-          h('button', {className: 'cfs-tab' + (tab === 'result' ? ' on' : ''), onClick: () => { setTab('result'); setShowBottom(true); }}, '结果'),
           h('button', {className: 'cfs-tab' + (tab === 'jobs' ? ' on' : ''), onClick: () => { setTab('jobs'); setShowBottom(true); loadRuns(); }}, '任务记录'),
           h('button', {className: 'cfs-tab' + (tab === 'library' ? ' on' : ''), onClick: () => { setTab('library'); setShowBottom(true); loadLibrary(); }},
             '工作流 ' + workflowList.length + ' · 配方 ' + recipeList.length),
@@ -5172,8 +5196,6 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 
         showBottom ? h('div', {className: 'cfs-body'},
           tab === 'queue' ? queueNodes : null,
-
-          tab === 'result' ? resultNodes : null,
 
           tab === 'jobs' ? jobsNodes : null,
 
@@ -5244,7 +5266,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           className: 'cfs-overlay', role: 'dialog', 'aria-modal': 'true',
           'aria-label': '预览 ' + String(preview.filename || ''),
           onClick: (event) => { if (event.target === event.currentTarget) setPreview(null); },
-        }, h('img', {src: preview.url, alt: String(preview.filename || '')}))
+        }, preview.kind === 'video'
+          ? h('video', {className: 'cfs-pvid', src: preview.url, controls: true, autoPlay: true})
+          : h('img', {src: preview.url, alt: String(preview.filename || '')}))
         : null,
 
       // 图库预览：大图/播放器 + 上一张/下一张 + 打开原文件 + 复用参数（← → 翻页，Esc 关闭）。
@@ -5287,7 +5311,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             h('a', {className: 'cfs-btn', href: galleryView.url, target: '_blank', rel: 'noreferrer'}, '打开原文件'),
             h('button', {className: 'cfs-btn',
               disabled: !(galleryView.meta && typeof galleryView.meta.recipe === 'string' && galleryView.meta.recipe !== ''),
-              title: '把侧车里的参数回填到创作台',
+              title: '按侧车里的参数回填到节点，再载入画布',
               onClick: () => { reuseParams(galleryView); closeGalleryView(); }}, '用这些参数再生成'),
             h('button', {className: 'cfs-btn', onClick: () => closeGalleryView()}, '关闭 ✕')),
           h('div', {className: 'cfs-gvbody'},

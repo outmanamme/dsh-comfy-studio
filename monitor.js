@@ -236,6 +236,9 @@ export function createMonitor(options = {}) {
       socket: undefined, state: 'closed', manualClose: false,
       promptId: undefined, nodeId: undefined, progress: undefined,
       error: undefined, startAt: 0,
+      // 已经跑完的节点产物（executed 事件里带的 output）：结构同 /history 的 outputs，
+      // 运行中就能把图/视频挂到画布节点上，不必等整条 prompt 结束。
+      outputs: {},
     },
     timers: { poll: undefined, reconnect: undefined },
     backoff: backoffBase,
@@ -440,6 +443,7 @@ export function createMonitor(options = {}) {
         if (promptId !== undefined && promptId !== state.ws.promptId) {
           state.ws.promptId = promptId;
           state.ws.progress = undefined;
+          state.ws.outputs = {};
           state.ws.startAt = now();
         }
         if (data.node === null || data.node === undefined) {
@@ -461,6 +465,21 @@ export function createMonitor(options = {}) {
           node: data.node === undefined ? undefined : String(data.node),
         };
         if (state.ws.startAt === 0) state.ws.startAt = now();
+      } else if (message.type === 'executed') {
+        // ComfyUI 每跑完一个节点就推一条：{node_id, output}。这是运行中唯一可靠的产物来源
+        // （/history 只在整个 prompt 结束后才有条目）。
+        const promptId = typeof data.prompt_id === 'string' ? data.prompt_id : state.ws.promptId;
+        if (promptId !== undefined && promptId !== state.ws.promptId) {
+          state.ws.promptId = promptId;
+          state.ws.outputs = {};
+        }
+        // 注意：ComfyUI 实际发的字段名是 node（execution.py 的 executed 报文），
+        // executing 事件用的是 display_node/node。两种都认，否则运行中永远拿不到产物。
+        const rawNode = data.node_id !== undefined && data.node_id !== null ? data.node_id : data.node;
+        const nodeId = rawNode === undefined || rawNode === null ? undefined : String(rawNode);
+        if (nodeId !== undefined && data.output !== null && typeof data.output === 'object' && !Array.isArray(data.output)) {
+          state.ws.outputs[nodeId] = data.output;
+        }
       } else if (message.type === 'execution_error') {
         state.ws.error = String(data.exception_message ?? data.node_type ?? '执行错误').slice(0, 200);
       }
@@ -616,7 +635,11 @@ export function createMonitor(options = {}) {
     const wsVisible = !mismatch
       && ws.promptId === runningItem.promptId
       && (ws.progress !== undefined || ws.nodeId !== undefined);
-    const base = { promptId: runningItem.promptId };
+    const base = {
+      promptId: runningItem.promptId,
+      // 只把「这一次运行」的已执行产物交出去；对不上就是 undefined，别串台。
+      outputs: state.ws.promptId === runningItem.promptId ? state.ws.outputs : undefined,
+    };
     if (runningItem.recipe !== undefined) base.recipe = runningItem.recipe;
 
     if (wsVisible) {

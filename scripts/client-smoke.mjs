@@ -136,15 +136,15 @@ check('面板首屏能渲染出骨架', () => {
   assert.ok(html.includes('cfs-canvas'), '缺少画布');
   assert.ok(html.includes('cfs-hint'), '缺少提示条');
   assert.ok(html.includes('模板/库'), '缺少模板库入口');
-  // Fix2：创作模式下画布工具条整排不渲染（运行会提交看不见的画布）。
-  assert.ok(!html.includes('自动排列'), '创作模式不该出现工作流工具条');
+  // 创作台已下线：首屏就是工作流模式，工具条与名称输入都该在（否则首屏没有运行入口）。
+  assert.ok(html.includes('自动排列'), '工作流模式应出现工具条');
+  assert.ok(html.includes('cfs-name'), '工作流模式应出现工作流名称输入');
   assert.ok(html.includes('cfs-bottom'), '缺少底部面板');
 });
 
 check('离线首屏给出启动入口', () => {
   const html = renderToStaticMarkup(React.createElement(pageView));
   assert.ok(html.includes('启动 ComfyUI'), 'status 未就绪时应有启动按钮');
-  assert.ok(!html.includes('cfs-name'), '创作模式不该出现工作流名称输入');
 });
 
 check('工作流模式的工具条与名称输入单独渲染', () => {
