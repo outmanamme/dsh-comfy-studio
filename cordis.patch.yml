@@ -1,0 +1,4 @@
+- insert:
+    - id: comfy-studio
+      name: dsh-comfy-studio
+      config: {}

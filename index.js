@@ -1,0 +1,2668 @@
+/**
+ * dsh-comfy-studio — ComfyUI workflow studio for DSH.
+ *
+ * Host side: an HTTP surface under /api/comfy-studio (status, live node schema,
+ * prompt queue, submit/cancel, media proxy, workflow library, template import),
+ * a set of agent tools that can build, validate and run graphs, and the
+ * comfy-workflow skill that turns a shot description into an assembled graph.
+ */
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { basename, dirname, extname, join, relative } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { PassThrough, Readable, Writable } from 'node:stream';
+
+import {
+  ComfyError,
+  STATE_DIR,
+  compactObjectInfo,
+  deleteLibrary,
+  discoverBase,
+  freeModels,
+  freeSettings,
+  guessContentType,
+  listJobs,
+  listLibrary,
+  makeClient,
+  mediaKind,
+  normalizeWorkflow,
+  readLibrary,
+  rememberJob,
+  requireBase,
+  resolveConnection,
+  resolveRefs,
+  saveLibrary,
+  gpuInfo,
+  instances,
+  comfyLogPath,
+  closeStudioLog,
+  lastSubmit,
+  releaseService,
+  startService,
+  stripEditorFields,
+  updateJob,
+  validateWorkflow,
+  waitForPrompt,
+  writeJson,
+} from './comfy.js';
+import { groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
+import { scanGallery, writeMeta } from './gallery.js';
+import { compactLine, createMonitor, hintLine, summarize } from './monitor.js';
+import { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
+import { deriveUi, normalizeUi } from './recipe-ui.js';
+import { h3Prepare, h3Validate } from './recipe-h3.js';
+import { qwenPrepare, qwenValidate } from './recipe-qwen.js';
+
+/**
+ * 配方钩子按 provider 串起来：H3 只认带 h3 元数据的视频配方，Qwen 只认带 qwen
+ * 元数据的图像配方，两个钩子都是「不认识就原样放行」，顺序调用即可。
+ * 写成数组而不是各调一次，是为了以后再加 provider 时不必改 comfy_recipe_run。
+ */
+function chainRecipeHooks(handlers) {
+  return async (context) => {
+    for (const handler of handlers) await handler(context);
+  };
+}
+export const RECIPE_VALIDATE = chainRecipeHooks([h3Validate, qwenValidate]);
+export const RECIPE_PREPARE = chainRecipeHooks([h3Prepare, qwenPrepare]);
+
+export const name = 'comfy-studio';
+export const inject = ['tools'];
+
+const PREFIX = '/api/comfy-studio/';
+const OUTPUT_DIR = join(STATE_DIR, 'outputs');
+const BUNDLED_TEMPLATES = fileURLToPath(new URL('./workflows/', import.meta.url));
+// 迁移后的模板都住在这里（h3/ 子目录也算），必须递归扫才看得见。
+const UNIFIED_TEMPLATES = join(STATE_DIR, 'workflows');
+
+let schemaCache = { base: undefined, at: 0, nodes: undefined };
+
+/* ------------------------------------------------------------------ *
+ * 生成监控（comfy_monitor / GET monitor / 面板顶栏那一行）
+ * ------------------------------------------------------------------ */
+
+/** 监控单例：一次只连一个 WS，面板轮询与工具调用共用同一份缓存。 */
+const monitorHandle = { monitor: undefined };
+
+/**
+ * promptId -> 配方名。队列条目里只有 client_id / create_time，没有配方字段；
+ * 配方名是我们自己 std 进 jobs.json 的，所以这里按 3 秒 TTL 建一次索引，
+ * 避免每次轮询都把 jobs.json 读一遍。
+ */
+const recipeIndexCache = { at: 0, map: new Map() };
+
+function recipeIndex() {
+  const now = Date.now();
+  if (now - recipeIndexCache.at < 3000) return recipeIndexCache.map;
+  const map = new Map();
+  for (const job of listJobs() ?? []) {
+    if (job === null || typeof job !== 'object') continue;
+    if (typeof job.promptId !== 'string' || job.promptId === '') continue;
+    const recipe = typeof job.recipe === 'string' ? job.recipe.trim() : '';
+    const label = recipe !== '' ? recipe : String(job.workflowName ?? '').replace(/^recipe:/, '').trim();
+    if (label !== '') map.set(job.promptId, label);
+  }
+  recipeIndexCache.at = now;
+  recipeIndexCache.map = map;
+  return map;
+}
+
+/** 日志候选：插件直启的那份 + 网关那份，监控每次取最新写入的。 */
+function monitorLogPaths() {
+  const paths = [comfyLogPath()];
+  try {
+    const { gatewayRoot } = resolveConnection();
+    if (typeof gatewayRoot === 'string' && gatewayRoot !== '') paths.push(join(gatewayRoot, 'comfy.log'));
+  } catch {
+    /* 配置不全时只用自己的日志：监控不该因为路径没配就整体不可用 */
+  }
+  return paths;
+}
+
+/**
+ * 拿到（必要时创建并启动）监控，并把 clientId 对齐到最近一次提交。
+ * clientId 变了就重连：新身份才能收到新任务的 executing / progress。
+ */
+function monitorNow() {
+  if (monitorHandle.monitor === undefined) {
+    let port = 8188;
+    try {
+      port = Number(resolveConnection().port) || 8188;
+    } catch {
+      /* 用默认 8188 */
+    }
+    const record = lastSubmit();
+    monitorHandle.monitor = createMonitor({
+      port,
+      logPaths: monitorLogPaths(),
+      clientId: record?.clientId,
+      resolveRecipe: (promptId) => recipeIndex().get(promptId),
+    });
+    monitorHandle.monitor.start();
+  }
+  const record = lastSubmit();
+  if (typeof record?.clientId === 'string') monitorHandle.monitor.setClientId(record.clientId);
+  return monitorHandle.monitor;
+}
+
+function stopMonitor() {
+  if (monitorHandle.monitor !== undefined) {
+    monitorHandle.monitor.stop();
+    monitorHandle.monitor = undefined;
+  }
+  closeStudioLog();
+}
+
+/* ------------------------------------------------------------------ *
+ * 运行记录与补跑轮询（Task 12）
+ *
+ * 提交成功那一刻把工作流落成 <stateDir>/runs/<promptId>.json（runs.js），
+ * 之后每 2 秒读一次 ComfyUI 的 /history/<id>：一进历史就合并产物并停表。
+ * 只按 promptId 查，**不依赖 WebSocket 的 clientId** —— 别的客户端（面板刷新、
+ * 另一个会话、命令行）提交的任务照样能补齐产物，因为 /history 是服务端全局的。
+ * ------------------------------------------------------------------ */
+
+/** 轮询节奏与上限（spec C）：2 秒一次，最多 60 分钟，连续 3 次传输失败就放弃。 */
+const RUN_POLL = {
+  intervalMs: 2_000,
+  timeoutMs: 60 * 60 * 1000,
+  maxFailures: 3,
+  // 一次 push 十几条时，上限太小会让后面的记录永远停在 queued（拿不到 /history 合并）。
+  maxPollers: 24,
+  keep: 500,
+};
+
+/** 默认取历史：连不上就算一次传输失败（由轮询器计数）。 */
+async function fetchHistoryEntry(promptId) {
+  const { client } = await connect(false);
+  if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
+  return await client.history(promptId);
+}
+
+/**
+ * 补跑轮询器工厂。默认值走真 ComfyUI；host-smoke 用 fetchHistory 注入假 client。
+ * 定时器一律 unref：记录追踪不能把 DSH 进程钉住。
+ */
+export function createRunTracker(options = {}) {
+  const stateDir = typeof options.stateDir === 'string' ? options.stateDir : STATE_DIR;
+  const intervalMs = Number.isFinite(options.intervalMs) && options.intervalMs > 0 ? options.intervalMs : RUN_POLL.intervalMs;
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : RUN_POLL.timeoutMs;
+  const maxFailures = Number.isFinite(options.maxFailures) && options.maxFailures > 0 ? options.maxFailures : RUN_POLL.maxFailures;
+  const maxPollers = Number.isFinite(options.maxPollers) && options.maxPollers > 0 ? options.maxPollers : RUN_POLL.maxPollers;
+  const fetchHistory = typeof options.fetchHistory === 'function' ? options.fetchHistory : fetchHistoryEntry;
+  const onDone = typeof options.onDone === 'function'
+    ? options.onDone
+    : () => { try { pruneRuns(stateDir, { keep: RUN_POLL.keep }); } catch { /* 剪枝失败不影响记录 */ } };
+
+  const pollers = new Map();
+
+  function stop(promptId) {
+    const entry = pollers.get(promptId);
+    if (entry === undefined) return false;
+    if (entry.timer !== undefined) clearInterval(entry.timer);
+    pollers.delete(promptId);
+    return true;
+  }
+
+  function stopAll() {
+    for (const promptId of [...pollers.keys()]) stop(promptId);
+  }
+
+  /**
+   * 放弃追踪：状态留在「进行中」（queued 直接记成 running），绝不编造 done/error。
+   * 原因写进一条 warn —— 记录本身不猜，面板也不会看到假完成。
+   */
+  function abandon(promptId, reason) {
+    stop(promptId);
+    try {
+      const run = readRun(stateDir, promptId);
+      if (run !== undefined && (run.status === 'queued' || run.status === 'running')) {
+        updateRun(stateDir, promptId, { status: 'running' });
+      }
+    } catch {
+      /* 状态改写失败就算了，反正记录还在 */
+    }
+    console.warn(`[comfy-studio] 运行记录 ${promptId} ${reason}，停止追踪，状态保留 running。`);
+  }
+
+  async function tick(promptId) {
+    const entry = pollers.get(promptId);
+    if (entry === undefined) return;
+    if (Date.now() - entry.startedAt > timeoutMs) {
+      // 超时放弃：状态留在 running，不编造完成。
+      abandon(promptId, `超过 ${Math.round(timeoutMs / 60000)} 分钟仍未进 /history`);
+      return;
+    }
+    let history;
+    try {
+      history = await fetchHistory(promptId);
+    } catch {
+      if (!pollers.has(promptId)) return;
+      entry.failures += 1;
+      if (entry.failures >= maxFailures) abandon(promptId, `连续 ${entry.failures} 次读 /history 失败`);
+      return;
+    }
+    if (!pollers.has(promptId)) return; // 等历史期间被 dispose / stopAll 了
+    entry.failures = 0;
+    if (history === undefined || history === null) return; // 还没进历史，下一拍再来
+    const status = history !== null && typeof history === 'object' && history.status !== null && typeof history.status === 'object' ? history.status : {};
+    const terminal = status.completed === true || status.status_str === 'success' || status.status_str === 'error';
+    if (!terminal) return;
+    recordHistory(stateDir, promptId, history);
+    stop(promptId);
+    try { onDone(promptId); } catch { /* 剪枝/回调失败不影响记录 */ }
+  }
+
+  function track(promptId) {
+    const id = String(promptId ?? '');
+    if (id === '') return false;
+    if (pollers.has(id)) return true;
+    if (pollers.size >= maxPollers) {
+      console.warn(`[comfy-studio] 运行轮询器已满（${maxPollers}），${id.slice(0, 8)} 的产物只能等下次进队列/手动刷新再合并。`);
+      return false;
+    }
+    const entry = { failures: 0, startedAt: Date.now(), timer: undefined };
+    const timer = setInterval(() => { void tick(id); }, intervalMs);
+    timer?.unref?.();
+    entry.timer = timer;
+    pollers.set(id, entry);
+    return true;
+  }
+
+  return { track, stop, stopAll, active: () => [...pollers.keys()] };
+}
+
+/** 插件自己用的那一个轮询器：与进程同寿，dispose 时 stopAll。 */
+const runTracker = createRunTracker();
+
+/**
+ * 一条运行记录的开始：落盘 + 盯上它的 /history。
+ * 记录是旁路，写失败也不能把已经成功的提交打成失败，所以这里一律吞掉异常。
+ */
+function startRunRecord(input) {
+  try {
+    const run = recordSubmit(STATE_DIR, input);
+    runTracker.track(run.promptId);
+    return run;
+  } catch (error) {
+    console.warn('[comfy-studio] 运行记录写入失败（已提交的任务不受影响）：' + (error instanceof Error ? error.message : String(error)));
+    return undefined;
+  }
+}
+
+/**
+ * 代理一个 client，只为抓住 runRecipe 内部真正入队的那张图与 promptId。
+ * runRecipe 会自己建 client，而工作流在它内部被 H3/Qwen 钩子改过（秒转帧、参考图接线），
+ * 所以只能在 submit 这一层取值 —— 拿配方原图重建是错的。
+ */
+function captureClient(client, onSubmitted) {
+  if (client === undefined || client === null) return undefined;
+  return new Proxy(client, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      if (prop !== 'submit') return value.bind(target);
+      return async (workflow, options = {}) => {
+        const clientId = typeof options.clientId === 'string' && options.clientId !== '' ? options.clientId : randomUUID();
+        const queued = await value.call(target, workflow, { ...options, clientId });
+        try { onSubmitted({ workflow, promptId: queued.promptId, clientId }); } catch { /* 记录不打断运行 */ }
+        return queued;
+      };
+    },
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * HTTP plumbing
+ * ------------------------------------------------------------------ */
+
+function sendJson(res, status, body) {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(text),
+  });
+  res.end(text);
+}
+
+function fail(res, error) {
+  const status = error instanceof ComfyError && error.status ? error.status : 500;
+  sendJson(res, status, { error: error instanceof Error ? error.message : String(error) });
+}
+
+function params(req) {
+  return new URL(req.url ?? '/', 'http://127.0.0.1').searchParams;
+}
+
+async function readBody(req, limit = 48 * 1024 * 1024) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw new ComfyError('请求体过大', 413);
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks);
+  if (raw.length === 0) return undefined;
+  try {
+    return JSON.parse(raw.toString('utf8'));
+  } catch {
+    throw new ComfyError('请求体不是合法 JSON', 400);
+  }
+}
+
+function crossSite(req) {
+  return req.headers['sec-fetch-site'] === 'cross-site';
+}
+
+/* ------------------------------------------------------------------ *
+ * node 风格 handler 的 Fetch 桥
+ *
+ * DSH 对 /api 只开一条 prefix 路由（client/connection/src/index.ts:147-160），
+ * 它的 handler 先 connection.admit(req)，没有浏览器 cookie 就直接 401 —— 宿主
+ * 把鉴权放在 prefix 内部，插件自己的 exact 路由永远轮不到。官方给插件留的出口是
+ * ctx.connection.fetch.register：createSharedFetchHandler 在鉴权通过后先查这张表
+ * （rpc-host.ts:212-223），命中即由插件回答，不再经过 RPC 拦截器。
+ *
+ * 这些 handler 全是 node 风格（req/res + readBody / sendJson / stream.pipe），
+ * 所以桥的方向是 Fetch -> node -> Fetch，而不是把 25 个 handler 重写一遍。
+ * ------------------------------------------------------------------ */
+
+/** Fetch 形态的 JSON 响应：方法不符这类不必进 sink 的提前返回走这里。 */
+function jsonResponse(status, body) {
+  const text = JSON.stringify(body);
+  return new Response(text, {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': String(Buffer.byteLength(text)),
+    },
+  });
+}
+
+/**
+ * 把 Fetch Request 还原成 handler 认识的 node 请求：url 取 pathname + search
+ * （params() 只读 req.url），headers 摊平成单层普通对象（crossSite 只读一个键），
+ * body 用 Readable.fromWeb —— readBody 的 for await 与 upload 的逐块累加都不用改。
+ */
+function toNodeRequest(request) {
+  const url = new URL(request.url);
+  const headers = {};
+  request.headers.forEach((value, key) => {
+    headers[key] = value;
+  });
+  const req = request.body === null ? Readable.from([]) : Readable.fromWeb(request.body);
+  req.method = (request.method ?? 'GET').toUpperCase();
+  req.url = url.pathname + url.search;
+  req.headers = headers;
+  req.httpVersion = '1.1';
+  // 少数分支读 socket.remoteAddress 判断来源；Fetch 这一层只可能是本机宿主。
+  req.socket = { remoteAddress: '127.0.0.1', encrypted: false };
+  return req;
+}
+
+/**
+ * 捕获式 node 响应：只实现 handler 真正用到的那几样（writeHead / setHeader /
+ * write / end / destroy / on('close')），字节直接进 PassThrough。
+ * 不在内存里攒完整 body —— 图库要放 mp4，几十上百 MB 不能整体驻留。
+ */
+class CaptureResponse extends Writable {
+  constructor() {
+    super();
+    this.statusCode = 200;
+    this.headWritten = false;
+    this.headerMap = new Map();
+    this.bodyStream = new PassThrough();
+    // 客户端中途断开时 bodyStream 会被 destroy，没有 error 监听会变成 uncaughtException。
+    this.bodyStream.on('error', () => {});
+  }
+
+  setHeader(name, value) {
+    this.headerMap.set(String(name).toLowerCase(), String(value));
+  }
+
+  getHeader(name) {
+    return this.headerMap.get(String(name).toLowerCase());
+  }
+
+  removeHeader(name) {
+    this.headerMap.delete(String(name).toLowerCase());
+  }
+
+  writeHead(status, headers) {
+    this.statusCode = status;
+    this.headWritten = true;
+    if (headers !== undefined && headers !== null) {
+      for (const [key, value] of Object.entries(headers)) this.setHeader(key, value);
+    }
+    return this;
+  }
+
+  _write(chunk, encoding, callback) {
+    if (this.bodyStream.destroyed) {
+      callback();
+      return;
+    }
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding === 'buffer' ? 'utf8' : encoding ?? 'utf8');
+    // 消费端（bridge）还没开始读时先把数据压在这里，靠 Writable 的背压停住生产者。
+    if (this.bodyStream.write(buffer)) callback();
+    else this.bodyStream.once('drain', callback);
+  }
+
+  _final(callback) {
+    if (!this.bodyStream.destroyed) this.bodyStream.end();
+    callback();
+  }
+
+  _destroy(error, callback) {
+    if (!this.bodyStream.destroyed) this.bodyStream.destroy();
+    callback(error);
+  }
+
+  toResponse() {
+    const status = Number.isInteger(this.statusCode) && this.statusCode >= 200 && this.statusCode <= 599 ? this.statusCode : 200;
+    const headers = new Headers();
+    for (const [key, value] of this.headerMap) headers.set(key, value);
+    // 断开/出错后 bodyStream 已销毁：回空 body，不要把一条坏的流交给 bridge。
+    if (this.bodyStream.destroyed) return new Response(null, { status, headers });
+    if (status === 204 || status === 304) return new Response(null, { status, headers });
+    return new Response(Readable.toWeb(this.bodyStream), { status, headers });
+  }
+}
+
+/**
+ * 一条 ROUTES 表项 -> 一个 connection.fetch 路由的 fetch 函数。
+ * 方法检查与错误映射跟原来的 webServer 包装逐字对齐：
+ *   - 方法不符 -> 405 JSON（原包装就有的行为，不能因为换注册表就丢）
+ *   - 带 report 的业务错误 -> { error, report }，其余 ComfyError -> 自己的 status
+ */
+function toFetchRoute(handler, method) {
+  return async (request) => {
+    if ((request.method ?? 'GET').toUpperCase() !== method) {
+      return jsonResponse(405, { error: `只支持 ${method}` });
+    }
+    const res = new CaptureResponse();
+    // 浏览器中途关页面/拖进度：把 Fetch 的 abort 传导给 handler 的 res.on('close')。
+    if (request.signal !== undefined && typeof request.signal.addEventListener === 'function') {
+      request.signal.addEventListener('abort', () => {
+        res.destroy();
+      }, { once: true });
+    }
+    try {
+      await handler(toNodeRequest(request), res);
+    } catch (error) {
+      if (!res.destroyed) {
+        if (error && typeof error === 'object' && 'report' in error) {
+          sendJson(res, error.status ?? 400, { error: error.message, report: error.report });
+        } else {
+          fail(res, error);
+        }
+      }
+    }
+    // handler 已经写过头（含 stream.pipe(res) 的流式响应）就交给它自己 end：
+    // 这里主动 end 会把还没流进来的视频字节截断成 0。只有「什么都没写」才兜底。
+    if (!res.headWritten && !res.writableEnded && !res.destroyed) res.end();
+    return res.toResponse();
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * Route registration
+ * ------------------------------------------------------------------ */
+
+/** Connection + client, remembering which base answered. */
+async function connect(force = false) {
+  const { base, config } = await discoverBase(force);
+  const client = base === undefined ? undefined : makeClient(requireBase(base), config.apiKey);
+  return { base, config, client };
+}
+
+/** Live node schema, cached for a few minutes because /object_info is multi-MB. */
+async function nodeSchema(client, force = false) {
+  const now = Date.now();
+  if (!force && schemaCache.nodes && schemaCache.base === client.base && now - schemaCache.at < 240_000) {
+    return schemaCache.nodes;
+  }
+  const raw = await client.objectInfo();
+  const nodes = compactObjectInfo(raw);
+  schemaCache = { base: client.base, at: now, nodes };
+  return nodes;
+}
+
+/* ------------------------------------------------------------------ *
+ * Route handlers
+ * ------------------------------------------------------------------ */
+
+async function handleStatus(req, res) {
+  let connected;
+  try {
+    connected = await connect(params(req).get('refresh') === '1');
+  } catch (error) {
+    // studioDir / python 没配置属于「离线」，不是服务端故障：面板的两灯照常渲染，
+    // hint 直接带 resolveConnection() 那句修复指引，不让状态请求打成 500。
+    if (!(error instanceof ComfyError)) throw error;
+    sendJson(res, 200, {
+      online: false,
+      baseUrl: undefined,
+      config: undefined,
+      gpu: gpuInfo(),
+      instances: instances(undefined),
+      hint: error.message,
+    });
+    return;
+  }
+  const { base, config, client } = connected;
+  if (base === undefined) {
+    sendJson(res, 200, {
+      online: false,
+      baseUrl: undefined,
+      config: { port: config.port, gatewayPort: config.gatewayPort, studioDir: config.studioDir, python: config.python, candidates: config.candidates },
+      gpu: gpuInfo(),
+      instances: instances(config),
+      hint: 'ComfyUI 未监听。点「启动 ComfyUI」会先探活复用，没在跑就直接拉起 python main.py 再轮询到在线（8188 一套实例同时服务图像与视频）。',
+    });
+    return;
+  }
+  const [stats, queue] = await Promise.all([
+    client.systemStats().catch(() => undefined),
+    client.queue().catch(() => undefined),
+  ]);
+  const devices = Array.isArray(stats?.devices) ? stats.devices : [];
+  sendJson(res, 200, {
+    online: true,
+    baseUrl: base,
+    comfy: {
+      version: stats?.system?.comfyui_version ?? stats?.system?.comfyui ?? undefined,
+      python: stats?.system?.python_version,
+      os: stats?.system?.os,
+      devices: devices.map((d) => ({
+        name: d.name,
+        type: d.type,
+        vramTotal: d.vram_total,
+        vramFree: d.vram_free,
+        torchVramTotal: d.torch_vram_total,
+        torchVramFree: d.torch_vram_free,
+      })),
+      ramFree: stats?.system?.ram_free,
+    },
+    queue: {
+      running: Array.isArray(queue?.queue_running) ? queue.queue_running.length : 0,
+      pending: Array.isArray(queue?.queue_pending) ? queue.queue_pending.length : 0,
+      runningIds: (queue?.queue_running ?? []).map((e) => e?.[1]).filter((v) => typeof v === 'string'),
+      pendingIds: (queue?.queue_pending ?? []).map((e) => e?.[1]).filter((v) => typeof v === 'string'),
+    },
+    config: { port: config.port, gatewayPort: config.gatewayPort, studioDir: config.studioDir },
+    instances: instances(config),
+  });
+}
+
+async function handleStart(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const { base, config } = await connect(true);
+  if (base !== undefined) {
+    sendJson(res, 200, { ok: true, already: true, baseUrl: base, hint: 'ComfyUI 已在线，无需再次启动。' });
+    return;
+  }
+  const gpu = gpuInfo();
+  const result = await startService(config);
+  if (result.ok) {
+    sendJson(res, 200, { ok: true, ...result, gpu, hint: result.message });
+    return;
+  }
+  sendJson(res, 503, { ok: false, error: result.message, ...result, gpu });
+}
+
+async function handleRelease(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const { config } = await connect(false);
+  const result = releaseService(config);
+  sendJson(res, result.ok ? 200 : 409, { ...result, gpu: gpuInfo(), instances: instances(config) });
+}
+
+async function handleNodes(req, res) {
+  const query = params(req);
+  const { client } = await connect(query.get('refresh') === '1');
+  if (client === undefined) {
+    sendJson(res, 200, { online: false, nodes: {}, categories: [], count: 0, hint: 'ComfyUI 未运行，节点库不可用。启动后自动加载。' });
+    return;
+  }
+  const nodes = await nodeSchema(client, query.get('refresh') === '1');
+  const search = (query.get('q') ?? '').trim().toLowerCase();
+  const category = (query.get('category') ?? '').trim();
+  const limit = Number(query.get('limit') ?? 0);
+  const categories = new Map();
+  const filtered = {};
+  for (const [cls, def] of Object.entries(nodes)) {
+    categories.set(def.category, (categories.get(def.category) ?? 0) + 1);
+    if (category !== '' && !def.category.startsWith(category)) continue;
+    if (search !== '' && !cls.toLowerCase().includes(search) && !def.category.toLowerCase().includes(search)) continue;
+    filtered[cls] = def;
+  }
+  const keys = Object.keys(filtered);
+  const finalNodes = limit > 0 ? Object.fromEntries(keys.slice(0, limit).map((k) => [k, filtered[k]])) : filtered;
+  sendJson(res, 200, {
+    online: true,
+    count: keys.length,
+    total: Object.keys(nodes).length,
+    categories: [...categories.entries()].map(([path, n]) => ({ path, count: n })).sort((a, b) => a.path.localeCompare(b.path)),
+    nodes: finalNodes,
+  });
+}
+
+/**
+ * 外部（脚本 / 其它客户端）直接 push 给 ComfyUI 的任务没有 runs 快照：
+ * /queue 的 entry[2] 就是完整节点图，第一次见到就补一份，之后永远可查参数。
+ * 队列本身就是最新的状态证据，所以顺带把 running/queued 标对，不留「永远排队中」。
+ */
+function adoptQueueSnapshot(list, status) {
+  for (const entry of Array.isArray(list) ? list : []) {
+    const promptId = typeof entry?.[1] === 'string' ? entry[1] : '';
+    const graph = entry?.[2];
+    if (promptId === '' || graph === null || typeof graph !== 'object' || Array.isArray(graph)) continue;
+    try {
+      let record = readRun(STATE_DIR, promptId);
+      if (record === undefined) {
+        recordSubmit(STATE_DIR, {
+          promptId,
+          source: 'external',
+          workflow: graph,
+          clientId: typeof entry?.[3]?.client_id === 'string' ? entry[3].client_id : '',
+        });
+        runTracker.track(promptId);
+        record = readRun(STATE_DIR, promptId);
+      }
+      if (record === undefined) continue;
+      const terminal = record.status === 'done' || record.status === 'error'
+        || record.status === 'cancelled' || record.status === 'canceled';
+      if (record.status !== status && !terminal) {
+        updateRun(STATE_DIR, promptId, { status });
+      }
+    } catch {
+      /* 快照是旁路，写不进去不影响队列查询 */
+    }
+  }
+}
+
+async function handleQueue(req, res) {
+  const { client } = await connect(false);
+  if (client === undefined) {
+    sendJson(res, 200, { online: false, running: [], pending: [] });
+    return;
+  }
+  const queue = await client.queue();
+  const shape = (list) =>
+    (Array.isArray(list) ? list : []).map((entry) => ({
+      number: entry?.[0],
+      promptId: entry?.[1],
+      prompt: entry?.[2],
+      extraData: entry?.[3],
+    }));
+  const running = shape(queue?.queue_running);
+  const pending = shape(queue?.queue_pending);
+  // 只读路由不改变队列本身；这里只顺手补旁路快照，异常已在函数内吞掉。
+  adoptQueueSnapshot(running, 'running');
+  adoptQueueSnapshot(pending, 'queued');
+  sendJson(res, 200, { online: true, running, pending });
+}
+
+async function handleQueueOp(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req, 256 * 1024)) ?? {};
+  const { client } = await connect(false);
+  if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
+  if (body.clear === true) {
+    await client.clearQueue();
+    // 队列都清了，补跑轮询器没有继续盯的理由（否则每条要空转到 60 分钟超时）。
+    runTracker.stopAll();
+    sendJson(res, 200, { ok: true, cleared: true });
+    return;
+  }
+  const ids = Array.isArray(body.delete) ? body.delete.map(String) : [];
+  if (ids.length === 0) throw new ComfyError('delete 需要 prompt id 数组', 400);
+  await client.deleteQueueItems(ids);
+  for (const id of ids) runTracker.stop(id);
+  sendJson(res, 200, { ok: true, deleted: ids });
+}
+
+async function prepareWorkflow(body, client) {
+  const raw = body.workflow;
+  if (!raw) throw new ComfyError('缺少 workflow', 400);
+  let nodes;
+  if (body.skipValidation !== true && client !== undefined) {
+    nodes = await nodeSchema(client);
+  }
+  const normalized = normalizeWorkflow(raw, nodes);
+  const clean = stripEditorFields(resolveRefs(normalized));
+  const report = validateWorkflow(clean, nodes);
+  if (body.validateOnly !== true && report.errors.length > 0) {
+    throw Object.assign(new ComfyError(`工作流校验失败：${report.errors.slice(0, 6).join('；')}`, 400), { report });
+  }
+  return { workflow: clean, normalized, report };
+}
+
+/**
+ * 这次提交的类别（Task 10 的记录富化）：带 recipe 的是「按配方跑」，其余是画布 POST /prompt。
+ * 老记录没有 kind 字段，客户端一律按 workflowName 的 recipe: 前缀兜底，所以这里缺字段也不算坏。
+ */
+function jobShape(body) {
+  const recipe = typeof body?.recipe === 'string' && body.recipe.trim() !== '' ? body.recipe.trim() : undefined;
+  return { kind: recipe === undefined ? 'canvas' : 'recipe', recipe };
+}
+
+async function handlePrompt(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req)) ?? {};
+  const { client } = await connect(false);
+  if (client === undefined) throw new ComfyError('ComfyUI 未运行，无法提交', 503);
+  const { workflow, report } = await prepareWorkflow(body, client);
+  if (body.validateOnly === true) {
+    sendJson(res, 200, { ok: report.ok, report, workflow });
+    return;
+  }
+  const promptId = typeof body.promptId === 'string' && /^[a-zA-Z0-9-]{6,64}$/.test(body.promptId) ? body.promptId : randomUUID();
+  // clientId 由我们自己发：运行记录要写下「这次提交用的是哪个 client」（ComfyUI 只把
+  // executing / progress 单播给这个 id），submit 内部就不必再随机一个出来。
+  const clientId = randomUUID();
+  let queued;
+  try {
+    queued = await client.submit(workflow, { promptId, front: body.front === true, clientId });
+  } catch (error) {
+    // ComfyUI 的 400 带 node_errors：把「哪个节点哪个字段」翻成人能读的清单。
+    const nodeErrors = error?.body?.node_errors;
+    if (nodeErrors && typeof nodeErrors === 'object') {
+      const lines = [];
+      for (const [nodeId, detail] of Object.entries(nodeErrors)) {
+        const cls = typeof detail?.class_type === 'string' ? detail.class_type : '';
+        const messages = (Array.isArray(detail?.errors) ? detail.errors : [])
+          .map((item) => item?.message || item?.type || '')
+          .filter((text) => text !== '')
+          .join('；');
+        if (messages !== '' || cls !== '') lines.push(`节点 ${nodeId}${cls === '' ? '' : `(${cls})`}: ${messages || '参数不合法'}`);
+      }
+      if (lines.length > 0) {
+        error.message = `ComfyUI 拒绝了工作流：${lines.slice(0, 8).join('｜')}`;
+        error.report = { ok: false, errors: lines, warnings: report.warnings };
+      }
+    }
+    throw error;
+  }
+  rememberJob({
+    promptId: queued.promptId,
+    number: queued.number,
+    at: new Date().toISOString(),
+    workflowName: typeof body.name === 'string' ? body.name : '',
+    nodeCount: Object.keys(workflow).length,
+    libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
+    ...jobShape(body),
+  });
+  // 画布提交：工作流就在手上，直接落一份运行记录并盯上它的 /history。
+  startRunRecord({
+    promptId: queued.promptId,
+    source: 'canvas',
+    workflow,
+    clientId,
+  });
+  sendJson(res, 200, { ok: true, promptId: queued.promptId, number: queued.number, warnings: report.warnings, nodeErrors: queued.nodeErrors });
+}
+
+async function handleCancel(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req, 64 * 1024)) ?? {};
+  const { client } = await connect(false);
+  if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
+  if (body.clear === true) {
+    await client.clearQueue();
+    runTracker.stopAll();
+    sendJson(res, 200, { ok: true, cleared: true });
+    return;
+  }
+  if (typeof body.promptId !== 'string') throw new ComfyError('需要 promptId 或 clear:true', 400);
+  const result = await client.cancel(body.promptId);
+  // 中断了就别再盯 /history：轮询器空转到 60 分钟超时只是白烧请求。
+  runTracker.stop(body.promptId);
+  sendJson(res, 200, { ok: true, ...result });
+}
+
+async function handleHistory(req, res) {
+  const query = params(req);
+  const { client } = await connect(false);
+  if (client === undefined) {
+    sendJson(res, 200, { online: false, entry: undefined, files: [] });
+    return;
+  }
+  const id = query.get('id');
+  if (id === null || id === '') {
+    const recent = await client.recentHistory(Number(query.get('limit') ?? 20));
+    sendJson(res, 200, { online: true, recent: recent.map((entry) => ({ promptId: entry.promptId, status: entry.status?.status_str ?? 'unknown', outputs: Object.keys(entry.outputs ?? {}) })) });
+    return;
+  }
+  const result = await client.outputs(id);
+  sendJson(res, 200, { online: true, promptId: id, status: result.status, error: result.error, files: result.files });
+}
+
+async function handleView(req, res) {
+  const query = params(req);
+  const filename = query.get('filename');
+  if (filename === null || filename === '') throw new ComfyError('缺少 filename', 400);
+  const { client } = await connect(false);
+  if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
+  // 转发 Range：视频才拖得动进度，也才能边下边播。
+  const range = req.headers.range;
+  const response = await client.view({ filename, subfolder: query.get('subfolder') ?? '', type: query.get('type') ?? 'output' },
+    range ? {range} : {});
+  if (!response.ok || response.body === null) {
+    sendJson(res, response.status === 200 ? 502 : response.status, { error: `ComfyUI /view 返回 ${response.status}` });
+    return;
+  }
+  const type = response.headers.get('content-type') ?? guessContentType(filename);
+  const length = response.headers.get('content-length');
+  const encoded = response.headers.get('content-encoding');
+  const headers = {
+    'content-type': type,
+    'cache-control': 'private, max-age=120',
+    'accept-ranges': response.headers.get('accept-ranges') ?? 'bytes',
+  };
+  const contentRange = response.headers.get('content-range');
+  if (contentRange !== null) headers['content-range'] = contentRange;
+  // 只有未压缩的响应才能照搬 content-length，否则长度与实际字节不符、浏览器会截断。
+  if (length !== null && (encoded === null || encoded === 'identity')) headers['content-length'] = length;
+  res.writeHead(response.status === 206 ? 206 : 200, headers);
+  const stream = Readable.fromWeb(response.body);
+  // 用户中途关页面/中断几十 MB 视频是常态：没有 error 监听会变成 uncaughtException，打死 DSH 主进程。
+  stream.on('error', () => { try { res.destroy(); } catch { /* 已断开 */ } });
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
+async function handleUpload(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const contentType = req.headers['content-type'] ?? '';
+  if (!contentType.startsWith('multipart/form-data')) throw new ComfyError('需要 multipart/form-data', 415);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 256 * 1024 * 1024) throw new ComfyError('上传文件过大', 413);
+    chunks.push(chunk);
+  }
+  const body = Buffer.concat(chunks);
+  const { client } = await connect(false);
+  if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
+  const response = await client.raw('/upload/image', { method: 'POST', headers: { 'content-type': contentType }, body });
+  const text = await response.text();
+  if (!response.ok) throw new ComfyError(`上传失败：HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ''}`, response.status);
+  sendJson(res, 200, text === '' ? {} : JSON.parse(text));
+}
+
+async function handleLibrary(req, res) {
+  const query = params(req);
+  const id = query.get('id');
+  if (id !== null && id !== '') {
+    const entry = readLibrary(id);
+    sendJson(res, 200, entry);
+    return;
+  }
+  sendJson(res, 200, { items: listLibrary() });
+}
+
+async function handleLibrarySave(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req)) ?? {};
+  if (!body.workflow || typeof body.workflow !== 'object') throw new ComfyError('缺少 workflow', 400);
+  const entry = saveLibrary(body);
+  sendJson(res, 200, { ok: true, ...entry });
+}
+
+async function handleLibraryDelete(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req, 64 * 1024)) ?? {};
+  if (typeof body.id !== 'string') throw new ComfyError('缺少 id', 400);
+  sendJson(res, 200, { ok: true, ...deleteLibrary(body.id) });
+}
+
+/**
+ * 额外模板来源（全部只读，一个字节都不往这些目录写）：
+ *  - ComfyUI 自己的 user/default/workflows：ComfyUI 前端「保存工作流」写这里；
+ *  - ComfyUI 目录的同级 comfy-workflows / workflows：历史项目仓库就堆在这；
+ *  - config.json 的 workflowDirs：想再加目录就写这个数组。
+ * 只收「存在」的目录，坏路径静默跳过——扫描来源不该让模板列表整体失败。
+ */
+function extraTemplateRoots() {
+  const dirs = [];
+  let studioDir = '';
+  try {
+    const info = resolveConnection();
+    studioDir = typeof info.studioDir === 'string' ? info.studioDir : '';
+  } catch { studioDir = ''; }
+  if (studioDir !== '') {
+    const parent = dirname(studioDir);
+    dirs.push(join(studioDir, 'user', 'default', 'workflows'));
+    dirs.push(join(parent, 'comfy-workflows'));
+    dirs.push(join(parent, 'workflows'));
+  }
+  try {
+    const own = JSON.parse(readFileSync(join(STATE_DIR, 'config.json'), 'utf8'));
+    if (Array.isArray(own && own.workflowDirs)) {
+      for (const dir of own.workflowDirs) {
+        if (typeof dir === 'string' && dir.trim() !== '') dirs.push(dir.trim());
+      }
+    }
+  } catch { /* 没有 config.json 或坏 JSON：只用推导目录 */ }
+  return dirs.filter((dir) => { try { return existsSync(dir); } catch { return false; } });
+}
+
+/**
+ * 模板来源：(a) 本包自带的 workflows/；(b) 统一实例的
+ * ~/.dsh/comfy-studio/workflows（**递归**扫，h3/ 子目录也在内）；(c) extraTemplateRoots()。
+ * 已卸载的 dsh-h3-video 留下的 ~/.dsh/h3-video/workflows 不再作为来源：
+ * 那是旧插件的尸体，扫它只会把 2 个过期模板当成真货。
+ */
+function templateRoots() {
+  const roots = [];
+  if (existsSync(BUNDLED_TEMPLATES)) roots.push(BUNDLED_TEMPLATES);
+  roots.push(UNIFIED_TEMPLATES);
+  for (const dir of extraTemplateRoots()) {
+    if (!roots.includes(dir)) roots.push(dir);
+  }
+  return roots;
+}
+
+/** 递归列出一个根下的 .json，记下自己的目录与相对路径（相对路径用来认 h3/ 子树）。 */
+function walkTemplateFiles(root) {
+  const found = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith('.json')) continue;
+      found.push({ dir, file: entry.name, relative: relative(root, full).split('\\').join('/') });
+    }
+  };
+  walk(root);
+  return found;
+}
+
+export function templateFiles() {
+  const items = [];
+  const seen = new Set();
+  for (const root of templateRoots()) {
+    for (const entry of walkTemplateFiles(root)) {
+      const id = entry.file.replace(/\.json$/, '');
+      if (seen.has(id)) continue;
+      try {
+        const workflow = JSON.parse(readFileSync(join(entry.dir, entry.file), 'utf8'));
+        if (!workflow || typeof workflow !== 'object') continue;
+        const nodes = Object.values(workflow).filter((n) => n && typeof n === 'object' && typeof n.class_type === 'string');
+        if (nodes.length === 0) continue;
+        const classes = [...new Set(nodes.map((n) => n.class_type))];
+        // h3 标签看两件事：文件在 h3/ 子树里，或图里用了 H3 节点。迁移后的模板两条都成立。
+        const inH3Tree = entry.relative.split('/').some((part) => part.toLowerCase() === 'h3');
+        const h3 = inH3Tree || classes.includes('MiniMaxH3ImageToVideo') || classes.includes('MiniMaxH3ReferenceToVideo');
+        items.push({
+          id,
+          name: id,
+          file: entry.file,
+          source: 'dsh-comfy-studio',
+          // origin = 这个模板来自哪个目录（外部仓库与自带模板一眼分得开）
+          origin: basename(root),
+          nodeCount: nodes.length,
+          classes,
+          tags: h3 ? ['h3', 'video'] : ['workflow'],
+          // dir 是内部用的绝对目录（重新读取模板内容时要用），对外一律经 publicTemplate() 剥掉。
+          dir: entry.dir,
+        });
+        seen.add(id);
+      } catch {
+        /* skip unreadable template */
+      }
+    }
+  }
+  return items;
+}
+
+/**
+ * 统一工作流索引：模板 / 工作流库 / 配方 base 合成一份。
+ * 工作流是本体（节点图，参数手填），配方只是挂在它下面的预置参数版本——
+ * 所以每个工作流都带 recipeCount / recipeIds。去重口径是结构签名（节点类型 + 连线拓扑），
+ * 改参数不会把同一张图分裂成两个工作流。
+ */
+export function listWorkflows() {
+  const items = [];
+  const bySig = new Map();
+  for (const tpl of templateFiles()) {
+    let signature = '';
+    try {
+      signature = workflowSignature(JSON.parse(readFileSync(join(tpl.dir, tpl.file), 'utf8')));
+    } catch { signature = ''; }
+    const item = {
+      id: tpl.id,
+      name: tpl.name,
+      source: 'template',
+      origin: tpl.origin,
+      nodeCount: tpl.nodeCount,
+      tags: tpl.tags,
+      classes: tpl.classes,
+      signature,
+      recipeCount: 0,
+      recipeIds: [],
+    };
+    items.push(item);
+    if (signature !== '' && !bySig.has(signature)) bySig.set(signature, item);
+  }
+  for (const entry of listLibrary()) {
+    let signature = '';
+    try { signature = workflowSignature(readLibrary(entry.id).workflow); } catch { signature = ''; }
+    const item = {
+      id: entry.id,
+      name: entry.name,
+      source: 'library',
+      origin: 'library',
+      nodeCount: entry.nodeCount,
+      tags: Array.isArray(entry.tags) ? entry.tags : [],
+      classes: [],
+      signature,
+      recipeCount: 0,
+      recipeIds: [],
+    };
+    items.push(item);
+    if (signature !== '' && !bySig.has(signature)) bySig.set(signature, item);
+  }
+  for (const group of groupRecipes(loadRecipes({ slim: true }))) {
+    const hit = bySig.get(group.signature);
+    const ids = group.recipes.map((recipe) => recipe.id);
+    if (hit !== undefined) {
+      hit.recipeCount = group.recipes.length;
+      hit.recipeIds = ids;
+      continue;
+    }
+    // 磁盘上没有这张图的独立文件：它的本体就住在配方里，这里单列，UI 与工具都能直接选。
+    items.push({
+      id: group.id,
+      name: '工作流 ' + group.signature.slice(0, 6),
+      source: 'recipe-base',
+      origin: 'recipes',
+      nodeCount: group.nodeCount,
+      tags: group.kinds,
+      classes: group.classes,
+      signature: group.signature,
+      recipeCount: group.recipes.length,
+      recipeIds: ids,
+    });
+  }
+  items.sort((left, right) => right.recipeCount - left.recipeCount || left.nodeCount - right.nodeCount);
+  return items;
+}
+
+/** 按 id 取节点图：template / library / recipe-base 三种来源，未指定时依次尝试。 */
+export function readWorkflow(id, source) {
+  const wanted = String(id === undefined || id === null ? '' : id).trim();
+  if (wanted === '') throw new ComfyError('需要工作流 id', 400);
+  const kind = typeof source === 'string' ? source : '';
+  if (kind === 'template' || kind === '') {
+    const match = templateFiles().find((item) => item.id === wanted || item.file === wanted);
+    if (match) {
+      return {
+        id: match.id, name: match.name, source: 'template', origin: match.origin,
+        workflow: JSON.parse(readFileSync(join(match.dir, match.file), 'utf8')),
+      };
+    }
+    if (kind === 'template') throw new ComfyError(`找不到模板 ${wanted}`, 404);
+  }
+  if (kind === 'library' || kind === '') {
+    try {
+      const entry = readLibrary(wanted);
+      return { id: entry.id, name: entry.name, source: 'library', origin: 'library', workflow: entry.workflow ?? {} };
+    } catch (error) {
+      if (kind === 'library') throw error;
+    }
+  }
+  const group = groupRecipes(loadRecipes({ slim: true }))
+    .find((item) => item.id === wanted || item.signature === wanted);
+  if (!group) throw new ComfyError(`找不到工作流 ${wanted}`, 404);
+  const first = group.recipes[0];
+  if (!first) throw new ComfyError(`工作流 ${wanted} 没有可读取的配方`, 404);
+  const recipe = readRecipe(first.id);
+  return {
+    id: group.id,
+    name: '工作流 ' + group.signature.slice(0, 6),
+    source: 'recipe-base',
+    origin: 'recipes',
+    workflow: recipe.workflow ?? {},
+    recipeCount: group.recipes.length,
+  };
+}
+
+function handleWorkflows(req, res) {
+  const query = params(req);
+  const id = query.get('id');
+  if (id !== null && id !== '') {
+    sendJson(res, 200, readWorkflow(id, query.get('source') ?? undefined));
+    return;
+  }
+  sendJson(res, 200, { items: listWorkflows() });
+}
+
+/** 模板对外的形状：id / name / file / source / nodeCount / classes / tags（不含内部 dir）。 */
+function publicTemplate(item) {
+  const { dir: _dir, ...rest } = item;
+  return rest;
+}
+
+async function handleTemplates(req, res) {
+  const query = params(req);
+  const id = query.get('id');
+  const items = templateFiles();
+  if (id !== null && id !== '') {
+    const match = items.find((item) => item.id === id || item.file === id);
+    if (!match) throw new ComfyError(`找不到模板 ${id}`, 404);
+    const workflow = JSON.parse(readFileSync(join(match.dir, match.file), 'utf8'));
+    sendJson(res, 200, { ...publicTemplate(match), workflow });
+    return;
+  }
+  sendJson(res, 200, { items: items.map(publicTemplate) });
+}
+
+/** 产物目录：images 与 videos；404 时要原样报给调用方。 */
+function outputDirs() {
+  return [join(OUTPUT_DIR, 'images'), join(OUTPUT_DIR, 'videos')];
+}
+
+/** 在 images/ 与 videos/ 里按 <taskId>.<ext> 找产物，返回命中的文件或查过的目录。 */
+function findOutput(taskId) {
+  const dirs = outputDirs();
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      const stem = name.slice(0, name.length - extname(name).length);
+      if (stem !== taskId) continue;
+      // 只服务 guessContentType 认得出的媒体类型：probeB.exe 之类一律当作没有，
+      // 否则 /output 会当真回一段 application/octet-stream。
+      if (guessContentType(name) === 'application/octet-stream') continue;
+      const file = join(dir, name);
+      try {
+        const stat = statSync(file);
+        if (!stat.isFile()) continue;
+        return { file, dir, size: stat.size };
+      } catch {
+        continue;
+      }
+    }
+  }
+  return { dirs };
+}
+
+/** 只认单段 bytes=a-b；返回 undefined 表示不按 Range 处理，null 表示不可满足。 */
+function parseRange(text, size) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(text ?? '').trim());
+  if (!match) return undefined;
+  const [, rawStart, rawEnd] = match;
+  if (rawStart === '' && rawEnd === '') return undefined;
+  let start;
+  let end;
+  if (rawStart === '') {
+    const suffix = Number(rawEnd);
+    if (!Number.isInteger(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd === '' ? size - 1 : Number(rawEnd);
+  }
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= size) return null;
+  return { start, end: Math.min(end, size - 1) };
+}
+
+/** 按 taskId 直接回放落盘产物；视频必须支持 Range，否则进度条拖不动。 */
+async function handleOutput(req, res) {
+  const query = params(req);
+  const taskId = String(query.get('id') ?? '').trim();
+  const dirs = outputDirs();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(taskId)) {
+    sendJson(res, 400, { error: `id 不合法：${taskId === '' ? '（空）' : taskId}`, checked: dirs });
+    return;
+  }
+  const found = findOutput(taskId);
+  if (found.file === undefined) {
+    // 404 的 body 写清查过哪些目录，省得人对着空响应猜是不是路径不对。
+    sendJson(res, 404, { error: `找不到任务 ${taskId} 的产物`, checked: found.dirs });
+    return;
+  }
+  const total = found.size;
+  const requested = req.headers?.range;
+  const range = parseRange(requested, total);
+  if (range === null) {
+    const body = JSON.stringify({ error: `Range ${String(requested)} 超出文件大小 ${total}`, size: total });
+    res.writeHead(416, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-range': `bytes */${total}`,
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(body);
+    return;
+  }
+  const start = range === undefined ? 0 : range.start;
+  const end = range === undefined ? total - 1 : range.end;
+  const headers = {
+    'content-type': guessContentType(found.file),
+    'accept-ranges': 'bytes',
+    'cache-control': 'private, max-age=300',
+    'content-length': String(Math.max(0, end - start + 1)),
+  };
+  if (range !== undefined) headers['content-range'] = `bytes ${start}-${end}/${total}`;
+  res.writeHead(range === undefined ? 200 : 206, headers);
+  if (total === 0) {
+    res.end();
+    return;
+  }
+  const stream = createReadStream(found.file, { start, end });
+  // 用户中途关页面/拖进度是常态：没有 error 监听会变成 uncaughtException。
+  stream.on('error', () => {
+    try {
+      res.destroy();
+    } catch {
+      /* 已断开 */
+    }
+  });
+  if (typeof res.on === 'function') res.on('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
+async function handleJobs(req, res) {
+  sendJson(res, 200, { items: listJobs() });
+}
+
+/* ------------------------------------------------------------------ *
+ * 创作台路由：配方列表 / 单份配方 / 跑配方 / 存配方 / 图库
+ * ------------------------------------------------------------------ */
+
+/** 只认 image / video：kind 拼错要立刻 400，不能静默当成「全部」。 */
+function kindParam(query) {
+  const raw = (query.get('kind') ?? '').trim().toLowerCase();
+  if (raw === '') return undefined;
+  if (raw !== 'image' && raw !== 'video') throw new ComfyError(`kind 只能是 image 或 video，收到 ${raw}`, 400);
+  return raw;
+}
+
+/** GET recipes?kind= —— 创作台左栏：只回元数据 + ui，不带 workflow（59 份配方带图有几十 MB）。 */
+async function handleRecipes(req, res) {
+  const items = loadRecipes({ kind: kindParam(params(req)), slim: true });
+  // 两级视图：groups 是 base 工作流（工作流是本体，配方是它下面的预置参数版本）；
+  // items 保持扁平，旧客户端与工具调用不受影响。
+  sendJson(res, 200, { items, groups: groupRecipes(items) });
+}
+
+/** POST recipe {id} —— 切到某份配方时取完整内容（含 workflow，供表单回填与复现）。 */
+async function handleRecipe(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req, 256 * 1024)) ?? {};
+  const id = typeof body.id === 'string' ? body.id.trim() : '';
+  if (id === '') throw new ComfyError('需要 id：要读哪一份配方', 400);
+  // 未知 id 由 readRecipe 抛 ComfyError(404)「找不到配方 X」，与 templates 的 404 同一套话术。
+  sendJson(res, 200, readRecipe(id));
+}
+
+/**
+ * POST recipe/run {recipe, params, wait_seconds?, floor_mib?}
+ *
+ * 与 comfy_recipe_run 走同一条 runRecipe（同样挂 H3/Qwen 的 validate + prepare 钩子），
+ * 不另写执行路径。成功后在 outputs/.meta/<taskId>.json 落一份图库侧车：
+ * 图库靠它「点开看参数 / 一键复现」。
+ * floor_mib 为前向兼容而接受（校验形状后忽略）：生成前主动腾显存会打断用户正在跑的任务，
+ * 这里绝不向 8188 发 /free。
+ */
+/**
+ * 图库侧车（spec D5）：图库靠它「点开看参数 / 用这些参数再生成」。
+ * 键固定这 7 个，Task 6 的客户端与 Task 7 的端到端验收都按这份形状写。
+ */
+export function recipeRunMeta({ taskId, recipe, kind, params, files, startedAt, elapsed }) {
+  return {
+    taskId: String(taskId ?? ''),
+    recipe: typeof recipe === 'string' ? recipe : '',
+    kind: kind === 'video' ? 'video' : 'image',
+    params: params !== null && typeof params === 'object' ? params : {},
+    files: Array.isArray(files) ? files.filter((item) => typeof item === 'string') : [],
+    startedAt: new Date(startedAt).toISOString(),
+    elapsed: Number.isFinite(elapsed) ? elapsed : 0,
+  };
+}
+
+/**
+ * 把一次成功的配方运行落成图库侧车（spec D5）：<stateDir>/outputs/.meta/<taskId>.json。
+ *
+ * recipe/run 路由与 comfy_recipe_run 工具共用这一处——两边不再各自拼字段，图库里的记录
+ * 不会因为「从面板跑」还是「从会话跑」而漂移。**永不抛错**：产物已经在磁盘上，
+ * 侧车写不进去只该变成一句备注（路由进 warnings，工具进 metaError），绝不能把
+ * 一次成功的生成打成失败。
+ *
+ * @param {{stateDir: string, taskId: string, recipe: string|object, kind?: string,
+ *   params?: object, files?: string[], startedAt: number, elapsed: number}} input
+ *   recipe 给配方对象或 id 字符串都行：对象取 id，字符串原样用。
+ * @returns {{meta: object, file?: string, error?: string}} 失败时 error 是原因，meta 仍返回。
+ */
+export function recordRunMeta({ stateDir, taskId, recipe, kind, params, files, startedAt, elapsed }) {
+  const recipeId = typeof recipe === 'string'
+    ? recipe.trim()
+    : (recipe !== null && typeof recipe === 'object' && typeof recipe.id === 'string' ? recipe.id.trim() : '');
+  const meta = recipeRunMeta({ taskId, recipe: recipeId, kind, params, files, startedAt, elapsed });
+  try {
+    return { meta, file: writeMeta(join(stateDir, 'outputs', '.meta'), meta) };
+  } catch (error) {
+    return { meta, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function handleRecipeRun(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req)) ?? {};
+  const ref = body.recipe;
+  if (typeof ref === 'string') {
+    if (ref.trim() === '') throw new ComfyError('需要 recipe：配方 id 或配方对象', 400);
+  } else if (ref === null || typeof ref !== 'object') {
+    throw new ComfyError('需要 recipe：配方 id 或配方对象', 400);
+  }
+  if (body.floor_mib !== undefined && body.floor_mib !== null
+    && !(Number.isInteger(body.floor_mib) && body.floor_mib >= 0)) {
+    throw new ComfyError(`floor_mib 需要是不小于 0 的整数，收到 ${String(body.floor_mib)}`, 400);
+  }
+  // 侧车要写配方 id，所以字符串 id 先读出来：未知 id 也在建连之前就以 404 失败。
+  const recipe = typeof ref === 'string' ? readRecipe(ref.trim()) : ref;
+
+  // 运行记录要的是**真正入队**的那张图：runRecipe 内部会按 H3/Qwen 钩子改工作流
+  // （秒转帧、参考图上传接线），所以用代理 client 在 submit 那一层取值，
+  // 失败（连不上 ComfyUI）就退回原来的错误路径，不影响既有行为。
+  const recipeId = typeof recipe?.id === 'string' && recipe.id !== ''
+    ? recipe.id
+    : (typeof ref === 'string' ? ref.trim() : '');
+  let watcher;
+  try {
+    const { client } = await connect(false);
+    watcher = captureClient(client, (submitted) => {
+      startRunRecord({
+        promptId: submitted.promptId,
+        source: 'recipe',
+        recipe: recipeId,
+        params: body.params,
+        workflow: submitted.workflow,
+        clientId: submitted.clientId,
+      });
+    });
+  } catch {
+    watcher = undefined;
+  }
+
+  const startedMs = Date.now();
+  const result = await runRecipe(
+    recipeRunInput({ recipe, params: body.params, wait_seconds: body.wait_seconds }),
+    { validate: RECIPE_VALIDATE, prepare: RECIPE_PREPARE, returnPending: true, ...(watcher === undefined ? {} : { client: watcher }) },
+  );
+  // 超时未完成：任务已入队，回 202 + prompt_id，前端可以接着轮询，不必把 id 埋在错误里。
+  if (result.pending === true) {
+    sendJson(res, 202, {
+      ok: true,
+      pending: true,
+      promptId: result.taskId,
+      prompt_id: result.taskId,
+      waitedMs: result.timeoutMs,
+      submittedAt: result.submittedAt,
+      hint: `配方已入队但没在 ${Math.round(result.timeoutMs / 1000)} 秒内跑完，任务 ${result.taskId} 仍在队列；用 GET jobs 或 POST history 继续查。`,
+    });
+    return;
+  }
+  const elapsed = Number(((Date.now() - startedMs) / 1000).toFixed(1));
+  const kind = mediaKind(result.filePath) === 'video' ? 'video' : 'image';
+  const files = [result.filePath, result.playbackUrl];
+  const warnings = Array.isArray(result.warnings) ? result.warnings.slice() : [];
+  const metaVerdict = recordRunMeta({
+    stateDir: STATE_DIR,
+    taskId: result.taskId,
+    // 与旧行为逐字一致：对象优先用自身 id，字符串 id 就原样记。
+    recipe: typeof recipe.id === 'string' && recipe.id !== '' ? recipe : (typeof ref === 'string' ? ref : recipe),
+    kind,
+    params: body.params,
+    files,
+    startedAt: startedMs,
+    elapsed,
+  });
+  if (metaVerdict.error) {
+    // 产物已经落盘，侧车写不进去只该变成一句警告，不能把这次生成打成失败。
+    warnings.push(`元数据侧车写入失败：${metaVerdict.error}`);
+  }
+  // 配方运行的 rememberJob 由 recipes.js 在 runRecipe 里写；这里就地补上类别、配方 id 与
+  // 产物绝对路径（不是新记一条），任务记录重启后照样能看缩略图、能一键再跑。
+  if (typeof result.taskId === 'string' && result.taskId !== '') {
+    const jobRecipe = typeof recipe?.id === 'string' && recipe.id !== ''
+      ? recipe.id
+      : (typeof ref === 'string' ? ref.trim() : '');
+    updateJob(result.taskId, {
+      kind: 'recipe',
+      recipe: jobRecipe,
+      files: [result.filePath].filter((path) => typeof path === 'string' && path !== ''),
+    });
+  }
+  sendJson(res, 200, {
+    status: 'done',
+    taskId: result.taskId,
+    kind,
+    files,
+    url: result.playbackUrl,
+    sha256: result.sha256,
+    elapsed_seconds: elapsed,
+    warnings,
+  });
+}
+
+/**
+ * POST recipe/save {id?, kind, name, label, workflow?, bind?, params?, ui?, output}
+ *
+ * 两种语义：
+ *  - 带 workflow：按 kind + name 落一份配方（id 由 kind+name 派生），若同时带 ui 再走
+ *    saveRecipeUi —— 旧 saveRecipe 是整份重写，会把 ui 丢掉，所以 ui 只能单独写。
+ *  - 只给 id + ui：当成「只改这份配方的表单」，saveRecipeUi 只动 ui 段，workflow / params
+ *    字节一个不变。
+ * ui 一律先过 normalizeUi：非法 ui 在写任何文件之前就以 400 失败。
+ */
+async function handleRecipeSave(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req)) ?? {};
+  const ui = body.ui === undefined || body.ui === null ? undefined : normalizeUi(body.ui);
+  const id = typeof body.id === 'string' ? body.id.trim() : '';
+  const hasWorkflow = Boolean(body.workflow) && typeof body.workflow === 'object' && Object.keys(body.workflow).length > 0;
+  if (!hasWorkflow) {
+    if (id === '') throw new ComfyError('需要 workflow（新建配方）或 id + ui（只改已有配方）', 400);
+    if (!ui) throw new ComfyError('只改已有配方时也需要 ui', 400);
+    sendJson(res, 200, saveRecipeUi(id, ui));
+    return;
+  }
+  const saved = saveRecipe({
+    kind: body.kind,
+    name: body.name,
+    label: body.label,
+    workflow: body.workflow,
+    bind: body.bind,
+    params: body.params,
+    output: body.output,
+  });
+  if (ui) saveRecipeUi(saved.id, ui);
+  sendJson(res, 200, { saved: true, id: saved.id, kind: saved.kind, name: saved.name });
+}
+
+/**
+ * 图库默认条数：以前是 60，产物一多就有「磁盘上有、图库里看不见」。
+ * 200 是「一次看不清全部也够用」的折中，需要更多显式传 limit。
+ */
+const GALLERY_DEFAULT_LIMIT = 200;
+
+/* ---------- 图库扫描缓存：目录签名没变、且没超过 TTL，就直接回上一次的结果 ---------- */
+
+/** 一次扫描要「每文件一次 statSync + 一次侧车 readFileSync」，反复刷新时不必每次重扫磁盘。 */
+const GALLERY_CACHE_TTL_MS = 1000;
+const galleryCache = new Map(); // key -> { at, sig, value }
+
+/** 目录 mtime 签名：新增/删除文件都会改父目录 mtime，够用作失效信号。 */
+function galleryDirSig(dir) {
+  if (typeof dir !== 'string' || dir === '') return 0;
+  try {
+    return statSync(dir).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** 手动刷新（?fresh=1）时清空：让「刷新」按钮真的重扫磁盘。 */
+function clearGalleryCache() {
+  galleryCache.clear();
+}
+
+/**
+ * ComfyUI 自己的 output 目录（画布模式 POST /prompt 的产物）。
+ * 路径一律来自 config.json 的 studioDir，不写死盘符；配置缺失时返回 undefined，
+ * 图库照常只列 DSH 自己的产物——打开「包含画布产物」不该因为没配置就报错。
+ */
+function canvasOutputDir() {
+  try {
+    const { studioDir } = resolveConnection();
+    return join(studioDir, 'output');
+  } catch {
+    return undefined;
+  }
+}
+
+/** GET gallery?kind=&limit=&canvas=1 —— 图库 tab：扫 outputs/{images,videos} 与 .meta 侧车。 */
+async function handleGallery(req, res) {
+  const query = params(req);
+  const rawLimit = (query.get('limit') ?? '').trim();
+  let limit = GALLERY_DEFAULT_LIMIT;
+  if (rawLimit !== '') {
+    const parsed = Number(rawLimit);
+    if (!Number.isFinite(parsed) || parsed < 0) throw new ComfyError(`limit 需要是不小于 0 的数字，收到 ${rawLimit}`, 400);
+    limit = Math.trunc(parsed);
+  }
+  // canvas=1 是 opt-in：不带这个参数时 scanGallery 收到的 canvasDir 是 undefined，
+  // 结果与加这个开关之前逐字节一致（host-smoke 的 65 项用例就是这条基线）。
+  const canvasRaw = (query.get('canvas') ?? '').trim().toLowerCase();
+  const includeCanvas = canvasRaw === '1' || canvasRaw === 'true' || canvasRaw === 'yes';
+  // fresh=1 是「用户点了刷新」：先清缓存再扫，避免刚生成的产物被 1 秒缓存挡住。
+  const freshRaw = (query.get('fresh') ?? '').trim().toLowerCase();
+  if (freshRaw === '1' || freshRaw === 'true') clearGalleryCache();
+  const kind = kindParam(query);
+  const metaDir = join(OUTPUT_DIR, '.meta');
+  const canvasDir = includeCanvas ? canvasOutputDir() : undefined;
+  // 缓存键必须含 limit：host-smoke 的「65 项全可见 / limit=60 只回 60」两条用例共用同一份夹具。
+  const cacheKey = [limit, kind ?? '', includeCanvas, canvasDir ?? ''].join('|');
+  const sig = [
+    galleryDirSig(join(OUTPUT_DIR, 'images')),
+    galleryDirSig(join(OUTPUT_DIR, 'videos')),
+    galleryDirSig(metaDir),
+    galleryDirSig(canvasDir),
+  ].join(':');
+  const cached = galleryCache.get(cacheKey);
+  let items;
+  if (cached !== undefined && cached.sig === sig && Date.now() - cached.at < GALLERY_CACHE_TTL_MS) {
+    items = cached.value;
+  } else {
+    items = scanGallery({ outputsDir: OUTPUT_DIR, metaDir, limit, kind, canvasDir }).items;
+    galleryCache.set(cacheKey, { at: Date.now(), sig, value: items });
+  }
+  // 播放地址一律用 stem 重算：handleOutput 的白名单不含点号，且按 stem 匹配落盘文件。
+  // gallery.js 的 taskId 对非 uuid 文件名会保留扩展名（那是侧车键，必须与文件名对齐），
+  // 直接拿它拼 url 会让「手工放进 outputs 的图」点开就是 400。
+  sendJson(res, 200, {
+    items: items.map((item) => (item.source === 'canvas' ? item : { ...item, url: outputUrl(item.file) })),
+  });
+}
+
+/** <outputs>/images/<stem>.<ext> → /api/comfy-studio/output?id=<stem>；stem 不合白名单就原样交给 /output 去拒。 */
+function outputUrl(file) {
+  const name = basename(String(file ?? ''));
+  const stem = name.slice(0, name.length - extname(name).length);
+  const id = /^[A-Za-z0-9_-]{1,64}$/.test(stem) ? stem : name;
+  return `${PREFIX}output?id=${encodeURIComponent(id)}`;
+}
+
+/**
+
+ * 等一小会儿（comfy_monitor 的 sample_ms）：让新的进度行落盘再取快照。
+ */
+function sleep(ms) {
+  return new Promise((done) => {
+    const timer = setTimeout(done, ms);
+    timer?.unref?.();
+  });
+}
+
+/**
+ * GET monitor —— 面板顶栏 / 外部脚本共用的一份实时快照。
+ * sample_ms 与工具参数同义：先等这么久再读，上限 5 秒（再长就只是在等一个 tqdm 刷新）。
+ */
+async function handleMonitor(req, res) {
+  const query = params(req);
+  const raw = (query.get('sample_ms') ?? '').trim();
+  let wait = 0;
+  if (raw !== '') {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) throw new ComfyError(`sample_ms 需要是不小于 0 的数字，收到 ${raw}`, 400);
+    wait = Math.min(Math.trunc(parsed), 5000);
+  }
+  const monitor = monitorNow();
+  if (wait > 0) await sleep(wait);
+  await monitor.refresh();
+  const snapshot = monitor.snapshot();
+  sendJson(res, 200, { ...snapshot, summary: summarize(snapshot), compact: compactLine(snapshot) });
+}
+
+/* ------------------------------------------------------------------ *
+ * 运行记录路由（Task 12）：GET runs（轻量列表） / GET run（完整记录）
+ * ------------------------------------------------------------------ */
+
+function optionalQuery(query, key) {
+  const value = query.get(key);
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+/** GET runs?limit=&status=&source=&q= —— 列表永不返回 workflow / outputs（单条 H3 图 40-80KB）。 */
+async function handleRuns(req, res) {
+  const query = params(req);
+  const rawLimit = optionalQuery(query, 'limit');
+  let limit;
+  if (rawLimit !== undefined) {
+    limit = Number(rawLimit);
+    if (!Number.isFinite(limit) || limit < 0) throw new ComfyError(`limit 需要是不小于 0 的数字，收到 ${rawLimit}`, 400);
+  }
+  sendJson(res, 200, listRuns(STATE_DIR, {
+    limit,
+    status: optionalQuery(query, 'status'),
+    source: optionalQuery(query, 'source'),
+    q: optionalQuery(query, 'q'),
+  }));
+}
+
+/** GET run?id= —— 完整记录（含 workflow 与每个节点的产物），未知 id 一律 404。 */
+async function handleRun(req, res) {
+  const id = optionalQuery(params(req), 'id');
+  if (id === undefined) throw new ComfyError('需要 id：要读哪一条运行记录', 400);
+  const run = readRun(STATE_DIR, id);
+  if (run === undefined) throw new ComfyError(`找不到运行记录 ${id}`, 404);
+  sendJson(res, 200, run);
+}
+
+const ROUTES = [
+  ['GET', 'status', handleStatus],
+  ['GET', 'monitor', handleMonitor],
+  ['POST', 'start', handleStart],
+  ['POST', 'release', handleRelease],
+  ['GET', 'nodes', handleNodes],
+  ['GET', 'queue', handleQueue],
+  ['POST', 'queue', handleQueueOp],
+  ['POST', 'prompt', handlePrompt],
+  ['POST', 'cancel', handleCancel],
+  ['GET', 'history', handleHistory],
+  ['GET', 'view', handleView],
+  ['POST', 'upload', handleUpload],
+  ['GET', 'library', handleLibrary],
+  ['POST', 'library', handleLibrarySave],
+  ['POST', 'library/delete', handleLibraryDelete],
+  ['GET', 'templates', handleTemplates],
+  ['GET', 'workflows', handleWorkflows],
+  ['GET', 'recipes', handleRecipes],
+  ['POST', 'recipe', handleRecipe],
+  ['POST', 'recipe/run', handleRecipeRun],
+  ['POST', 'recipe/save', handleRecipeSave],
+  ['GET', 'gallery', handleGallery],
+  ['GET', 'jobs', handleJobs],
+  ['GET', 'output', handleOutput],
+  ['GET', 'runs', handleRuns],
+  ['GET', 'run', handleRun],
+];
+
+/** 诊断探针：只证明「路由注册成功且请求到达插件」，不读配置、不碰 ComfyUI。 */
+const PROBE_PATH = '/__comfy-probe';
+
+function warnRegister(label, error) {
+  console.warn(`[comfy-studio] ${label} 注册失败，已跳过：${error instanceof Error ? error.message : String(error)}`);
+}
+
+/** ROUTES 按 path 分组：connection 的路由表只按 path 去重，同路径多方法必须合成一条。 */
+function groupRoutesByPath() {
+  const grouped = new Map();
+  for (const [method, suffix, handler] of ROUTES) {
+    const path = PREFIX + suffix;
+    const handlers = grouped.get(path) ?? new Map();
+    handlers.set(method, handler);
+    grouped.set(path, handlers);
+  }
+  return grouped;
+}
+
+/** 一条 path 上的多方法分派：未声明的方法仍回 405，与逐条注册时的行为一致。 */
+function toFetchDispatch(handlers) {
+  const routes = new Map();
+  for (const [method, handler] of handlers) routes.set(method, toFetchRoute(handler, method));
+  return async (request) => {
+    const route = routes.get((request.method ?? 'GET').toUpperCase());
+    if (route === undefined) return jsonResponse(405, { error: '只支持 ' + [...routes.keys()].join(' / ') });
+    return route(request);
+  };
+}
+
+/**
+ * 注册一条路由，失败只跳过这一条。
+ * cordis 的 effect 挂在 inject fiber 上：任何一条 register 抛错（重复注册最常见）都会让
+ * 整个 fiber 回滚，25 条一起消失、面板全 401 —— 正是本次修的故障形态，所以逐条隔离。
+ */
+/** 重载重叠窗口的退让时长：旧实例的 disposer 跑完远小于这个量级。 */
+const RETRY_DELAY_MS = 50;
+
+function registerRoute(owner, register, label) {
+  // 失败一次就永久放弃，会让重载重叠后的实例丢掉全部路由（面板全 401）；
+  // 所以退一个 tick 再补一次，补不上才真的跳过。
+  let retried = false;
+  const scheduleRetry = () => {
+    if (retried) return;
+    retried = true;
+    const timer = setTimeout(attempt, RETRY_DELAY_MS);
+    timer?.unref?.();
+  };
+  const attempt = () => {
+    try {
+      owner.effect(() => {
+        try {
+          return register();
+        } catch (error) {
+          warnRegister(label, error);
+          scheduleRetry();
+          return () => {};
+        }
+      }, label);
+    } catch (error) {
+      warnRegister(label, error);
+      scheduleRetry();
+    }
+  };
+  attempt();
+}
+
+function registerProbe(owner) {
+  const server = owner.get('webServer');
+  registerRoute(
+    owner,
+    () =>
+      server.register({
+        kind: 'exact',
+        path: PROBE_PATH,
+        handler: (_req, res) => {
+          sendJson(res, 200, { ok: true, plugin: 'dsh-comfy-studio', routes: ROUTES.length });
+        },
+      }),
+    'comfy-studio probe route',
+  );
+}
+
+/**
+ * 优先把 25 条路由挂到 connection.fetch（DSH 唯一能绕开 /api prefix 鉴权的出口），
+ * 宿主没有 connection 服务时退回原来的 webServer exact 注册。
+ * @param owner - 注入了 webServer 的上下文。
+ * @param connection - 可选的 connection 服务；缺省时读 owner。
+ */
+function registerHttp(owner, connection = owner.get('connection')) {
+  registerProbe(owner);
+  const registry = connection?.fetch;
+  if (registry !== undefined && typeof registry.register === 'function') {
+    // connection 的 exact 路由表只按 **path** 去重（rpc-host.ts:245-249），不认 method：
+    // GET/POST 同路径的 queue 与 library 各注册一次时，第二条抛重复并整条丢失。
+    // 所以按 path 合并成一条、methods 给全，请求进来再按方法分派。
+    for (const [path, handlers] of groupRoutesByPath()) {
+      registerRoute(
+        owner,
+        () =>
+          registry.register({
+            path,
+            methods: [...handlers.keys()],
+            // 统一 buffered：handler 一律先读完整 body 再解析，与 node 形态逐字等价；
+            // 上限由宿主的 maxRequestBodyBytes（默认 300MiB）兜住。
+            requestBody: 'buffered',
+            fetch: toFetchDispatch(handlers),
+          }),
+        'comfy-studio fetch route ' + path,
+      );
+    }
+    return;
+  }
+  const server = owner.get('webServer');
+  for (const [method, suffix, handler] of ROUTES) {
+    const path = PREFIX + suffix;
+    registerRoute(
+      owner,
+      () =>
+        server.register({
+          kind: 'exact',
+          path,
+          handler: async (req, res) => {
+            if ((req.method ?? 'GET').toUpperCase() !== method) {
+              sendJson(res, 405, { error: `只支持 ${method}` });
+              return;
+            }
+            try {
+              await handler(req, res);
+            } catch (error) {
+              if (error && typeof error === 'object' && 'report' in error) {
+                sendJson(res, error.status ?? 400, { error: error.message, report: error.report });
+                return;
+              }
+              fail(res, error);
+            }
+          },
+        }),
+      `comfy-studio route ${method} ${path}`,
+    );
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Agent tools
+ * ------------------------------------------------------------------ */
+
+function tool(def) {
+  // outputProperties 只给需要的工具追加输出字段：共享 schema 里多一个键，
+  // 就等于向模型声明「所有工具都会返回它」，那是假契约（comfy_free 的 unloaded 三键就是这样漏出去的）。
+  const { name: toolName, description, properties = {}, required = [], timeoutMs = 120000, outputProperties = {}, run } = def;
+  return {
+    name: toolName,
+    description,
+    parameters: { type: 'object', properties, required, additionalProperties: false },
+    timeoutMs,
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          status: { type: 'string' },
+          message: { type: 'string' },
+          online: { type: 'boolean' },
+          baseUrl: { type: 'string' },
+          prompt_id: { type: 'string' },
+          files: { type: 'array', items: { type: 'string' } },
+          workflow: { type: 'object' },
+          nodes: { type: 'object' },
+          errors: { type: 'array', items: { type: 'string' } },
+          warnings: { type: 'array', items: { type: 'string' } },
+          items: { type: 'array', items: { type: 'object' } },
+          ...outputProperties,
+        },
+        required: ['status'],
+      },
+      presentationMeta: (_args, result) => ({ status: result.status, message: result.message ?? '', prompt_id: result.prompt_id ?? '' }),
+      render: (_args, result) => {
+        const lines = [];
+        if (result.message) lines.push(String(result.message));
+        if (Array.isArray(result.files)) {
+          for (const file of result.files) lines.push(String(file));
+        }
+        if (Array.isArray(result.errors) && result.errors.length > 0) lines.push(`错误：${result.errors.join('；')}`);
+        if (Array.isArray(result.warnings) && result.warnings.length > 0) lines.push(`提示：${result.warnings.join('；')}`);
+        if (lines.length === 0) lines.push(JSON.stringify(result));
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+    },
+    execute: run,
+  };
+}
+
+/** Copy a produced file into ~/.dsh/comfy-studio/outputs so the path outlives history. */
+async function saveOutput(client, promptId, file) {
+  const dir = join(OUTPUT_DIR, promptId.replace(/[^a-zA-Z0-9-]/g, ''));
+  mkdirSync(dir, { recursive: true });
+  const target = join(dir, file.filename.replace(/[\\/]/g, '_'));
+  try {
+    if (!existsSync(target)) {
+      const response = await client.view({ filename: file.filename, subfolder: file.subfolder, type: file.type });
+      if (!response.ok || response.body === null) return undefined;
+      const bytes = Buffer.from(await response.arrayBuffer());
+      writeFileSync(target, bytes);
+    }
+    return target;
+  } catch {
+    return undefined;
+  }
+}
+
+async function runAndCollect(body, options = {}) {
+  const { client } = await connect(false);
+  if (client === undefined) throw new ComfyError('ComfyUI 未运行：先调用 comfy_start_service，或在本面板点「启动 ComfyUI」', 503);
+  const { workflow, report } = await prepareWorkflow(body, client);
+  if (body.validateOnly === true) return { status: report.ok ? 'valid' : 'invalid', report, workflow };
+  const promptId = randomUUID();
+  // clientId 自己发：运行记录要写下这次用的 client，submit 内部就不必再随机一个。
+  const clientId = randomUUID();
+  const queued = await client.submit(workflow, { promptId, clientId });
+  rememberJob({
+    promptId: queued.promptId,
+    number: queued.number,
+    at: new Date().toISOString(),
+    workflowName: typeof body.name === 'string' ? body.name : '',
+    nodeCount: Object.keys(workflow).length,
+    libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
+    ...jobShape(body),
+  });
+  // comfy_run 与 comfy_build 提交的画布任务同属画布来源：工作流就在手上，照样落记录。
+  if (body.validateOnly !== true) {
+    startRunRecord({ promptId: queued.promptId, source: 'canvas', workflow, clientId });
+  }
+  if (options.waitSeconds === 0) {
+    return { status: 'queued', promptId: queued.promptId, report };
+  }
+  const result = await waitForPrompt(client, queued.promptId, { timeoutMs: Math.max(5, options.waitSeconds ?? 60) * 1000 });
+  const saved = [];
+  for (const file of result.files ?? []) {
+    const path = await saveOutput(client, queued.promptId, file);
+    saved.push({ ...file, path });
+  }
+  // 产物路径要到运行结束才知道：补写进同一条记录（不是新记一条），任务记录的详情因此
+  // 能直接给缩略图，也不用回去问 ComfyUI 的 /history——它重启过就没有了。
+  const jobFiles = saved.map((item) => item.path).filter((path) => typeof path === 'string' && path !== '');
+  if (jobFiles.length > 0) updateJob(queued.promptId, { files: jobFiles });
+  return { status: result.status, promptId: queued.promptId, files: saved, error: result.error, report };
+}
+
+/**
+ * comfy_recipe_run 的参数合并：params 整体透传（wait_seconds 也可以从里面来），
+ * 只在调用方显式给了 wait_seconds 时才覆盖它——以前这里总把 params 里的值覆盖成 undefined。
+ */
+export function recipeRunInput(args = {}) {
+  const params = args?.params && typeof args.params === 'object' ? args.params : {};
+  const merged = { ...params, recipe: args?.recipe };
+  if (args?.wait_seconds !== undefined && args.wait_seconds !== null) merged.wait_seconds = args.wait_seconds;
+  return merged;
+}
+
+function toolSet() {
+  return [
+    tool({
+      name: 'comfy_status',
+      description: '查询本机 ComfyUI 是否在线、端口、版本、显卡显存、队列长度。工作流编辑与提交前先用它确认服务状态。',
+      properties: { refresh: { type: 'boolean', description: '强制重新探测端口，默认 false。' } },
+      run: async (args) => {
+        const { base, config, client } = await connect(args.refresh === true);
+        if (client === undefined) {
+          return {
+            status: 'offline',
+            online: false,
+            message: `ComfyUI 未监听 ${config.candidates[0]}。调用 comfy_start_service 直接拉起统一实例；路径不对就核对 ~/.dsh/comfy-studio/config.json 里的 studioDir 与 python。`,
+          };
+        }
+        const [stats, queue] = await Promise.all([client.systemStats().catch(() => undefined), client.queue().catch(() => undefined)]);
+        const devices = Array.isArray(stats?.devices) ? stats.devices : [];
+        const running = Array.isArray(queue?.queue_running) ? queue.queue_running.length : 0;
+        const pending = Array.isArray(queue?.queue_pending) ? queue.queue_pending.length : 0;
+        const gpu = devices.map((d) => `${d.name ?? 'device'} 空闲 ${Math.round((d.vram_free ?? 0) / 1048576)}MB / 共 ${Math.round((d.vram_total ?? 0) / 1048576)}MB`).join('；');
+        return {
+          status: 'online',
+          online: true,
+          baseUrl: base,
+          message: `ComfyUI ${stats?.system?.comfyui_version ?? ''} 在线：${base}；队列 运行 ${running} / 等待 ${pending}${gpu ? `；${gpu}` : ''}`,
+          items: [{ running, pending, gpu: devices }],
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_monitor',
+      description: '一眼看全生成进度：当前节点 / 步数 / 百分比 / 预计剩余时间、显存与内存占用、队列剩余、GPU 利用率与温度、最近一次模型加载 / 中断 / 报错。用户问「生成到哪一步了 / 进度 / 显存 / 内存 / 卡住了吗 / 还要多久」时用我。',
+      properties: {
+        sample_ms: { type: 'integer', description: '先等这么久（毫秒）再取快照，让新的 tqdm 进度行落盘；默认 0 表示立刻返回缓存快照；上限 5000。' },
+        watch_hint: { type: 'boolean', description: 'true 时追加一句中文建议，例如「队列还有 2 个任务」。' },
+      },
+      timeoutMs: 30000,
+      // 只有这个工具返回这些字段：监控的形状与别的工具不同，别往共享 schema 里塞假契约。
+      outputProperties: {
+        summary: { type: 'string' },
+        hint: { type: 'string' },
+        compact: { type: 'string' },
+        current: { type: 'object' },
+        queue: { type: 'object' },
+        vram: { type: 'object' },
+        ram: { type: 'object' },
+        gpu: { type: 'object' },
+        recent: { type: 'object' },
+        sampledAt: { type: 'string' },
+        logPath: { type: 'string' },
+      },
+      run: async (args) => {
+        const requested = Number.isInteger(args.sample_ms) && args.sample_ms > 0 ? Math.min(args.sample_ms, 5000) : 0;
+        const monitor = monitorNow();
+        // sample_ms 是「等一下让新进度落盘」，不是「多刷几次」：刷新只有一次，且有 2.5s 超时。
+        if (requested > 0) await sleep(requested);
+        await monitor.refresh();
+        const snapshot = monitor.snapshot();
+        const summary = summarize(snapshot);
+        const hint = args.watch_hint === true ? hintLine(snapshot) : undefined;
+        return {
+          status: snapshot.online === false ? 'offline' : (snapshot.current.source === 'idle' ? 'idle' : 'running'),
+          online: snapshot.online,
+          baseUrl: `http://127.0.0.1:${snapshot.port}`,
+          message: hint === undefined ? summary : `${summary}；${hint}`,
+          summary,
+          hint,
+          compact: compactLine(snapshot),
+          current: snapshot.current,
+          queue: snapshot.queue,
+          vram: snapshot.vram,
+          ram: snapshot.ram,
+          gpu: snapshot.gpu,
+          recent: snapshot.recent,
+          logPath: snapshot.logPath,
+          sampledAt: snapshot.sampledAt,
+          items: snapshot.queue.items,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_start_service',
+      description: '启动本机统一 ComfyUI（8188，一套实例同时服务 Qwen 图像与 H3 视频）。流程：已在线就直接复用 → 否则直启 python main.py → 轮询到在线。',
+      timeoutMs: 30000,
+      run: async () => {
+        const config = resolveConnection();
+        const result = await startService(config);
+        return { status: result.ok ? 'ok' : 'failed', message: result.message, items: [result] };
+      },
+    }),
+    tool({
+      name: 'comfy_release',
+      description: '停止统一 ComfyUI（8188）：只结束所有权记录在案的 pid（插件 started.json，或网关 instance.json 里命令行确为 main.py 的 pid），并杀掉整棵进程树；端口上认不出来的进程一律拒绝并点名，不按监听者推断归属。不碰 19488（网关）。',
+      properties: {},
+      timeoutMs: 30000,
+      run: async () => {
+        const config = resolveConnection();
+        const result = releaseService(config);
+        return {
+          // 三种结果分开：停掉了 / 端口上还有别的进程 / 所有权不明直接拒绝（不杀）。
+          status: result.ok ? 'released' : result.denied ? 'refused' : 'partial',
+          message: result.message,
+          items: [{ ...result, instances: instances(config) }],
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_free',
+      description: '清空已载权重腾显存，进程保留：向 8188 的 ComfyUI 直发 POST /free（unload_models + free_memory），再按每秒一次的 /system_stats 读数确认显存真的被释放。unloaded 只在实测释放量连续两次达到阈值（config 的 free_min_release_mib，默认 512 MiB）时为 true；超时返回 false 并说明实测等了多少秒。实例本来就空（used ≤ floor 或 free ≥ total − floor，网关 120 秒空闲后是常态）时立即返回 unloaded:true 并说明「本来就是空的」，不再等满上限。还有任务在跑/排队时拒绝换载（status=busy），读不到实例时如实报不可达（status=unreachable），不返回 0/0 假读数。不经 19488 网关，网关挂了照样能换载。',
+      properties: {
+        floor_mib: { type: 'integer', description: '判为成功的最小实测释放量（MiB）。不传就读 config 的 free_min_release_mib，默认 512。' },
+        wait_seconds: { type: 'integer', description: '最长等待秒数。不传就读 config 的 gpu_wait_seconds，默认 600。' },
+      },
+      // 只有这个工具返回显存三键，不要把假契约挂到别的工具上（M5）。
+      outputProperties: {
+        unloaded: { type: 'boolean' },
+        vram_used: { type: 'integer' },
+        vram_free: { type: 'integer' },
+      },
+      timeoutMs: 900000,
+      run: async (args) => {
+        const settings = freeSettings();
+        const floor = Number.isInteger(args.floor_mib) && args.floor_mib >= 0 ? args.floor_mib : settings.floorMiB;
+        const wait = Number.isInteger(args.wait_seconds) && args.wait_seconds > 0 ? args.wait_seconds : settings.waitSeconds;
+        const { base, client } = await connect(false);
+        if (client === undefined) {
+          return { status: 'offline', online: false, message: 'ComfyUI 未运行，无法换载：先 comfy_start_service，或确认 8188 在监听。' };
+        }
+        // 用实测耗时说话：请求的 wait_seconds 是上限，不是已经过去的时间（I4）。
+        const started = Date.now();
+        let result;
+        try {
+          result = await freeModels(client, { floorMiB: floor, timeoutMs: wait * 1000, intervalMs: settings.pollSeconds * 1000 });
+        } catch (error) {
+          const elapsed = Math.max(0, Math.round((Date.now() - started) / 1000));
+          const code = Number(error?.status);
+          // 前置条件不满足：不吐 vram 读数（那是假的），只报为什么没换载。
+          return {
+            status: code === 409 ? 'busy' : 'unreachable',
+            online: true,
+            baseUrl: base,
+            unloaded: false,
+            items: [{ error: String(error?.message ?? error), code: Number.isFinite(code) ? code : undefined, elapsed_seconds: elapsed, floor_mib: floor, wait_seconds: wait }],
+            message: String(error?.message ?? error) + '（已用 ' + elapsed + ' 秒，未改动显存）',
+          };
+        }
+        const elapsed = Math.max(0, Math.round((Date.now() - started) / 1000));
+        // 三种结局要说得不一样：已卸载 / 本来就空（短路，没等也没发 /free）/ 没到阈值。
+        const message = result.already_empty === true
+          ? '显存本来就是空的（进程保留）：vram_used ' + result.vram_used + 'MiB / vram_free ' + result.vram_free + 'MiB，未发 /free、未等待。'
+          : result.unloaded
+            ? '已卸载模型（进程保留）：实测腾出显存，用时 ' + elapsed + ' 秒，vram_used ' + result.vram_used + 'MiB / vram_free ' + result.vram_free + 'MiB。'
+            : '换载未达阈值：实测已等 ' + elapsed + ' 秒（上限 ' + wait + ' 秒），vram_used ' + result.vram_used + 'MiB / vram_free ' + result.vram_free + 'MiB（阈值 ' + floor + 'MiB）。';
+        return {
+          status: result.unloaded ? 'unloaded' : 'kept',
+          online: true,
+          baseUrl: base,
+          unloaded: result.unloaded,
+          vram_used: result.vram_used,
+          vram_free: result.vram_free,
+          items: [{ ...result, floor_mib: floor, wait_seconds: wait, elapsed_seconds: elapsed }],
+          message,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_nodes',
+      description: '按关键字或分类检索 ComfyUI 节点库，返回节点类名、分类、输入参数（类型/默认值/范围/可选项）、输出槽位。搭建工作流前必须用它核对真实类名与参数名，不要凭记忆写节点。',
+      properties: {
+        query: { type: 'string', description: '类名或分类关键字，例如 KSampler、MiniMaxH3、video、image。' },
+        category: { type: 'string', description: '按分类前缀过滤，例如 "image" 或 "MiniMax H3"。' },
+        limit: { type: 'integer', description: '最多返回多少个节点，默认 40。' },
+      },
+      run: async (args) => {
+        const { client } = await connect(false);
+        if (client === undefined) return { status: 'offline', online: false, message: 'ComfyUI 未运行，节点库不可用。' };
+        const nodes = await nodeSchema(client);
+        const query = String(args.query ?? '').trim().toLowerCase();
+        const category = String(args.category ?? '').trim().toLowerCase();
+        const limit = Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 40;
+        const hits = [];
+        for (const [cls, def] of Object.entries(nodes)) {
+          if (query !== '' && !cls.toLowerCase().includes(query) && !def.category.toLowerCase().includes(query)) continue;
+          if (category !== '' && !def.category.toLowerCase().startsWith(category)) continue;
+          hits.push([cls, def]);
+        }
+        hits.sort((a, b) => (a[0] === args.query ? -1 : b[0] === args.query ? 1 : a[0].localeCompare(b[0])));
+        const picked = Object.fromEntries(hits.slice(0, limit));
+        return {
+          status: 'ok',
+          nodes: picked,
+          message: `匹配 ${hits.length} 个节点，返回前 ${Math.min(limit, hits.length)} 个：${Object.keys(picked).join(', ')}`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_build',
+      description:
+        '装配并校验工作流。传 workflow 直接规范化（把 "3" 这类引用转成 ["3",0]，自动补布局）；传 spec 则按 {"nodes":[{id,class_type,inputs}],"links":[{"from":"3:0","to":"5.prompt"}]} 组装。返回校验后的 API 格式工作流与错误/提示清单。',
+      properties: {
+        workflow: { type: 'object', description: 'API 格式工作流对象（节点 id → {class_type, inputs}）。' },
+        spec: { type: 'object', description: '简化装配描述：nodes + links。' },
+        validate: { type: 'boolean', description: '是否对照在线节点库强校验，默认 true。' },
+      },
+      run: async (args) => {
+        const { client } = await connect(false);
+        let raw = args.workflow;
+        if (!raw && args.spec) raw = specToWorkflow(args.spec);
+        if (!raw) throw new ComfyError('需要 workflow 或 spec');
+        const { workflow, report } = await prepareWorkflow({ workflow: raw, validateOnly: true }, client);
+        // ComfyUI 离线时拿不到节点库，必填/类型检查全被跳过：这时只能说「未校验」，不能说「校验通过」。
+        const verified = client !== undefined;
+        return {
+          status: !verified ? 'unverified' : report.ok ? 'valid' : 'invalid',
+          verified,
+          workflow,
+          errors: report.errors,
+          warnings: verified ? report.warnings : [...report.warnings, 'ComfyUI 离线，未对照节点库校验必填与类型；如需强校验请先 comfy_status 确认在线。'],
+          message: !verified
+            ? `已规范化 ${Object.keys(workflow).length} 个节点（离线，未校验）`
+            : report.ok ? `校验通过，${Object.keys(workflow).length} 个节点` : `校验失败：${report.errors.slice(0, 6).join('；')}`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_run',
+      description: '提交工作流到 ComfyUI 队列并等待结果。可用 workflow 直接提交，或用 library_id 提交已保存的工作流。返回 prompt_id、状态与产物（本地路径 + 预览链接）。',
+      properties: {
+        workflow: { type: 'object', description: 'API 格式工作流。' },
+        library_id: { type: 'string', description: '已保存工作流的 id，二选一。' },
+        name: { type: 'string', description: '本次运行的名字，写进任务记录。' },
+        wait_seconds: { type: 'integer', description: '等待结果的秒数，0 表示只提交不等待，默认 90。' },
+      },
+      timeoutMs: 300000,
+      run: async (args) => {
+        const body = { validateOnly: false };
+        if (typeof args.library_id === 'string' && args.library_id !== '') {
+          const entry = readLibrary(args.library_id);
+          body.workflow = entry.workflow;
+          body.name = entry.name;
+          body.libraryId = entry.id;
+        } else if (args.workflow) {
+          body.workflow = args.workflow;
+          body.name = typeof args.name === 'string' ? args.name : '';
+        } else {
+          throw new ComfyError('需要 workflow 或 library_id');
+        }
+        const result = await runAndCollect(body, { waitSeconds: Number.isInteger(args.wait_seconds) ? args.wait_seconds : 90 });
+        const files = (result.files ?? []).map((file) => {
+          const url = `/api/comfy-studio/view?filename=${encodeURIComponent(file.filename)}&subfolder=${encodeURIComponent(file.subfolder ?? '')}&type=${encodeURIComponent(file.type ?? 'output')}`;
+          return file.kind === 'image' ? `![${file.filename}](${url})` : `[${file.filename}](${url})`;
+        });
+        return {
+          status: result.status,
+          prompt_id: result.promptId,
+          files,
+          errors: result.error ? [result.error] : [],
+          warnings: result.report?.warnings ?? [],
+          message:
+            result.status === 'done'
+              ? `完成：${(result.files ?? []).length} 个产物${(result.files ?? []).some((f) => f.path) ? `，已存到 ${(result.files ?? []).filter((f) => f.path).map((f) => f.path).join(', ')}` : ''}`
+              : result.status === 'timeout'
+                ? `已提交但尚未完成（超时），用 comfy_job_status 带 prompt_id ${result.promptId} 继续查`
+                : result.status === 'queued'
+                  ? `已入队 prompt_id=${result.promptId}`
+                  : `状态 ${result.status}${result.error ? `：${result.error}` : ''}`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_job_status',
+      description: '查询一个 prompt_id 的执行状态与产物；不传 id 则列出最近的历史记录。',
+      properties: {
+        prompt_id: { type: 'string' },
+        limit: { type: 'integer' },
+      },
+      run: async (args) => {
+        const { client } = await connect(false);
+        if (client === undefined) return { status: 'offline', online: false, message: 'ComfyUI 未运行。' };
+        if (typeof args.prompt_id !== 'string' || args.prompt_id === '') {
+          const recent = await client.recentHistory(Number(args.limit ?? 20));
+          return {
+            status: 'ok',
+            items: recent.map((entry) => ({ promptId: entry.promptId, status: entry.status?.status_str ?? 'unknown' })),
+            message: `最近 ${recent.length} 条记录：${recent.map((e) => `${e.promptId.slice(0, 8)}=${e.status?.status_str ?? '?'}`).join(', ')}`,
+          };
+        }
+        const result = await client.outputs(args.prompt_id);
+        const files = (result.files ?? []).map((file) => {
+          const url = `/api/comfy-studio/view?filename=${encodeURIComponent(file.filename)}&subfolder=${encodeURIComponent(file.subfolder ?? '')}&type=${encodeURIComponent(file.type ?? 'output')}`;
+          return file.kind === 'image' ? `![${file.filename}](${url})` : `[${file.filename}](${url})`;
+        });
+        return {
+          status: result.status,
+          prompt_id: args.prompt_id,
+          files,
+          errors: result.error ? [result.error] : [],
+          message: `状态 ${result.status}，${files.length} 个产物`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_cancel',
+      description: '取消一个排队/运行中的任务（prompt_id），或 clear:true 清空整个等待队列。运行中的任务会被 interrupt。',
+      properties: {
+        prompt_id: { type: 'string' },
+        clear: { type: 'boolean' },
+      },
+      run: async (args) => {
+        const { client } = await connect(false);
+        if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
+        if (args.clear === true) {
+          await client.clearQueue();
+          return { status: 'cleared', message: '等待队列已清空' };
+        }
+        if (typeof args.prompt_id !== 'string') throw new ComfyError('需要 prompt_id 或 clear:true');
+        const result = await client.cancel(args.prompt_id);
+        return { status: result.action, message: `任务 ${args.prompt_id}：${result.action}` };
+      },
+    }),
+    tool({
+      name: 'comfy_workflow_save',
+      description: '把工作流存进 DSH 的工作流库（~/.dsh/comfy-studio/workflows），之后面板里能直接用 library_id 打开与运行。',
+      properties: {
+        name: { type: 'string' },
+        workflow: { type: 'object' },
+        id: { type: 'string', description: '覆盖已有工作流时给 id。' },
+        note: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['name', 'workflow'],
+      run: async (args) => {
+        const entry = saveLibrary({
+          id: typeof args.id === 'string' && args.id !== '' ? args.id : undefined,
+          name: args.name,
+          note: args.note ?? '',
+          tags: Array.isArray(args.tags) ? args.tags : [],
+          workflow: args.workflow,
+        });
+        return { status: 'saved', message: `已保存 ${entry.name}（id=${entry.id}）到 ${entry.path}` };
+      },
+    }),
+    tool({
+      name: 'comfy_workflow_list',
+      description: '列出工作流（节点图本体）：模板（磁盘上的历史工作流）、工作流库（用 workflow_save 存的）、以及只存在于配方里的 base 工作流。每个工作流带 recipeCount / recipeIds —— 配方是挂在它下面、预置了参数的版本。',
+      properties: {
+        source: { type: 'string', enum: ['all', 'template', 'library', 'recipe-base'], description: '只看某一类来源，默认全部。' },
+        withRecipes: { type: 'boolean', description: 'true 时附带每个工作流下面的配方清单（id / name / label / kind / outputs）。' },
+      },
+      run: async (args) => {
+        const wanted = typeof args.source === 'string' && args.source !== '' ? args.source : 'all';
+        const all = listWorkflows();
+        const items = wanted === 'all' ? all : all.filter((item) => item.source === wanted);
+        const recipes = loadRecipes({ slim: true });
+        const byId = new Map(recipes.map((item) => [item.id, item]));
+        const rows = items.map((item) => (args.withRecipes === true
+          ? {
+            ...item,
+            recipes: (item.recipeIds || []).map((id) => {
+              const recipe = byId.get(id);
+              return recipe === undefined
+                ? { id }
+                : { id: recipe.id, name: recipe.name, label: recipe.label, kind: recipe.kind, outputs: recipe.outputs };
+            }),
+          }
+          : item));
+        const attached = rows.filter((item) => item.recipeCount > 0).length;
+        const total = rows.reduce((sum, item) => sum + (Number(item.recipeCount) || 0), 0);
+        return {
+          status: 'ok',
+          items: rows,
+          message: `工作流 ${rows.length} 个（${attached} 个挂着配方，共 ${total} 份配方）`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_workflow_get',
+      description: '读取一个工作流的完整节点图：外部工作流（source=template）、你存库的（library）、或只存在于配方里的 base（recipe-base）。返回 API 格式 workflow，改完参数可直接 comfy_run。',
+      properties: {
+        id: { type: 'string', description: '工作流 id：模板 id / 库 id / wf-<结构签名>。' },
+        source: { type: 'string', enum: ['template', 'library', 'recipe-base'], description: '来源；不传时按 id 依次尝试三种。' },
+      },
+      required: ['id'],
+      run: async (args) => {
+        const found = readWorkflow(args.id, args.source);
+        return {
+          status: 'ok',
+          id: found.id,
+          name: found.name,
+          source: found.source,
+          workflow: found.workflow,
+          message: `工作流 ${found.name}：${Object.keys(found.workflow ?? {}).length} 个节点`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_workflow_delete',
+      description: '从工作流库删除一个工作流（只删库里的条目，不影响已生成的媒体）。',
+      properties: { id: { type: 'string' } },
+      required: ['id'],
+      run: async (args) => {
+        deleteLibrary(args.id);
+        return { status: 'ok', id: args.id, message: `已删除工作流 ${args.id}` };
+      },
+    }),
+    tool({
+      name: 'comfy_recipe_list',
+      description: '列出配方（挂在某个工作流下面的预置参数版本）。可按 kind 过滤，也可用 workflowId 只看某个工作流下面的配方；每行带 workflowSig，可与 workflow_list 的 signature 对上。',
+      properties: {
+        kind: { type: 'string', enum: ['image', 'video'], description: '只看图像配方或视频配方，默认两类都列。' },
+        workflowId: { type: 'string', description: '只看挂在某个工作流下面的配方：传 wf-<签名> 或签名本身。' },
+      },
+      run: async (args) => {
+        const loaded = loadRecipes(typeof args.kind === 'string' && args.kind !== '' ? args.kind : undefined);
+        // errors 挂在 loadRecipes 的返回数组上，filter 出来的新数组没有它——必须先取出来再过滤。
+        const errors = Array.isArray(loaded.errors) ? loaded.errors : [];
+        const rawWanted = typeof args.workflowId === 'string' ? args.workflowId.trim() : '';
+        // 支持三种写法：wf-<签名>、裸签名、工作流 id（模板 / 库 / 配方 base）。
+        let wantedWf = rawWanted.replace(/^wf-/, '');
+        if (rawWanted !== '' && !/^[0-9a-f]{12}$/.test(wantedWf)) {
+          try {
+            const found = readWorkflow(rawWanted);
+            wantedWf = workflowSignature(found.workflow);
+          } catch { /* 认不出来就按原样比，返回空列表比抛错好 */ }
+        }
+        const items = wantedWf === '' ? loaded : loaded.filter((item) => item.workflowSig === wantedWf);
+        const rows = items.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          name: item.name,
+          workflowSig: item.workflowSig,
+          nodeCount: Object.keys(item.workflow ?? {}).length,
+          params: Object.keys(item.bind ?? {}),
+          output: item.output.type,
+          updatedAt: item.updatedAt,
+        }));
+        return {
+          status: 'ok',
+          items: rows,
+          errors,
+          message: `配方 ${items.length} 份${errors.length > 0 ? `；${errors.length} 个文件读不出来` : ''}`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_recipe_save',
+      description: '把一份配方存进配方库：工作流 + bind 参数映射 + 产物类型，并可带 ui（表单 schema）、params（默认参数）与 label（显示名）——不带 ui 的配方在创作台里没有表单定义，只能当纯工作流用。id 恒由 sha256(kind:name) 前 16 位派生（同名同类型直接覆盖）；bind 的参数名不能用保留名 recipe / wait_seconds。',
+      properties: {
+        kind: { type: 'string', enum: ['image', 'video'], description: '配方类型：image 出图，video 出视频。' },
+        name: { type: 'string', description: '配方名，例如 h3-turbo480。' },
+        workflow: { type: 'object', description: 'API 格式工作流（节点 id → {class_type, inputs}）。' },
+        bind: { type: 'object', description: '{ 参数名: "节点id.输入名" }，运行时按参数写进对应节点；recipe 与 wait_seconds 是保留名。' },
+        label: { type: 'string', description: '显示名（创作台配方列表里显示的名字）；不传就用 name。' },
+        params: { type: 'object', description: '参数默认值，键名与 bind 一致；创作台一打开就填这些值。' },
+        ui: { type: 'object', description: '表单 schema（{version:1, fields:[...]}），与 POST recipe/save 的 ui 同形状；非法 ui 在写盘前就以 400 失败。' },
+        output: { type: 'object', description: '{type:"image"|"video"}，决定产物落 images 还是 videos。' },
+      },
+      required: ['kind', 'name', 'workflow'],
+      run: async (args) => {
+        // ui 先规范化再做任何写入：和 HTTP 路由同一条规矩，坏 ui 不该留下半份配方。
+        const ui = args.ui === undefined || args.ui === null ? undefined : normalizeUi(args.ui);
+        const saved = saveRecipe({
+          kind: args.kind,
+          name: args.name,
+          label: args.label,
+          workflow: args.workflow,
+          bind: args.bind ?? {},
+          params: args.params,
+          output: args.output,
+        });
+        // 没显式给 ui 就按配方内容推导一份落盘：否则这份配方在创作台里没有表单定义，
+        // 用户从画布存出来的配方永远只能用工作流模式。显式给了 ui 就不覆盖（尊重调用方）。
+        const effectiveUi = ui ?? normalizeUi(deriveUi({ kind: args.kind, name: args.name, workflow: args.workflow, bind: args.bind ?? {}, params: args.params, output: args.output }));
+        saveRecipeUi(saved.id, effectiveUi);
+        return {
+          status: 'saved',
+          message: `已保存配方 ${saved.name}（id=${saved.id}）到 ${saved.path}`
+            + (ui ? `，ui 共 ${effectiveUi.fields.length} 个字段` : `，已按配方自动推导 ui（${effectiveUi.fields.length} 个字段）`),
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_recipe_run',
+      description: '用户要出图、画图、生成图片、出片、生成视频时用我（首选入口）。按配方出图或出视频：把 params 里每个参数按 bind 写进工作流对应节点的 inputs，提交 /prompt、轮询 /history，再用 /view 取回产物存到 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>。返回 taskId、本地路径、sha256 与 /api/comfy-studio/output?id=<taskId> 播放地址。',
+      properties: {
+        recipe: { type: 'string', description: '配方 id；也可以把配方对象 JSON.stringify 后传进来。' },
+        workflowId: { type: 'string', description: '可选：断言这份配方确实基于该工作流（wf-<签名> 或签名），不匹配直接报错。' },
+        params: { type: 'object', description: '要写进工作流的参数，键名对应配方的 bind；没传的参数沿用工作流默认值。wait_seconds 也可以放在这里。' },
+        wait_seconds: { type: 'integer', description: '等待结果的秒数，默认图像 600、视频 1800；传多少就等多少（不设下限）。' },
+      },
+      required: ['recipe'],
+      timeoutMs: 1800000,
+      run: async (args) => {
+        // startedAt 取「提交前」这一刻：与 recipe/run 的计时口径一致，elapsed 才是同一种数。
+        const startedMs = Date.now();
+        let recipe = args.recipe;
+        if (typeof recipe === 'string' && recipe.trim().startsWith('{')) {
+          // 面板顺手传对象时是 JSON 字符串：还原成对象，runRecipe 两种都收。
+          try {
+            recipe = JSON.parse(recipe);
+          } catch {
+            throw new ComfyError('recipe 不是合法 JSON');
+          }
+        }
+        // 强约束校验：配方必须基于指定工作流（配方 = 该工作流的预置参数版本）。
+        // workflowId 支持三种写法：wf-<签名>、裸签名、工作流 id（模板 / 库 / 配方 base）。
+        if (typeof args.workflowId === 'string' && args.workflowId.trim() !== '') {
+          const raw = args.workflowId.trim();
+          let wanted = raw.replace(/^wf-/, '');
+          if (!/^[0-9a-f]{12}$/.test(wanted)) {
+            const found = readWorkflow(raw);
+            wanted = workflowSignature(found.workflow);
+          }
+          // 配方侧两种形态都要查：字符串 id 读磁盘记录；内联对象直接算它的图，不能跳过。
+          let actual = '';
+          let label = '';
+          if (typeof recipe === 'string') {
+            label = recipe;
+            try { actual = readRecipe(recipe).workflowSig || ''; } catch { actual = ''; }
+          } else if (recipe !== null && typeof recipe === 'object' && recipe.workflow !== null && typeof recipe.workflow === 'object') {
+            label = typeof recipe.id === 'string' ? recipe.id : '内联配方';
+            actual = workflowSignature(recipe.workflow);
+          }
+          if (actual !== '' && wanted !== '' && actual !== wanted) {
+            throw new ComfyError(`配方 ${label} 不属于工作流 ${raw}（它的 base 签名是 ${actual}）`, 400);
+          }
+        }
+        // 运行记录：runRecipe 自己建 client，所以这里代理一个来抓「真正入队的那张图」。
+        // 连不上 ComfyUI 时退回原错误路径（runRecipe 自己抛 503）。
+        const recipeLabel = typeof recipe === 'string' ? recipe : (typeof recipe?.id === 'string' ? recipe.id : '');
+        let watcher;
+        try {
+          const { client } = await connect(false);
+          watcher = captureClient(client, (submitted) => {
+            startRunRecord({
+              promptId: submitted.promptId,
+              source: 'recipe',
+              recipe: recipeLabel,
+              params: args.params,
+              workflow: submitted.workflow,
+              clientId: submitted.clientId,
+            });
+          });
+        } catch {
+          watcher = undefined;
+        }
+        // prepare 钩子只对带 h3 元数据的配方生效：秒转帧、参考图上传接线；其余配方原样放行。
+        const result = await runRecipe(
+          recipeRunInput({ recipe, params: args.params, wait_seconds: args.wait_seconds }),
+          { validate: RECIPE_VALIDATE, prepare: RECIPE_PREPARE, returnPending: true, ...(watcher === undefined ? {} : { client: watcher }) },
+        );
+        // 超时未完成：任务已入队，必须把 prompt_id 交出去，否则调用方只拿到一个错误、丢了唯一凭据。
+        if (result.pending === true) {
+          const label0 = typeof recipe === 'string' ? recipe : recipe.id ?? '（对象）';
+          return {
+            status: 'queued',
+            prompt_id: result.taskId,
+            taskId: result.taskId,
+            kind: (typeof recipe === 'object' ? recipe?.output?.type : undefined) ?? undefined,
+            submittedAt: result.submittedAt,
+            waitedMs: result.timeoutMs,
+            message: `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_job_status 带 prompt_id 继续查，或用 comfy_monitor 看进度。`,
+            items: [{ taskId: result.taskId, pending: true, timeoutMs: result.timeoutMs }],
+          };
+        }
+        const elapsed = Number(((Date.now() - startedMs) / 1000).toFixed(1));
+        const videoExt = /\.(mp4|webm|mov|mkv)$/i.test(result.filePath);
+        const kind = videoExt ? 'video' : 'image';
+        // 与 recipe/run 共用 recordRunMeta：会话里生成的产物也要能在图库里看参数、一键复现。
+        // files 用绝对路径 + 播放地址，与路由逐字一致；写失败只签名，不影响已在磁盘上的产物。
+        const recorded = recordRunMeta({
+          stateDir: STATE_DIR,
+          taskId: result.taskId,
+          recipe,
+          kind,
+          params: args.params,
+          files: [result.filePath, result.playbackUrl],
+          startedAt: startedMs,
+          elapsed,
+        });
+        const preview = videoExt ? `[${result.taskId}](${result.playbackUrl})` : `![${result.taskId}](${result.playbackUrl})`;
+        const label = typeof recipe === 'string' ? recipe : recipe.id ?? '（对象）';
+        const message = `配方 ${label} 完成：${result.taskId} → ${result.filePath}（sha256 ${result.sha256.slice(0, 12)}…）`
+          + (recorded.error === undefined
+            ? '；图库记录已写入 .meta/' + result.taskId + '.json'
+            : '；图库记录写入失败（产物已落盘，本次生成仍算成功）');
+        const output = {
+          status: 'done',
+          taskId: result.taskId,
+          prompt_id: result.taskId,
+          kind,
+          files: [result.filePath, result.playbackUrl, preview],
+          sha256: result.sha256,
+          elapsed,
+          warnings: result.warnings,
+          items: [{ ...result, kind }],
+          message,
+        };
+        if (recorded.error !== undefined) output.metaError = '图库侧车写入失败：' + recorded.error;
+        return output;
+      },
+    }),
+  ];
+}
+
+/** `{nodes:[{id,class_type,inputs}], links:[{from:"3:0", to:"5.prompt"}]}` → API format. */
+export function specToWorkflow(spec) {
+  const workflow = {};
+  const list = Array.isArray(spec?.nodes) ? spec.nodes : [];
+  for (const node of list) {
+    if (typeof node?.id !== 'string' || typeof node?.class_type !== 'string') throw new ComfyError('spec.nodes 需要 id 与 class_type');
+    workflow[node.id] = { class_type: node.class_type, inputs: { ...(node.inputs ?? {}) }, ...(node.ui ? { __ui: node.ui } : {}) };
+  }
+  for (const link of Array.isArray(spec?.links) ? spec.links : []) {
+    const from = String(link?.from ?? '');
+    const to = String(link?.to ?? '');
+    const [srcId, slotText] = from.split(':');
+    const [dstId, dstName] = to.split('.');
+    if (!Object.hasOwn(workflow, srcId ?? '') || !Object.hasOwn(workflow, dstId ?? '') || dstName === undefined) {
+      throw new ComfyError(`链接 ${from} → ${to} 指向不存在的节点`);
+    }
+    workflow[dstId].inputs[dstName] = [srcId, Number(slotText ?? 0)];
+  }
+  return workflow;
+}
+
+/* ------------------------------------------------------------------ *
+ * Plugin entry
+ * ------------------------------------------------------------------ */
+
+/**
+ * 逐个隔离注册 agent 工具。
+ *
+ * tools 是全局命名空间：同名再注册直接抛 'tool "x" is already registered in this scope'
+ * （packages/core/tools/src/index.ts:69）。apply 里裸调 ctx.tools.register 失败会让整个插件
+ * fiber 失败回滚 —— 17 个工具、25 条路由、探针一起消失，正是「工具都没注册进来、
+ * /__comfy-probe 404、/api 全 401」的故障形态。路由本来就逐条隔离（registerRoute），
+ * 工具这条路径是唯一没隔离的致命点。
+ *
+ * 重载重叠时旧实例的注册要等它的 disposer 跑完才释放，所以失败项退一个 tick 再补一次。
+ */
+function registerTools(ctx) {
+  const retry = [];
+  for (const definition of toolSet()) {
+    try {
+      ctx.tools.register(definition);
+    } catch (error) {
+      retry.push(definition);
+      warnRegister('comfy-studio tool ' + definition.name, error);
+    }
+  }
+  if (retry.length === 0) return;
+  const timer = setTimeout(() => {
+    for (const definition of retry.splice(0)) {
+      try {
+        ctx.tools.register(definition);
+      } catch (error) {
+        warnRegister('comfy-studio tool ' + definition.name, error);
+      }
+    }
+  }, RETRY_DELAY_MS);
+  timer?.unref?.();
+}
+
+export function apply(ctx) {
+  mkdirSync(STATE_DIR, { recursive: true });
+  mkdirSync(join(STATE_DIR, 'workflows'), { recursive: true });
+  mkdirSync(join(STATE_DIR, 'runs'), { recursive: true });
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+
+  ctx.inject(['skills'], (owner) => {
+    const path = fileURLToPath(new URL('./skills/comfy-workflow/SKILL.md', import.meta.url));
+    const text = readFileSync(path, 'utf8');
+    const match = text.match(/^---\r?\n([\s\S]+?)\r?\n---\r?\n([\s\S]+)$/);
+    if (!match) throw new Error('comfy-workflow SKILL.md 缺少 frontmatter');
+    const meta = Object.fromEntries(
+      match[1]
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line !== '' && !line.startsWith('#'))
+        .map((line) => {
+          const index = line.indexOf(':');
+          if (index <= 0) return [line, ''];
+          // description 里本身可能带冒号：只按第一个冒号切，并去掉成对的引号。
+          const value = line.slice(index + 1).trim();
+          return [line.slice(0, index).trim(), value.replace(/^(["'])([\s\S]*)\1$/, '$2')];
+        }),
+    );
+    owner.effect(
+      () =>
+        owner.get('skills').register({
+          ...meta,
+          content: match[2].trim(),
+          path,
+          source: 'ComfyUI',
+          invocation: { modelInvocable: true, userInvocable: true },
+        }),
+      'ComfyUI workflow skill',
+    );
+  });
+
+  // connection 是可选服务：cordis 的 inject 是全有或全无，把 connection 写进依赖数组会让
+  // 没有它的宿主连回退注册都不执行（scripts/host-smoke.mjs 的 [2b] 专门测这个场景），
+  // 所以这里只硬依赖 webServer，connection 用同一个 owner 探测。
+  ctx.inject(['webServer'], (owner) => registerHttp(owner, owner.get('connection')));
+
+  registerTools(ctx);
+
+  // 监控的轮询与 WS 跟着插件生命周期走：插件卸载后还留着一个每 2 秒重连的 socket 就是泄漏。
+  ctx.effect(() => () => stopMonitor(), 'comfy-studio monitor lifecycle');
+
+  // 运行记录的补跑轮询同理：卸载后还留着每 2 秒读 /history 的定时器就是泄漏（都 unref 过，但还是要清）。
+  ctx.effect(() => () => runTracker.stopAll(), 'comfy-studio run tracker lifecycle');
+
+  // Keep config discoverable for humans debugging the install.
+  const configPath = join(STATE_DIR, 'config.json');
+  if (!existsSync(configPath)) {
+    writeJson(configPath, { note: '必填 studioDir / python；可选 port（默认 8188）、gatewayPort（默认 19488）、baseUrl、apiKey。' });
+  }
+}

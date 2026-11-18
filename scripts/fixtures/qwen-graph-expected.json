@@ -1,0 +1,2652 @@
+{
+ "control": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "12": {
+    "class_type": "LoadImage",
+    "inputs": {
+     "image": "dsh\\eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.png"
+    }
+   },
+   "14": {
+    "class_type": "ModelPatchLoader",
+    "inputs": {
+     "name": "qwen_image_2.1_fun_controlnet_union_int8_convrot.safetensors"
+    }
+   },
+   "15": {
+    "class_type": "ZImageFunControlnet",
+    "inputs": {
+     "image": [
+      "12",
+      0
+     ],
+     "model": [
+      "1",
+      0
+     ],
+     "model_patch": [
+      "14",
+      0
+     ],
+     "strength": 0.8,
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 2.5,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9869636894, 0.9735929769, 0.9598748285, 0.9457955237, 0.9313406101, 0.9164948538, 0.9012421857, 0.8855656434, 0.8694473088, 0.8528682393, 0.8358083935, 0.8182465507, 0.8001602227, 0.7815255577, 0.7623172352, 0.7425083517, 0.7220702943, 0.7009726036, 0.6791828213, 0.6566663244, 0.6333861412, 0.6093027489, 0.5843738495, 0.5585541219, 0.5317949473, 0.504044103, 0.4752454229, 0.4453384176, 0.4142578504, 0.3819332624, 0.3482884392, 0.3132408109, 0.2767007755, 0.2385709344, 0.1987452249, 0.1571079351, 0.1135325814, 0.06788062487, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "bad",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "15",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "control_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+   "controlnet_strength": 0.8,
+   "id": "0123456789abcdef0123456789abcdef",
+   "negative_prompt": "bad",
+   "prompt": "x"
+  },
+  "params": {
+   "control_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+   "controlnet_strength": 0.8,
+   "guidance": 2.5,
+   "guidance_auto_raised": true,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "bad",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 0,
+   "source_shas": [],
+   "steps": 40,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.9869636894187671,
+   0.9735929769420854,
+   0.9598748284948481,
+   0.9457955237083323,
+   0.9313406101477153,
+   0.9164948538266965,
+   0.9012421856530439,
+   0.8855656434092755,
+   0.8694473088280888,
+   0.8528682392717782,
+   0.8358083934679719,
+   0.8182465506895472,
+   0.8001602226934571,
+   0.7815255576501055,
+   0.7623172352002853,
+   0.7425083516687705,
+   0.7220702943403005,
+   0.7009726035624277,
+   0.6791828212775717,
+   0.6566663244001787,
+   0.6333861412399677,
+   0.6093027489239684,
+   0.5843738494825568,
+   0.5585541219309592,
+   0.5317949472893173,
+   0.5040441030312705,
+   0.47524542292085925,
+   0.4453384175756183,
+   0.41425785036193585,
+   0.38193326236518577,
+   0.3482884391548351,
+   0.3132408108506156,
+   0.27670077554909334,
+   0.2385709344399466,
+   0.19874522486500013,
+   0.15710793507178733,
+   0.1135325813882353,
+   0.06788062487113167,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "control_plus_mask": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+     "image": "dsh\\cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png"
+    }
+   },
+   "11": {
+    "class_type": "ImageScale",
+    "inputs": {
+     "crop": "center",
+     "height": 1024,
+     "image": [
+      "10",
+      0
+     ],
+     "upscale_method": "lanczos",
+     "width": 1024
+    }
+   },
+   "12": {
+    "class_type": "LoadImage",
+    "inputs": {
+     "image": "dsh\\eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.png"
+    }
+   },
+   "13": {
+    "class_type": "LoadImageMask",
+    "inputs": {
+     "channel": "red",
+     "image": "dsh\\ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.png"
+    }
+   },
+   "14": {
+    "class_type": "ModelPatchLoader",
+    "inputs": {
+     "name": "qwen_image_2.1_fun_controlnet_union_int8_convrot.safetensors"
+    }
+   },
+   "15": {
+    "class_type": "ZImageFunControlnet",
+    "inputs": {
+     "image": [
+      "12",
+      0
+     ],
+     "inpaint_image": [
+      "11",
+      0
+     ],
+     "mask": [
+      "13",
+      0
+     ],
+     "model": [
+      "1",
+      0
+     ],
+     "model_patch": [
+      "14",
+      0
+     ],
+     "strength": 0.6,
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9869636894, 0.9735929769, 0.9598748285, 0.9457955237, 0.9313406101, 0.9164948538, 0.9012421857, 0.8855656434, 0.8694473088, 0.8528682393, 0.8358083935, 0.8182465507, 0.8001602227, 0.7815255577, 0.7623172352, 0.7425083517, 0.7220702943, 0.7009726036, 0.6791828213, 0.6566663244, 0.6333861412, 0.6093027489, 0.5843738495, 0.5585541219, 0.5317949473, 0.504044103, 0.4752454229, 0.4453384176, 0.4142578504, 0.3819332624, 0.3482884392, 0.3132408109, 0.2767007755, 0.2385709344, 0.1987452249, 0.1571079351, 0.1135325814, 0.06788062487, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "15",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "control_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+   "controlnet_strength": 0.6,
+   "id": "0123456789abcdef0123456789abcdef",
+   "mask_sha": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "prompt": "x",
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "params": {
+   "control_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+   "controlnet_strength": 0.6,
+   "guidance": 1.0,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "mask_sha": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "negative_prompt": "",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 0,
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "source_shas": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+   ],
+   "steps": 40,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.9869636894187671,
+   0.9735929769420854,
+   0.9598748284948481,
+   0.9457955237083323,
+   0.9313406101477153,
+   0.9164948538266965,
+   0.9012421856530439,
+   0.8855656434092755,
+   0.8694473088280888,
+   0.8528682392717782,
+   0.8358083934679719,
+   0.8182465506895472,
+   0.8001602226934571,
+   0.7815255576501055,
+   0.7623172352002853,
+   0.7425083516687705,
+   0.7220702943403005,
+   0.7009726035624277,
+   0.6791828212775717,
+   0.6566663244001787,
+   0.6333861412399677,
+   0.6093027489239684,
+   0.5843738494825568,
+   0.5585541219309592,
+   0.5317949472893173,
+   0.5040441030312705,
+   0.47524542292085925,
+   0.4453384175756183,
+   0.41425785036193585,
+   0.38193326236518577,
+   0.3482884391548351,
+   0.3132408108506156,
+   0.27670077554909334,
+   0.2385709344399466,
+   0.19874522486500013,
+   0.15710793507178733,
+   0.1135325813882353,
+   0.06788062487113167,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "flow_match": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9872696412, 0.9739596186, 0.9600294182, 0.9454346605, 0.9301266281, 0.9140517226, 0.8971508375, 0.8793586318, 0.8606026861, 0.8408025171, 0.8198684233, 0.7977001261, 0.7741851636, 0.7491969824, 0.7225926592, 0.6942101651, 0.6638650633, 0.6313464965, 0.59641228, 0.5587828598, 0.5181338155, 0.4740864831, 0.4261961234, 0.3739368527, 0.3166822514, 0.2536801331, 0.1840193145, 0.1065852598, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 768,
+     "width": 1344
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "height": 768,
+   "id": "0123456789abcdef0123456789abcdef",
+   "prompt": "x",
+   "scheduler": "flow_match_euler_discrete",
+   "steps": 30,
+   "width": 1344
+  },
+  "params": {
+   "guidance": 1.0,
+   "height": 768,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "",
+   "prompt": "x",
+   "scheduler": "flow_match_euler_discrete",
+   "seed": 0,
+   "source_shas": [],
+   "steps": 30,
+   "width": 1344
+  },
+  "sigmas": [
+   1.0,
+   0.9872696412108256,
+   0.9739596186015935,
+   0.9600294181955789,
+   0.9454346604780649,
+   0.9301266281051395,
+   0.9140517226326131,
+   0.8971508374999599,
+   0.8793586318113557,
+   0.8606026861066758,
+   0.8408025171270406,
+   0.8198684233118286,
+   0.7977001260989136,
+   0.7741851636126755,
+   0.7491969824443894,
+   0.7225926591830887,
+   0.6942101650837642,
+   0.663865063303059,
+   0.6313464964544155,
+   0.5964122799668963,
+   0.558782859789738,
+   0.5181338154801869,
+   0.4740864830502677,
+   0.42619612340918345,
+   0.37393685272044386,
+   0.3166822513525708,
+   0.25368013310441284,
+   0.1840193145009431,
+   0.10658525975333766,
+   0.02000000000000013,
+   0.0
+  ]
+ },
+ "guidance_auto": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 2.5,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9869636894, 0.9735929769, 0.9598748285, 0.9457955237, 0.9313406101, 0.9164948538, 0.9012421857, 0.8855656434, 0.8694473088, 0.8528682393, 0.8358083935, 0.8182465507, 0.8001602227, 0.7815255577, 0.7623172352, 0.7425083517, 0.7220702943, 0.7009726036, 0.6791828213, 0.6566663244, 0.6333861412, 0.6093027489, 0.5843738495, 0.5585541219, 0.5317949473, 0.504044103, 0.4752454229, 0.4453384176, 0.4142578504, 0.3819332624, 0.3482884392, 0.3132408109, 0.2767007755, 0.2385709344, 0.1987452249, 0.1571079351, 0.1135325814, 0.06788062487, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "bad",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "guidance": 1.0,
+   "id": "0123456789abcdef0123456789abcdef",
+   "negative_prompt": "bad",
+   "prompt": "x"
+  },
+  "params": {
+   "guidance": 2.5,
+   "guidance_auto_raised": true,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "bad",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 0,
+   "source_shas": [],
+   "steps": 40,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.9869636894187671,
+   0.9735929769420854,
+   0.9598748284948481,
+   0.9457955237083323,
+   0.9313406101477153,
+   0.9164948538266965,
+   0.9012421856530439,
+   0.8855656434092755,
+   0.8694473088280888,
+   0.8528682392717782,
+   0.8358083934679719,
+   0.8182465506895472,
+   0.8001602226934571,
+   0.7815255576501055,
+   0.7623172352002853,
+   0.7425083516687705,
+   0.7220702943403005,
+   0.7009726035624277,
+   0.6791828212775717,
+   0.6566663244001787,
+   0.6333861412399677,
+   0.6093027489239684,
+   0.5843738494825568,
+   0.5585541219309592,
+   0.5317949472893173,
+   0.5040441030312705,
+   0.47524542292085925,
+   0.4453384175756183,
+   0.41425785036193585,
+   0.38193326236518577,
+   0.3482884391548351,
+   0.3132408108506156,
+   0.27670077554909334,
+   0.2385709344399466,
+   0.19874522486500013,
+   0.15710793507178733,
+   0.1135325813882353,
+   0.06788062487113167,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "img2img_variation": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+     "image": "dsh\\cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png"
+    }
+   },
+   "11": {
+    "class_type": "ImageScale",
+    "inputs": {
+     "crop": "center",
+     "height": 768,
+     "image": [
+      "10",
+      0
+     ],
+     "upscale_method": "lanczos",
+     "width": 1344
+    }
+   },
+   "16": {
+    "class_type": "VAEEncode",
+    "inputs": {
+     "pixels": [
+      "11",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "0.608581588, 0.5836391848, 0.5578095766, 0.5310445694, 0.5032924141, 0.4744974724, 0.4445998452, 0.4135349558, 0.3812330851, 0.3476188484, 0.312610609, 0.2761198154, 0.2380502541, 0.1982972019, 0.1567464643, 0.1132732798, 0.06774106877, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 768,
+     "width": 1344
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "16",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "change_strength": 0.45,
+   "height": 768,
+   "id": "0123456789abcdef0123456789abcdef",
+   "prompt": "x",
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "width": 1344
+  },
+  "params": {
+   "change_strength": 0.45,
+   "guidance": 1.0,
+   "height": 768,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 0,
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "source_shas": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+   ],
+   "steps": 40,
+   "width": 1344
+  },
+  "sigmas": [
+   0.608581588026054,
+   0.5836391847607802,
+   0.5578095766074818,
+   0.5310445694207132,
+   0.5032924140578325,
+   0.47449747243176144,
+   0.44459984519880213,
+   0.41353495583905353,
+   0.38123308505197606,
+   0.3476188484019912,
+   0.31261060897701876,
+   0.27611981542753705,
+   0.23805025408677138,
+   0.19829720187391264,
+   0.1567464642768377,
+   0.11327327980455981,
+   0.06774106877395669,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "lora_pair": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "100": {
+    "class_type": "DSHQwenLoraLoader",
+    "inputs": {
+     "lora_name": "dsh\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.safetensors",
+     "model": [
+      "1",
+      0
+     ],
+     "strength_model": 0.65
+    }
+   },
+   "101": {
+    "class_type": "DSHQwenLoraLoader",
+    "inputs": {
+     "lora_name": "dsh\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.safetensors",
+     "model": [
+      "100",
+      0
+     ],
+     "strength_model": 0.4
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 2.5,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 882101
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9892163827, 0.9782039894, 0.966955462, 0.955463123, 0.9437189587, 0.9317146002, 0.9194413037, 0.9068899293, 0.8940509177, 0.880914267, 0.8674695057, 0.8537056655, 0.839611251, 0.8251742082, 0.8103818896, 0.7952210175, 0.7796776444, 0.7637371099, 0.7473839946, 0.7306020706, 0.7133742477, 0.6956825151, 0.6775078788, 0.6588302938, 0.6396285899, 0.6198803918, 0.5995620324, 0.5786484578, 0.5571131245, 0.5349278868, 0.5120628743, 0.4884863576, 0.4641646013, 0.4390617031, 0.413139417, 0.3863569586, 0.3586707914, 0.3300343901, 0.3003979804, 0.2697082495, 0.2379080267, 0.2049359275, 0.1707259583, 0.1352070756, 0.09830269344, 0.05993013215, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "bad",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 768,
+     "width": 1344
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "101",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "guidance": 2.5,
+   "height": 768,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [
+    {
+     "scale": 0.65,
+     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+     "scale": 0.4,
+     "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "negative_prompt": "bad",
+   "prompt": "x",
+   "seed": 882101,
+   "steps": 48,
+   "width": 1344
+  },
+  "params": {
+   "guidance": 2.5,
+   "height": 768,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [
+    {
+     "scale": 0.65,
+     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+     "scale": 0.4,
+     "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "negative_prompt": "bad",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 882101,
+   "source_shas": [],
+   "steps": 48,
+   "width": 1344
+  },
+  "sigmas": [
+   1.0,
+   0.9892163826716288,
+   0.9782039894336508,
+   0.9669554619640653,
+   0.9554631229580013,
+   0.943718958653477,
+   0.9317146001957234,
+   0.9194413037490053,
+   0.9068899292566105,
+   0.8940509177405827,
+   0.880914267022713,
+   0.8674695057371951,
+   0.8537056654930335,
+   0.8396112510306837,
+   0.8251742082022544,
+   0.8103818895878226,
+   0.7952210175417198,
+   0.7796776444418474,
+   0.7637371098918877,
+   0.7473839946003724,
+   0.7306020706316245,
+   0.7133742476911775,
+   0.6956825150719217,
+   0.6775078788464379,
+   0.6588302938450781,
+   0.6396285899076795,
+   0.6198803918384903,
+   0.5995620324280195,
+   0.578648457830953,
+   0.557113124504751,
+   0.5349278868175271,
+   0.5120628743245514,
+   0.48848635758817327,
+   0.46416460127368864,
+   0.43906170309084613,
+   0.4131394169639411,
+   0.38635695859881247,
+   0.3586707913678343,
+   0.33003439014858704,
+   0.30039798042164123,
+   0.2697082495498093,
+   0.2379080267157625,
+   0.20493592747560074,
+   0.17072595827889836,
+   0.13520707559416767,
+   0.09830269344220932,
+   0.059930132153576676,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "mask": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+     "image": "dsh\\cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png"
+    }
+   },
+   "11": {
+    "class_type": "ImageScale",
+    "inputs": {
+     "crop": "center",
+     "height": 1024,
+     "image": [
+      "10",
+      0
+     ],
+     "upscale_method": "lanczos",
+     "width": 1024
+    }
+   },
+   "13": {
+    "class_type": "LoadImageMask",
+    "inputs": {
+     "channel": "red",
+     "image": "dsh\\ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.png"
+    }
+   },
+   "14": {
+    "class_type": "ModelPatchLoader",
+    "inputs": {
+     "name": "qwen_image_2.1_fun_controlnet_union_int8_convrot.safetensors"
+    }
+   },
+   "15": {
+    "class_type": "ZImageFunControlnet",
+    "inputs": {
+     "inpaint_image": [
+      "11",
+      0
+     ],
+     "mask": [
+      "13",
+      0
+     ],
+     "model": [
+      "1",
+      0
+     ],
+     "model_patch": [
+      "14",
+      0
+     ],
+     "strength": 1.0,
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 2.5,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9869636894, 0.9735929769, 0.9598748285, 0.9457955237, 0.9313406101, 0.9164948538, 0.9012421857, 0.8855656434, 0.8694473088, 0.8528682393, 0.8358083935, 0.8182465507, 0.8001602227, 0.7815255577, 0.7623172352, 0.7425083517, 0.7220702943, 0.7009726036, 0.6791828213, 0.6566663244, 0.6333861412, 0.6093027489, 0.5843738495, 0.5585541219, 0.5317949473, 0.504044103, 0.4752454229, 0.4453384176, 0.4142578504, 0.3819332624, 0.3482884392, 0.3132408109, 0.2767007755, 0.2385709344, 0.1987452249, 0.1571079351, 0.1135325814, 0.06788062487, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "bad",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "15",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "id": "0123456789abcdef0123456789abcdef",
+   "mask_sha": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "negative_prompt": "bad",
+   "prompt": "x",
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "params": {
+   "guidance": 2.5,
+   "guidance_auto_raised": true,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "mask_sha": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "negative_prompt": "bad",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 0,
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "source_shas": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+   ],
+   "steps": 40,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.9869636894187671,
+   0.9735929769420854,
+   0.9598748284948481,
+   0.9457955237083323,
+   0.9313406101477153,
+   0.9164948538266965,
+   0.9012421856530439,
+   0.8855656434092755,
+   0.8694473088280888,
+   0.8528682392717782,
+   0.8358083934679719,
+   0.8182465506895472,
+   0.8001602226934571,
+   0.7815255576501055,
+   0.7623172352002853,
+   0.7425083516687705,
+   0.7220702943403005,
+   0.7009726035624277,
+   0.6791828212775717,
+   0.6566663244001787,
+   0.6333861412399677,
+   0.6093027489239684,
+   0.5843738494825568,
+   0.5585541219309592,
+   0.5317949472893173,
+   0.5040441030312705,
+   0.47524542292085925,
+   0.4453384175756183,
+   0.41425785036193585,
+   0.38193326236518577,
+   0.3482884391548351,
+   0.3132408108506156,
+   0.27670077554909334,
+   0.2385709344399466,
+   0.19874522486500013,
+   0.15710793507178733,
+   0.1135325813882353,
+   0.06788062487113167,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "one_step": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "id": "0123456789abcdef0123456789abcdef",
+   "prompt": "x",
+   "steps": 1
+  },
+  "params": {
+   "guidance": 1.0,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 0,
+   "source_shas": [],
+   "steps": 1,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.0
+  ]
+ },
+ "plain_quality": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 1
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9869636894, 0.9735929769, 0.9598748285, 0.9457955237, 0.9313406101, 0.9164948538, 0.9012421857, 0.8855656434, 0.8694473088, 0.8528682393, 0.8358083935, 0.8182465507, 0.8001602227, 0.7815255577, 0.7623172352, 0.7425083517, 0.7220702943, 0.7009726036, 0.6791828213, 0.6566663244, 0.6333861412, 0.6093027489, 0.5843738495, 0.5585541219, 0.5317949473, 0.504044103, 0.4752454229, 0.4453384176, 0.4142578504, 0.3819332624, 0.3482884392, 0.3132408109, 0.2767007755, 0.2385709344, 0.1987452249, 0.1571079351, 0.1135325814, 0.06788062487, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "prompt": "x",
+   "seed": 1,
+   "steps": 40,
+   "width": 1024
+  },
+  "params": {
+   "guidance": 1.0,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 1,
+   "source_shas": [],
+   "steps": 40,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.9869636894187671,
+   0.9735929769420854,
+   0.9598748284948481,
+   0.9457955237083323,
+   0.9313406101477153,
+   0.9164948538266965,
+   0.9012421856530439,
+   0.8855656434092755,
+   0.8694473088280888,
+   0.8528682392717782,
+   0.8358083934679719,
+   0.8182465506895472,
+   0.8001602226934571,
+   0.7815255576501055,
+   0.7623172352002853,
+   0.7425083516687705,
+   0.7220702943403005,
+   0.7009726035624277,
+   0.6791828212775717,
+   0.6566663244001787,
+   0.6333861412399677,
+   0.6093027489239684,
+   0.5843738494825568,
+   0.5585541219309592,
+   0.5317949472893173,
+   0.5040441030312705,
+   0.47524542292085925,
+   0.4453384175756183,
+   0.41425785036193585,
+   0.38193326236518577,
+   0.3482884391548351,
+   0.3132408108506156,
+   0.27670077554909334,
+   0.2385709344399466,
+   0.19874522486500013,
+   0.15710793507178733,
+   0.1135325813882353,
+   0.06788062487113167,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "reference_edit_2": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "10": {
+    "class_type": "LoadImage",
+    "inputs": {
+     "image": "dsh\\cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png"
+    }
+   },
+   "11": {
+    "class_type": "ImageScale",
+    "inputs": {
+     "crop": "center",
+     "height": 1024,
+     "image": [
+      "10",
+      0
+     ],
+     "upscale_method": "lanczos",
+     "width": 1024
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9869636894, 0.9735929769, 0.9598748285, 0.9457955237, 0.9313406101, 0.9164948538, 0.9012421857, 0.8855656434, 0.8694473088, 0.8528682393, 0.8358083935, 0.8182465507, 0.8001602227, 0.7815255577, 0.7623172352, 0.7425083517, 0.7220702943, 0.7009726036, 0.6791828213, 0.6566663244, 0.6333861412, 0.6093027489, 0.5843738495, 0.5585541219, 0.5317949473, 0.504044103, 0.4752454229, 0.4453384176, 0.4142578504, 0.3819332624, 0.3482884392, 0.3132408109, 0.2767007755, 0.2385709344, 0.1987452249, 0.1571079351, 0.1135325814, 0.06788062487, 0.02, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "31": {
+    "class_type": "LoadImage",
+    "inputs": {
+     "image": "dsh\\dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "images.image_1": [
+      "11",
+      0
+     ],
+     "images.image_2": [
+      "41",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 0,
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "41": {
+    "class_type": "ImageScale",
+    "inputs": {
+     "crop": "center",
+     "height": 1024,
+     "image": [
+      "31",
+      0
+     ],
+     "upscale_method": "lanczos",
+     "width": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "4",
+      2
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "prompt": "x",
+   "reference_mode": "edit",
+   "source_shas": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+   ],
+   "width": 1024
+  },
+  "params": {
+   "guidance": 1.0,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "",
+   "prompt": "x",
+   "reference_mode": "edit",
+   "scheduler": "linear",
+   "seed": 0,
+   "source_sha": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "source_shas": [
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+   ],
+   "steps": 40,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.9869636894187671,
+   0.9735929769420854,
+   0.9598748284948481,
+   0.9457955237083323,
+   0.9313406101477153,
+   0.9164948538266965,
+   0.9012421856530439,
+   0.8855656434092755,
+   0.8694473088280888,
+   0.8528682392717782,
+   0.8358083934679719,
+   0.8182465506895472,
+   0.8001602226934571,
+   0.7815255576501055,
+   0.7623172352002853,
+   0.7425083516687705,
+   0.7220702943403005,
+   0.7009726035624277,
+   0.6791828212775717,
+   0.6566663244001787,
+   0.6333861412399677,
+   0.6093027489239684,
+   0.5843738494825568,
+   0.5585541219309592,
+   0.5317949472893173,
+   0.5040441030312705,
+   0.47524542292085925,
+   0.4453384175756183,
+   0.41425785036193585,
+   0.38193326236518577,
+   0.3482884391548351,
+   0.3132408108506156,
+   0.27670077554909334,
+   0.2385709344399466,
+   0.19874522486500013,
+   0.15710793507178733,
+   0.1135325813882353,
+   0.06788062487113167,
+   0.020000000000000018,
+   0.0
+  ]
+ },
+ "seedvr2": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 0
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.9666666667, 0.9333333333, 0.9, 0.8666666667, 0.8333333333, 0.8, 0.7666666667, 0.7333333333, 0.7, 0.6666666667, 0.6333333333, 0.6, 0.5666666667, 0.5333333333, 0.5, 0.4666666667, 0.4333333333, 0.4, 0.3666666667, 0.3333333333, 0.3, 0.2666666667, 0.2333333333, 0.2, 0.1666666667, 0.1333333333, 0.1, 0.06666666667, 0.03333333333, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1344,
+     "width": 768
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "height": 1344,
+   "id": "0123456789abcdef0123456789abcdef",
+   "prompt": "x",
+   "scheduler": "seedvr2_euler",
+   "steps": 30,
+   "width": 768
+  },
+  "params": {
+   "guidance": 1.0,
+   "height": 1344,
+   "id": "0123456789abcdef0123456789abcdef",
+   "loras": [],
+   "negative_prompt": "",
+   "prompt": "x",
+   "scheduler": "seedvr2_euler",
+   "seed": 0,
+   "source_shas": [],
+   "steps": 30,
+   "width": 768
+  },
+  "sigmas": [
+   1.0,
+   0.9666666666666667,
+   0.9333333333333333,
+   0.9,
+   0.8666666666666667,
+   0.8333333333333334,
+   0.8,
+   0.7666666666666666,
+   0.7333333333333334,
+   0.7,
+   0.6666666666666667,
+   0.6333333333333333,
+   0.6,
+   0.5666666666666667,
+   0.5333333333333333,
+   0.5,
+   0.4666666666666667,
+   0.43333333333333335,
+   0.4,
+   0.3666666666666667,
+   0.33333333333333337,
+   0.30000000000000004,
+   0.2666666666666667,
+   0.23333333333333328,
+   0.19999999999999996,
+   0.16666666666666663,
+   0.1333333333333333,
+   0.09999999999999998,
+   0.06666666666666665,
+   0.033333333333333326,
+   0.0
+  ]
+ },
+ "turbo": {
+  "graph": {
+   "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+     "unet_name": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+     "weight_dtype": "default"
+    }
+   },
+   "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+     "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+     "device": "default",
+     "type": "qwen_image"
+    }
+   },
+   "20": {
+    "class_type": "CFGGuider",
+    "inputs": {
+     "cfg": 1.0,
+     "model": [
+      "6",
+      0
+     ],
+     "negative": [
+      "4",
+      1
+     ],
+     "positive": [
+      "4",
+      0
+     ]
+    }
+   },
+   "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+     "noise_seed": 7
+    }
+   },
+   "22": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+     "sampler_name": "euler"
+    }
+   },
+   "23": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+     "sigmas": "1, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
+    }
+   },
+   "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+     "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+   },
+   "4": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+     "clip": [
+      "2",
+      0
+     ],
+     "negative_prompt": "",
+     "prompt": "x",
+     "resolution": 1024
+    }
+   },
+   "5": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+     "batch_size": 1,
+     "height": 1024,
+     "width": 1024
+    }
+   },
+   "6": {
+    "class_type": "QwenImage21Cache",
+    "inputs": {
+     "device": "auto",
+     "dtype": "default",
+     "model": [
+      "1",
+      0
+     ]
+    }
+   },
+   "7": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+     "guider": [
+      "20",
+      0
+     ],
+     "latent_image": [
+      "5",
+      0
+     ],
+     "noise": [
+      "21",
+      0
+     ],
+     "sampler": [
+      "22",
+      0
+     ],
+     "sigmas": [
+      "23",
+      0
+     ]
+    }
+   },
+   "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+     "samples": [
+      "7",
+      0
+     ],
+     "vae": [
+      "3",
+      0
+     ]
+    }
+   },
+   "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+     "filename_prefix": "dsh/0123456789abcdef0123456789abcdef",
+     "images": [
+      "8",
+      0
+     ]
+    }
+   }
+  },
+  "input": {
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "image_mode": "turbo",
+   "prompt": "x",
+   "seed": 7,
+   "steps": 40,
+   "width": 1024
+  },
+  "params": {
+   "guidance": 1.0,
+   "height": 1024,
+   "id": "0123456789abcdef0123456789abcdef",
+   "image_mode": "turbo",
+   "loras": [],
+   "negative_prompt": "",
+   "prompt": "x",
+   "scheduler": "linear",
+   "seed": 7,
+   "source_shas": [],
+   "steps": 8,
+   "width": 1024
+  },
+  "sigmas": [
+   1.0,
+   0.978453,
+   0.95418,
+   0.926626,
+   0.89508,
+   0.845148,
+   0.704534,
+   0.414568,
+   0.0
+  ]
+ }
+}

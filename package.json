@@ -1,0 +1,64 @@
+{
+  "name": "dsh-comfy-studio",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "ComfyUI workflow studio for DSH — draggable node graph editor with every widget type, workflow library, queue and result preview, plus the comfy-workflow skill for shot breakdown and graph assembly.",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "comfy.js",
+    "monitor.js",
+    "runs.js",
+    "recipes.js",
+    "recipe-h3.js",
+    "recipe-qwen.js",
+    "recipe-ui.js",
+    "gallery.js",
+    "cordis.patch.yml",
+    "skills",
+    "workflows",
+    "scripts/client-smoke.mjs",
+    "scripts/connect-check.mjs",
+    "scripts/free-check.mjs",
+    "scripts/gallery-check.mjs",
+    "scripts/h3-recipe-check.mjs",
+    "scripts/host-smoke.mjs",
+    "scripts/instance-check.mjs",
+    "scripts/migrate-ui.mjs",
+    "scripts/qwen-recipe-check.mjs",
+    "scripts/realdata.mjs",
+    "scripts/recipe-check.mjs",
+    "scripts/selfcheck.mjs",
+    "scripts/template-check.mjs",
+    "scripts/ui-check.mjs",
+    "scripts/start-check.mjs",
+    "scripts/swap-driver.mjs",
+    "scripts/fixtures/qwen-graph-expected.json",
+    "scripts/fixtures/h3-shipped",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.1"
+  }
+}
