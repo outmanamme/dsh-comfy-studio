@@ -61,6 +61,42 @@ export function workflowSignature(workflow) {
  * 把配方按 base 工作流分组：工作流是本体（节点图，参数手填），
  * 配方是它下面的预置参数版本。返回按「配方数」降序，同数时按节点数升序。
  */
+/**
+ * 给「只存在于配方里的图」起一个可读名字。
+ * 这类图没有磁盘文件名，只有结构签名；直接用签名前 6 位会变成「工作流 3cb3dd」，谁也认不出。
+ * 规则：配方名有共同前缀就用前缀；否则用排序第一个配方名 + 「等 N 份配方」。
+ */
+export function baseWorkflowName(recipes, nodeCount) {
+  const list = Array.isArray(recipes) ? recipes : [];
+  const labels = list.map((item) => (item && typeof item.label === 'string' ? item.label : '').trim())
+    .filter((text) => text !== '');
+  const count = list.length;
+  const nodes = Number(nodeCount) || 0;
+  if (labels.length === 0) {
+    // 没有 label 的配方（早期 hash 文件名）还有 name：用它兜底，比「配方图 · N 节点」可读。
+    const named = list.map((item) => (item && typeof item.name === 'string' ? item.name.trim() : ''))
+      .filter((text) => text !== '');
+    if (named.length > 0) return named[0] + (count > 1 ? ' 等 ' + count + ' 份配方' : '');
+    return '配方图 · ' + nodes + ' 节点';
+  }
+  const sorted = labels.slice().sort((a, b) => a.localeCompare(b, 'zh'));
+  // 只有一份配方：它的名字就是这张图的名字，既不截断也不加「1 份配方」。
+  if (labels.length === 1) return sorted[0];
+  let prefix = sorted[0];
+  for (const label of sorted) {
+    while (prefix !== '' && !label.startsWith(prefix)) prefix = prefix.slice(0, -1);
+    if (prefix === '') break;
+  }
+  // 前缀通常停在半截词上（「V2 全身精简」）：退到最后一个分隔符，词更完整。
+  const cut = Math.max(prefix.lastIndexOf(' '), prefix.lastIndexOf('·'), prefix.lastIndexOf('-'), prefix.lastIndexOf('_'));
+  const head = (cut >= 3 ? prefix.slice(0, cut) : prefix).trim();
+  // 阈值 6：太短的前缀（「V2 裸」）比配方名本身更难认。
+  if (head.length >= 6) return head + ' · ' + count + ' 份配方';
+  const first = sorted[0];
+  const short = first.length > 24 ? first.slice(0, 24) + '…' : first;
+  return short + ' 等 ' + count + ' 份配方';
+}
+
 export function groupRecipes(items) {
   const list = Array.isArray(items) ? items : [];
   const map = new Map();

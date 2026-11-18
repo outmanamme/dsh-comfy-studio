@@ -276,19 +276,40 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   border-radius:0 0 0 5px;background:rgba(16,22,20,.85);color:#f0a39c;cursor:pointer;
   font-size:10px;line-height:1}
 .cfs-warn{color:var(--cfs-warn)}
-.cfs-ggrid{display:flex;flex-wrap:wrap;gap:6px;width:100%}
-.cfs-gitem{cursor:pointer;border:1px solid var(--cfs-border-strong);border-radius:6px;overflow:hidden;
-  background:var(--cfs-well);line-height:0;flex:none}
+/* 网格用 auto-fill：无论面板多宽都排成整齐的正方格，不再靠 flex-wrap 挤成一条 */
+.cfs-ggrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:8px;width:100%}
+.cfs-gitem{cursor:pointer;border:1px solid var(--cfs-border-strong);border-radius:7px;overflow:hidden;
+  background:var(--cfs-well);line-height:0;aspect-ratio:1;transition:border-color .12s ease,transform .12s ease}
+.cfs-gitem:hover{border-color:var(--cfs-text-dim);transform:translateY(-1px)}
 .cfs-gitem.on{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong)}
-.cfs-gthumb{width:86px;height:86px;object-fit:cover;display:block;background:var(--cfs-well)}
+.cfs-gthumb{width:100%;height:100%;object-fit:cover;display:block;background:var(--cfs-well)}
 .cfs-drawer{width:100%;display:flex;align-items:center;gap:6px;text-align:left;background:var(--cfs-surface-2);
   border:1px solid var(--cfs-border);border-radius:6px;padding:5px 9px;color:var(--cfs-text-soft);font:inherit;
   font-size:11px;cursor:pointer}
 .cfs-drawer:hover{background:#141d1b;color:#dff3e7}
 .cfs-gsearch{margin:0;width:196px;flex:none}
-.cfs-gtools{width:100%;display:flex;flex-direction:column;gap:4px}
+.cfs-gtools{width:100%;display:flex;flex-direction:column;gap:6px}
 .cfs-grow{display:flex;gap:6px;align-items:center;flex-wrap:wrap;width:100%}
 .cfs-gtaglbl{font-size:9px;color:var(--cfs-text-dim);letter-spacing:.4px;margin-left:2px}
+/* 主行：类型分段控件（一个整体，不散成一堆按钮） */
+.cfs-gseg{display:inline-flex;flex:none;border:1px solid var(--cfs-border);border-radius:6px;
+  overflow:hidden;background:var(--cfs-well)}
+.cfs-gseg button{border:none;background:transparent;color:var(--cfs-text-soft);font:inherit;
+  font-size:10px;padding:3px 10px;cursor:pointer;line-height:16px}
+.cfs-gseg button + button{border-left:1px solid var(--cfs-border)}
+.cfs-gseg button:hover{background:var(--cfs-surface-2);color:var(--cfs-text)}
+.cfs-gseg button.on{background:var(--cfs-accent-strong);color:#0b1411;font-weight:600}
+/* 低频筛选抽屉：只在点开时出现，带一层底色与主行分开 */
+.cfs-gfilters{width:100%;display:flex;gap:6px;align-items:center;flex-wrap:wrap;
+  padding:6px 8px;background:var(--cfs-surface-2);border:1px solid var(--cfs-border);
+  border-radius:6px}
+.cfs-gsep{width:1px;height:16px;background:var(--cfs-border);flex:none;margin:0 2px}
+.cfs-gn{margin-left:4px;font-size:9px;color:var(--cfs-text-faint);font-variant-numeric:tabular-nums}
+.cfs-btn:disabled{opacity:.38;cursor:not-allowed}
+.cfs-gemptyhint{font-size:10px;color:var(--cfs-text-faint);margin-top:2px}
+.cfs-select{font:inherit;font-size:10px;padding:3px 6px;border-radius:5px;
+  border:1px solid var(--cfs-border);background:var(--cfs-well);color:var(--cfs-text-soft);cursor:pointer}
+.cfs-select:hover{color:var(--cfs-text)}
 .cfs-gpanel{width:100%;border-top:1px solid #1b2422;padding-top:6px;display:flex;
   flex-direction:column;gap:6px}
 .cfs-glabelrow{display:flex;align-items:center;gap:8px;width:100%}
@@ -314,14 +335,16 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 .cfs-gwrap{width:100%;display:flex;flex-direction:column;gap:6px}
 .cfs-gbucket{display:flex;flex-direction:column;gap:4px}
 .cfs-gbhead{font-size:9px;color:var(--cfs-text-dim);letter-spacing:.4px}
-.cfs-gph{width:86px;height:86px;display:flex;align-items:center;justify-content:center;
+.cfs-gph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
   position:relative;background:#101715;color:var(--cfs-text-dim);font-size:9px;line-height:1.2}
 .cfs-gplay{font-size:15px;color:var(--cfs-accent-strong);line-height:1}
 .cfs-gload{position:absolute;left:0;right:0;bottom:0;border:none;padding:1px 0;font:inherit;
   font-size:9px;line-height:12px;background:rgba(16,22,20,.86);color:var(--cfs-accent-strong);
   cursor:pointer}
-.cfs-gsz{position:absolute;right:3px;bottom:3px;padding:0 3px;border-radius:3px;font-size:9px;
-  line-height:12px;background:rgba(16,22,20,.82);color:var(--cfs-text-dim)}
+.cfs-gsz{position:absolute;right:4px;bottom:4px;padding:0 4px;border-radius:3px;font-size:9px;
+  line-height:13px;background:rgba(16,22,20,.88);color:var(--cfs-text-soft);
+  opacity:0;transition:opacity .12s ease}
+.cfs-gitem:hover .cfs-gsz{opacity:1}
 .cfs-gmore{align-self:center}
 
 /* Task 15：运行记录列表行 / 状态徽标 / 运行详情 / 输出预览遮罩（颜色全部走令牌，无裸 hex） */
@@ -1093,6 +1116,40 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
    * 旧 host（没有 GET workflows 路由）时的降级树：模板 + 库 + 配方 base 在客户端拼。
    * 只用于「宿主还没重启」这一种情况，字段与新接口保持一致，UI 不必分叉。
    */
+  /**
+   * 与 host 的 baseWorkflowName 同一套规则：配方内嵌图没有文件名，用组内配方名推标题，
+   * 不再显示「工作流 3cb3dd」。
+   */
+  function baseWorkflowName(recipes, nodeCount) {
+    const list = Array.isArray(recipes) ? recipes : [];
+    const labels = list.map((item) => (item && typeof item.label === 'string' ? item.label : '').trim())
+      .filter((text) => text !== '');
+    const count = list.length;
+    const nodes = Number(nodeCount) || 0;
+    if (labels.length === 0) {
+    // 没有 label 的配方（早期 hash 文件名）还有 name：用它兜底，比「配方图 · N 节点」可读。
+    const named = list.map((item) => (item && typeof item.name === 'string' ? item.name.trim() : ''))
+      .filter((text) => text !== '');
+    if (named.length > 0) return named[0] + (count > 1 ? ' 等 ' + count + ' 份配方' : '');
+    return '配方图 · ' + nodes + ' 节点';
+  }
+    const sorted = labels.slice().sort((a, b) => a.localeCompare(b, 'zh'));
+    // 只有一份配方：它的名字就是这张图的名字，不截断也不加「1 份配方」。
+    if (labels.length === 1) return sorted[0];
+    let prefix = sorted[0];
+    for (const label of sorted) {
+      while (prefix !== '' && !label.startsWith(prefix)) prefix = prefix.slice(0, -1);
+      if (prefix === '') break;
+    }
+    const cut = Math.max(prefix.lastIndexOf(' '), prefix.lastIndexOf('·'), prefix.lastIndexOf('-'), prefix.lastIndexOf('_'));
+    const head = (cut >= 3 ? prefix.slice(0, cut) : prefix).trim();
+    // 阈值 6：太短的前缀（「V2 裸」）比配方名本身更难认。
+    if (head.length >= 6) return head + ' · ' + count + ' 份配方';
+    const first = sorted[0];
+    const short = first.length > 24 ? first.slice(0, 24) + '…' : first;
+    return short + ' 等 ' + count + ' 份配方';
+  }
+
   function composeWorkflowFallback(library, templates, recipes) {
     const items = [];
     const bySig = new Map();
@@ -1111,20 +1168,27 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         recipeCount: 0, recipeIds: [],
       });
     }
+    // 先按签名分组：名字要看整组配方才能推出来（单个配方只能看到签名）。
+    const baseGroups = new Map();
     for (const recipe of Array.isArray(recipes) ? recipes : []) {
       const sig = typeof recipe.workflowSig === 'string' ? recipe.workflowSig : '';
       if (sig === '') continue;
-      if (!bySig.has(sig)) {
-        const node = {
-          id: 'wf-' + sig, name: '工作流 ' + sig.slice(0, 6), source: 'recipe-base', origin: 'recipes',
-          nodeCount: recipe.nodeCount, tags: recipe.outputs, signature: sig, recipeCount: 0, recipeIds: [],
-        };
-        bySig.set(sig, node);
-        items.push(node);
-      }
-      const node = bySig.get(sig);
-      node.recipeCount += 1;
-      node.recipeIds.push(recipe.id);
+      if (!baseGroups.has(sig)) baseGroups.set(sig, []);
+      baseGroups.get(sig).push(recipe);
+    }
+    for (const [sig, group] of baseGroups) {
+      const head = group[0] || {};
+      items.push({
+        id: 'wf-' + sig,
+        name: baseWorkflowName(group, head.nodeCount),
+        source: 'recipe-base',
+        origin: 'recipes',
+        nodeCount: head.nodeCount,
+        tags: head.outputs,
+        signature: sig,
+        recipeCount: group.length,
+        recipeIds: group.map((recipe) => recipe.id),
+      });
     }
     return items;
   }
@@ -3413,6 +3477,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     });
     const [galleryGroup, setGalleryGroup] = useState(() => readFlag(GALLERY_GROUP_KEY, false));
     const [galleryShown, setGalleryShown] = useState(GALLERY_PAGE_SIZE);
+    // 来源/时间/分组这些「低频筛选」收进抽屉，主行只留类型、搜索、排序、刷新。
+    const [galleryFilterOpen, setGalleryFilterOpen] = useState(false);
     const [galleryView, setGalleryView] = useState(null);
     // 预览浮窗的拖动位置：null = 居中；拖动过就记住视口坐标，避免挡住 DSH 的其它区域。
     const [galleryViewPos, setGalleryViewPos] = useState(null);
@@ -4458,7 +4524,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         pushUndo();
         setWorkflow(wf);
         setSelected([]);
-        setName('工作流 ' + String(group.signature || '').slice(0, 6) + ' · ' + group.nodeCount + ' 节点');
+        setName(baseWorkflowName(group.recipes, group.nodeCount) + ' · ' + group.nodeCount + ' 节点');
         setLibId(undefined);
         setMode('graph');
         setShowBottom(false);
@@ -4729,6 +4795,79 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const galleryMeta = galleryPick && galleryPick.meta && typeof galleryPick.meta === 'object' ? galleryPick.meta : null;
     const galleryFiltered = galleryQuery.trim() !== '' || galleryKind !== 'all'
       || gallerySource !== 'all' || galleryRange !== 'all';
+    // 抽屉里生效了几项：按钮上直接显示，不点开也知道有筛选在起作用。
+    const galleryFilterCount = (gallerySource !== 'all' ? 1 : 0) + (galleryRange !== 'all' ? 1 : 0)
+      + (galleryGroup ? 1 : 0) + (galleryCanvas ? 1 : 0);
+
+    // 每个筛选项在「其它维度固定」时能筛出多少条。数量为 0 的选项直接禁用，
+    // 避免用户点出一个必然为空的结果页（原来的空页只说"换个关键词"，很挫败）。
+    const galleryFacets = useMemo(() => {
+      const list = Array.isArray(gallery) ? gallery : [];
+      const byKind = (items, kind) => filterGalleryItems(items, kind, '');
+      const bySource = (items, source) => gallerySourceFilter(items, source);
+      const byRange = (items, range) => galleryRangeFilter(items, range);
+
+      const forKind = bySource(byRange(list, galleryRange), gallerySource);
+      const kindCount = {all: forKind.length};
+      for (const kind of ['image', 'video']) kindCount[kind] = byKind(forKind, kind).length;
+
+      const forSource = byRange(byKind(list, galleryKind), galleryRange);
+      const sourceCount = {all: forSource.length};
+      for (const source of GALLERY_SOURCES) {
+        if (source === 'all') continue;
+        sourceCount[source] = bySource(forSource, source).length;
+      }
+
+      const forRange = bySource(byKind(list, galleryKind), gallerySource);
+      const rangeCount = {};
+      for (const range of GALLERY_RANGES) rangeCount[range] = byRange(forRange, range).length;
+
+      return {kindCount, sourceCount, rangeCount};
+    }, [gallery, galleryKind, gallerySource, galleryRange]);
+
+    // 空结果时把"到底筛了什么"写清楚，并给一键重置。
+    const galleryFilterSummary = [
+      galleryKind === 'all' ? '' : '类型 ' + (galleryKind === 'image' ? '图像' : '视频'),
+      gallerySource === 'all' ? '' : '来源 ' + GALLERY_SOURCE_LABEL[gallerySource],
+      galleryRange === 'all' ? '' : '时间 ' + GALLERY_RANGE_LABEL[galleryRange],
+      galleryQuery.trim() === '' ? '' : '搜索「' + galleryQuery.trim() + '」',
+      galleryGroup ? '按时间分组' : '',
+      galleryCanvas ? '含画布产物' : '',
+    ].filter((text) => text !== '').join(' · ');
+
+    // 换类型后原来的来源/时间可能一条都不剩：自动退回能出结果的那档，别让人对着空页猜。
+    useEffect(() => {
+      if (gallery.length === 0) return;
+      if (gallerySource !== 'all' && galleryFacets.sourceCount.all > 0
+        && galleryFacets.sourceCount[gallerySource] === 0) {
+        setGallerySource('all');
+        writeText(GALLERY_SOURCE_KEY, 'all');
+        notify('当前类型/时间下没有「' + GALLERY_SOURCE_LABEL[gallerySource] + '」，已切回全部来源');
+      }
+    }, [galleryKind, gallery.length]);
+
+    useEffect(() => {
+      if (gallery.length === 0) return;
+      if (galleryRange !== 'all' && galleryFacets.rangeCount.all > 0
+        && galleryFacets.rangeCount[galleryRange] === 0) {
+        setGalleryRange('all');
+        writeText(GALLERY_RANGE_KEY, 'all');
+        notify('当前类型/来源下「' + GALLERY_RANGE_LABEL[galleryRange] + '」没有产物，已切回全部时间');
+      }
+    }, [galleryKind, gallerySource, gallery.length]);
+
+    function resetGalleryFilters() {
+      setGallerySource('all');
+      writeText(GALLERY_SOURCE_KEY, 'all');
+      setGalleryRange('all');
+      writeText(GALLERY_RANGE_KEY, 'all');
+      setGalleryGroup(false);
+      writeFlag(GALLERY_GROUP_KEY, false);
+      setGalleryCanvas(false);
+      writeFlag(GALLERY_CANVAS_KEY, false);
+      setGallerySel('');
+      setGalleryShown(GALLERY_PAGE_SIZE);
+    }
     const galleryNodes = [
       // 抽屉就在图库 tab 内部：跟底部面板自己的「收起/展开」按钮各管各的，互不覆盖。
       h('button', {
@@ -4742,25 +4881,66 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       }, (galleryFolded ? '▸ ' : '▾ ') + '图库 · ' + gallery.length + ' 项'
         + (galleryFiltered ? ' · 匹配 ' + galleryVisible.length : '')),
       galleryFolded ? null : h('div', {key: 'ghead', className: 'cfs-gtools'},
+        // 主行：只放高频操作。类型用分段控件，排序用下拉，低频筛选收进抽屉。
         h('div', {key: 'grow1', className: 'cfs-grow'},
-          ...['all', 'image', 'video'].map((kind) => h('button', {
-            key: kind,
-            className: 'cfs-btn' + (galleryKind === kind ? ' p' : ''),
-            onClick: () => { setGalleryKind(kind); setGallerySel(''); setGalleryShown(GALLERY_PAGE_SIZE); },
-          }, kind === 'all' ? '全部' : kind === 'image' ? '图像' : '视频')),
-          ...GALLERY_SOURCES.map((source) => h('button', {
-            key: 'gsrc:' + source,
-            className: 'cfs-btn' + (gallerySource === source ? ' p' : ''),
-            title: '按产物来源筛选：画布产物的参数侧车恒为空（图库只读，不写 sidecar）',
-            onClick: () => {
-              setGallerySource(source);
-              writeText(GALLERY_SOURCE_KEY, source);
-              setGallerySel('');
+          h('div', {key: 'gseg', className: 'cfs-gseg', role: 'group', 'aria-label': '产物类型'},
+            ...['all', 'image', 'video'].map((kind) => {
+              const label = kind === 'all' ? '全部' : kind === 'image' ? '图像' : '视频';
+              const count = galleryFacets.kindCount[kind];
+              return h('button', {
+                key: kind,
+                type: 'button',
+                className: galleryKind === kind ? 'on' : '',
+                'aria-pressed': galleryKind === kind,
+                title: label + '：' + count + ' 项',
+                disabled: count === 0 && galleryKind !== kind,
+                onClick: () => { setGalleryKind(kind); setGallerySel(''); setGalleryShown(GALLERY_PAGE_SIZE); },
+              }, label);
+            })),
+          h('input', {key: 'gsearch', className: 'cfs-search cfs-gsearch', value: galleryQuery,
+            placeholder: '搜索 prompt / 配方 / 文件名…',
+            'aria-label': '搜索图库',
+            onChange: (event) => { setGalleryQuery(event.target.value); setGalleryShown(GALLERY_PAGE_SIZE); }}),
+          h('button', {key: 'gfilt', type: 'button',
+            className: 'cfs-btn' + (galleryFilterOpen || galleryFilterCount > 0 ? ' p' : ''),
+            'aria-expanded': galleryFilterOpen,
+            title: '来源 / 时间范围 / 分组',
+            onClick: () => setGalleryFilterOpen(!galleryFilterOpen)},
+            '筛选' + (galleryFilterCount > 0 ? ' · ' + galleryFilterCount : '')),
+          h('select', {key: 'gsort', className: 'cfs-select', value: gallerySort,
+            'aria-label': '排序方式',
+            onChange: (event) => {
+              setGallerySort(event.target.value);
+              writeText(GALLERY_SORT_KEY, event.target.value);
               setGalleryShown(GALLERY_PAGE_SIZE);
-            },
-          }, GALLERY_SOURCE_LABEL[source])),
+            }}, ...GALLERY_SORTS.map((sort) => h('option', {key: sort, value: sort}, GALLERY_SORT_LABEL[sort]))),
+          h('button', {key: 'grefresh', type: 'button', className: 'cfs-btn', disabled: galleryBusy,
+            onClick: () => loadGallery(undefined, undefined, true)},
+            galleryBusy ? '刷新中…' : '刷新'),
+          h('span', {key: 'gsp', className: 'cfs-sp'}),
+          h('span', {key: 'gcount', className: 'cfs-tag'},
+            (galleryFiltered ? '匹配 ' + galleryVisible.length + ' / ' : '共 ') + gallery.length + ' 项'
+            + ' · 显示 ' + galleryPage.length)),
+        galleryFilterOpen ? h('div', {key: 'gfilters', className: 'cfs-gfilters'},
+          h('span', {key: 'lblsrc', className: 'cfs-gtaglbl'}, '来源'),
+          ...GALLERY_SOURCES.map((source) => {
+            const count = galleryFacets.sourceCount[source];
+            return h('button', {
+              key: 'gsrc:' + source,
+              className: 'cfs-btn' + (gallerySource === source ? ' p' : ''),
+              title: GALLERY_SOURCE_LABEL[source] + '：' + count + ' 项'
+                + (count === 0 ? '（当前类型/时间下没有）' : ''),
+              disabled: count === 0 && gallerySource !== source,
+              onClick: () => {
+                setGallerySource(source);
+                writeText(GALLERY_SOURCE_KEY, source);
+                setGallerySel('');
+                setGalleryShown(GALLERY_PAGE_SIZE);
+              },
+            }, GALLERY_SOURCE_LABEL[source], h('span', {key: 'n', className: 'cfs-gn'}, String(count)));
+          }),
           h('button', {key: 'gcanvas', className: 'cfs-btn' + (galleryCanvas ? ' p' : ''),
-            title: '连同 ComfyUI 自己的 output 目录一起列（画布模式 POST /prompt 的产物，没有参数侧车；只读扫描）',
+            title: '连同 ComfyUI output 目录一起列（画布提交的产物，没有参数侧车）',
             onClick: () => {
               const next = !galleryCanvas;
               setGalleryCanvas(next);
@@ -4769,33 +4949,24 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
               loadGallery(undefined, next);
             }},
             '包含画布产物'),
-          h('input', {key: 'gsearch', className: 'cfs-search cfs-gsearch', value: galleryQuery,
-            placeholder: '搜索图库（prompt / 配方 / 文件名）…',
-            onChange: (event) => { setGalleryQuery(event.target.value); setGalleryShown(GALLERY_PAGE_SIZE); }}),
-          h('button', {className: 'cfs-btn', disabled: galleryBusy,
-            onClick: () => loadGallery(undefined, undefined, true)},
-            galleryBusy ? '刷新中…' : '刷新')),
-        h('div', {key: 'grow2', className: 'cfs-grow'},
-          h('span', {key: 'gsortlbl', className: 'cfs-gtaglbl'}, '排序'),
-          ...GALLERY_SORTS.map((sort) => h('button', {
-            key: 'gsort:' + sort,
-            className: 'cfs-btn' + (gallerySort === sort ? ' p' : ''),
-            onClick: () => {
-              setGallerySort(sort);
-              writeText(GALLERY_SORT_KEY, sort);
-              setGalleryShown(GALLERY_PAGE_SIZE);
-            },
-          }, GALLERY_SORT_LABEL[sort])),
-          h('span', {key: 'grangelbl', className: 'cfs-gtaglbl'}, '时间'),
-          ...GALLERY_RANGES.map((range) => h('button', {
-            key: 'grange:' + range,
-            className: 'cfs-btn' + (galleryRange === range ? ' p' : ''),
-            onClick: () => {
-              setGalleryRange(range);
-              writeText(GALLERY_RANGE_KEY, range);
-              setGalleryShown(GALLERY_PAGE_SIZE);
-            },
-          }, GALLERY_RANGE_LABEL[range])),
+          h('span', {key: 'sep1', className: 'cfs-gsep'}),
+          h('span', {key: 'lblrange', className: 'cfs-gtaglbl'}, '时间'),
+          ...GALLERY_RANGES.map((range) => {
+            const count = galleryFacets.rangeCount[range];
+            return h('button', {
+              key: 'grange:' + range,
+              className: 'cfs-btn' + (galleryRange === range ? ' p' : ''),
+              title: GALLERY_RANGE_LABEL[range] + '：' + count + ' 项'
+                + (count === 0 ? '（当前类型/来源下没有）' : ''),
+              disabled: count === 0 && galleryRange !== range,
+              onClick: () => {
+                setGalleryRange(range);
+                writeText(GALLERY_RANGE_KEY, range);
+                setGalleryShown(GALLERY_PAGE_SIZE);
+              },
+            }, GALLERY_RANGE_LABEL[range], h('span', {key: 'n', className: 'cfs-gn'}, String(count)));
+          }),
+          h('span', {key: 'sep2', className: 'cfs-gsep'}),
           h('button', {key: 'ggroup', className: 'cfs-btn' + (galleryGroup ? ' p' : ''),
             title: '按今天 / 最近 7 天 / 最近 30 天 / 更早 分组显示',
             onClick: () => {
@@ -4803,14 +4974,20 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
               setGalleryGroup(next);
               writeFlag(GALLERY_GROUP_KEY, next);
             }}, '按时间分组'),
-          h('span', {key: 'gcount', className: 'cfs-tag'},
-            (galleryFiltered ? '匹配 ' + galleryVisible.length + ' / ' : '共 ') + gallery.length + ' 项'
-            + ' · 显示 ' + galleryPage.length + ' · ' + GALLERY_SORT_LABEL[gallerySort]))),
+          galleryFilterCount > 0
+            ? h('button', {key: 'greset', className: 'cfs-btn', onClick: resetGalleryFilters}, '重置筛选')
+            : null)
+        : null),
       galleryFolded ? null : (gallery.length === 0
         ? h('div', {key: 'gempty', className: 'cfs-empty'},
           galleryBusy ? '正在读图库…' : '图库是空的：生成一次后产物会出现在这里')
         : galleryVisible.length === 0
-          ? h('div', {key: 'gnone', className: 'cfs-empty'}, '没有匹配的产物：换个关键词，或点「全部」')
+          ? h('div', {key: 'gnone', className: 'cfs-empty'},
+            h('div', {}, '没有符合当前筛选的产物'),
+            galleryFilterSummary === '' ? null
+              : h('div', {key: 'gwhy', className: 'cfs-gemptyhint'}, galleryFilterSummary),
+            h('button', {key: 'greset2', className: 'cfs-btn p', style: {marginTop: 6},
+              onClick: resetGalleryFilters}, '重置筛选'))
           : h('div', {key: 'ggridwrap', className: 'cfs-gwrap'},
             galleryGroup
               ? galleryGroups.map((bucket) => h('div', {key: 'gb:' + bucket.key, className: 'cfs-gbucket'},

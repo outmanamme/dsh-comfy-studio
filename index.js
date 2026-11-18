@@ -45,7 +45,7 @@ import {
   waitForPrompt,
   writeJson,
 } from './comfy.js';
-import { groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
+import { baseWorkflowName, groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
 import { scanGallery, writeMeta } from './gallery.js';
 import { compactLine, createMonitor, hintLine, summarize } from './monitor.js';
 import { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
@@ -1089,7 +1089,7 @@ export function listWorkflows() {
     // 磁盘上没有这张图的独立文件：它的本体就住在配方里，这里单列，UI 与工具都能直接选。
     items.push({
       id: group.id,
-      name: '工作流 ' + group.signature.slice(0, 6),
+      name: baseWorkflowName(group.recipes, group.nodeCount),
       source: 'recipe-base',
       origin: 'recipes',
       nodeCount: group.nodeCount,
@@ -1135,7 +1135,7 @@ export function readWorkflow(id, source) {
   const recipe = readRecipe(first.id);
   return {
     id: group.id,
-    name: '工作流 ' + group.signature.slice(0, 6),
+    name: baseWorkflowName(group.recipes, group.nodeCount),
     source: 'recipe-base',
     origin: 'recipes',
     workflow: recipe.workflow ?? {},

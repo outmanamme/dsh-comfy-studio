@@ -41,7 +41,21 @@ if (existsSync(REAL_RECIPES)) {
 const { apply, createRunTracker, recipeRunInput, recipeRunMeta } = await import('../index.js');
 const { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, runPath } = await import('../runs.js');
 const { STATE_DIR, discoverBase, releaseService } = await import('../comfy.js');
-const { deleteRecipe, loadRecipes, RECIPES_DIR } = await import('../recipes.js');
+const { deleteRecipe, loadRecipes, readRecipe, RECIPES_DIR } = await import('../recipes.js');
+
+// 用户随时会改配方库（改名、删除、新增）：别把 id 写死。
+// 优先挑一个「ui 里有 width 上限」的图像配方，越界用例才有确定的判定值。
+const KNOWN = (() => {
+  const list = loadRecipes().filter((item) => item && item.kind === 'image');
+  for (const item of list) {
+    let ui = null;
+    try { ui = readRecipe(item.id).ui; } catch { ui = null; }
+    const field = ui && Array.isArray(ui.fields) ? ui.fields.find((entry) => entry && entry.key === 'width') : null;
+    const max = field ? Number(field.max) : 0;
+    if (Number.isFinite(max) && max > 0) return {id: item.id, maxWidth: max};
+  }
+  return list.length > 0 ? {id: list[0].id, maxWidth: 0} : {id: '', maxWidth: 0};
+})();
 
 const collected = { routes: [], connectionRoutes: [], tools: [], skills: [] };
 
@@ -754,22 +768,25 @@ await check('POST recipe 未知 id 回 404 且中文点名 id', async () => {
 });
 
 await check('POST recipe 已知 id 回完整配方（含 workflow）', async () => {
-  const { response, json } = await post('/api/comfy-studio/recipe', { id: 'qwen-quality' });
+  assert.ok(KNOWN.id !== '', '配方库里没有图像配方，无法验证已知 id');
+  const { response, json } = await post('/api/comfy-studio/recipe', { id: KNOWN.id });
   assert.equal(response.statusCode, 200, '实际 ' + response.statusCode + '：' + response.body);
-  assert.equal(json.id, 'qwen-quality');
+  assert.equal(json.id, KNOWN.id);
   assert.ok(json.workflow && Object.keys(json.workflow).length > 0, '单个配方必须带 workflow');
   assert.ok(json.ui && Array.isArray(json.ui.fields), '单个配方也要带 ui');
 });
 
 await check('POST recipe/run 参数越界回 400，且 0 次 HTTP 调用', async () => {
+  assert.ok(KNOWN.maxWidth > 0, '配方库里没有带 width 上限的图像配方，无法验证越界');
+  const over = Math.max(KNOWN.maxWidth * 2, 8192);
   const { value, calls } = await countHttp(() =>
-    post('/api/comfy-studio/recipe/run', { recipe: 'qwen-quality', params: { width: 4096 } }),
+    post('/api/comfy-studio/recipe/run', { recipe: KNOWN.id, params: { width: over } }),
   );
   const { response, json } = value;
   assert.equal(response.statusCode, 400, '越界宽度应 400，实际 ' + response.statusCode + '：' + response.body);
-  // qwen 配方先过 provider 钩子（recipe-qwen.js 的既有话术），再落到 ui 层：
-  // 两条都在建连之前，任一条命中都算「参数不合法且没提交」。
-  assert.ok(/Invalid width|2048/.test(String(json.error)), '错误应点名越界的宽及其上限：' + json.error);
+  // 先过 provider 钩子，再落到 ui 层：两条都在建连之前，任一条命中都算「参数不合法且没提交」。
+  assert.ok(String(json.error).includes(String(KNOWN.maxWidth)),
+    '错误应点名上限 ' + KNOWN.maxWidth + '：' + json.error);
   assert.equal(calls, 0, 'ui 校验失败时不该有任何 HTTP 调用，实际 ' + calls);
   assert.equal(existsSync(join(STATE_DIR, 'outputs', '.meta')), false, '失败时不该留下图库侧车');
 });
