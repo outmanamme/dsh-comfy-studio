@@ -1330,6 +1330,27 @@ function pidAlive(pid) {
   }
 }
 /**
+ * 一个 pid 是否真是「本插件的 ComfyUI 实例」：记录在案 + 端口一致 + （要求时）命令行是 main.py。
+ * 两条归属路径共用这一条判定：端口对得上不等于所有权对得上 —— pid 会被系统复用，
+ * 只校验端口就 kill /T /F 会连带杀掉无关进程树（D-06）。
+ * 读不到命令行同样判 false：宁可拒绝并点名，也不猜。
+ */
+export function ownedPid({ pid, commandLine, port, expectedPort, requireMainPy } = {}) {
+  const id = Number(pid);
+  if (!Number.isInteger(id) || id <= 0) return { owned: false, reason: 'pid 不是正整数' };
+  const actual = Number(port);
+  const expected = Number(expectedPort);
+  if (!Number.isFinite(actual) || !Number.isFinite(expected)) return { owned: false, reason: '端口缺失，无法确认归属' };
+  if (actual !== expected) return { owned: false, reason: '端口不符（记录 ' + actual + '，期望 ' + expected + '）' };
+  if (requireMainPy !== true) return { owned: true, reason: '记录在案且端口一致' };
+  if (typeof commandLine !== 'string' || commandLine.trim() === '') {
+    return { owned: false, reason: '读不到命令行，无法确认是 main.py' };
+  }
+  if (!/main\.py/i.test(commandLine)) return { owned: false, reason: '命令行不是 main.py' };
+  return { owned: true, reason: '记录在案、端口一致、命令行是 main.py' };
+}
+
+/**
  * 谁可以被 comfy_release 杀：只认所有权记录，**绝不**从「谁在监听 8188」推断归属
  * （与网关 qwen_gateway.py:235-257 同一条规则：监听 ≠ 所有权）。
  * 允许的两类 pid：
@@ -1348,18 +1369,27 @@ export function releaseTargets(config, deps = {}) {
   if (started !== undefined && started !== null && Number(started.port) === port) {
     for (const raw of [started.pid, started.portPid]) {
       const pid = Number(raw);
-      if (Number.isInteger(pid) && pid > 0 && !targets.includes(pid)) targets.push(pid);
+      if (!Number.isInteger(pid) || pid <= 0 || targets.includes(pid)) continue;
+      // 以前这里只看端口就直接杀整棵树：pid 被复用时会误伤无关进程（D-06）。
+      const verdict = ownedPid({ pid, commandLine: commandLine(pid), port: Number(started.port), expectedPort: port, requireMainPy: true });
+      if (verdict.owned) {
+        targets.push(pid);
+      } else if (pidAlive(pid)) {
+        // 已死 pid 属陈旧记录，不是外来实例，不报警；活着的才点名。
+        refused.push({ pid, reason: verdict.reason });
+      }
     }
   }
   const instance = readInstance();
   if (instance !== undefined && instance !== null && Number(instance.port) === port && Number.isInteger(Number(instance.pid))) {
     const pid = Number(instance.pid);
     const line = commandLine(pid);
-    if (typeof line === 'string' && /main\.py/i.test(line)) {
+    const verdict = ownedPid({ pid, commandLine: line, port: Number(instance.port), expectedPort: port, requireMainPy: true });
+    if (verdict.owned) {
       if (!targets.includes(pid)) targets.push(pid);
     } else if (pidAlive(pid)) {
       // 只对「确实还活着但不是 main.py」的进程报警；已死 pid 属陈旧记录，不是外来实例。
-      refused.push({ pid, reason: line === undefined ? '读不到命令行' : '命令行不含 main.py' });
+      refused.push({ pid, reason: verdict.reason });
     }
   }
   return { port, targets, refused };

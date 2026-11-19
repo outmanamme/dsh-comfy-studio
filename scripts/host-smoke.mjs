@@ -693,7 +693,9 @@ await check('插件 started.json 记录 + 网关 main.py 记录：只杀这两�
     started: { pid: 5555, port: 8188, portPid: 5556 },
     instance: { pid: 6666, port: 8188, root: 'D:\\AI\\h3-video\\ComfyUI' },
     listeners: [5556, 6666],
-    commandLine: (pid) => (pid === 6666 ? 'python.exe -s main.py --port 8188' : 'python.exe'),
+    // started.json 的两条 pid 与网关记录一样必须是真 main.py 进程：两条归属路径共用
+    // ownedPid 判定（D-06），端口对得上但命令行对不上的一律拒绝并点名。
+    commandLine: () => 'python.exe -s main.py --port 8188',
   });
   assert.deepEqual(killed.sort(), [5555, 5556, 6666], '只该杀记录里的 pid，实际：' + killed.join(','));
   assert.equal(result.ok, true, result.message);
