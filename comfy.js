@@ -964,13 +964,43 @@ export function makeClient(base, apiKey) {
   };
 }
 
+/**
+ * 读一次 /history，容忍瞬时失败：任务已经入队了，一次 ECONNRESET 就抛会把 prompt_id
+ * 丢给用户 —— 既不知道任务还在不在，又可能重复提交（D-05）。
+ * 连续失败达到 maxFailures 才抛（错误里保留 prompt_id 与「已入队」说明），成功一次即重置计数。
+ * 返回 undefined 不是错误：历史里还没有这个 prompt，调用方继续等即可。
+ */
+export async function pollHistory(client, promptId, options = {}) {
+  const maxFailures = Number.isInteger(options.maxFailures) && options.maxFailures > 0 ? options.maxFailures : 3;
+  const intervalMs = Number.isFinite(options.intervalMs) && options.intervalMs >= 0 ? options.intervalMs : 0;
+  let failures = 0;
+  for (;;) {
+    try {
+      const entry = await client.history(promptId);
+      return entry;
+    } catch (error) {
+      failures += 1;
+      if (failures >= maxFailures) {
+        throw new ComfyError(
+          '任务 ' + String(promptId) + ' 已入队，但连续 ' + failures + ' 次读 /history 失败（'
+          + String(error?.message ?? error) + '）：任务仍可能在 ComfyUI 队列里，'
+          + '用 comfy_monitor({prompt_id:"' + String(promptId) + '"}) 复查状态，不要重复提交。',
+          502,
+        );
+      }
+      if (intervalMs > 0) await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+  }
+}
+
 /** Wait until a prompt leaves the queue and a history entry exists. */
 export async function waitForPrompt(client, promptId, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 10 * 60_000;
   const intervalMs = Number.isFinite(options.intervalMs) ? options.intervalMs : 1200;
   const started = Date.now();
   for (;;) {
-    const entry = await client.history(promptId);
+    // 单次抖动不再直接抛：由 pollHistory 在内部重试，达上限才报（带 prompt_id）。
+    const entry = await pollHistory(client, promptId, { maxFailures: 3, intervalMs: 250 });
     if (entry) {
       const status = entry.status ?? {};
       if (status.completed === true || status.status_str === 'success' || status.status_str === 'error') {
