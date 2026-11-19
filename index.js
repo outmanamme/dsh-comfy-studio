@@ -2159,8 +2159,20 @@ function toolSet() {
       timeoutMs: 900000,
       run: async (args) => {
         const settings = freeSettings();
-        const floor = Number.isInteger(args.floor_mib) && args.floor_mib >= 0 ? args.floor_mib : settings.floorMiB;
-        const wait = Number.isInteger(args.wait_seconds) && args.wait_seconds > 0 ? args.wait_seconds : settings.waitSeconds;
+        // floor_mib=0 会让 released >= 0 恒真（两次采样就报假的 unloaded，D-04）：显式拒绝，
+        // 不静默回落到默认阈值 —— 用户以为自己指定了阈值，实际拿到的是默认值，更误导。
+        if (args.floor_mib !== undefined && args.floor_mib !== null
+          && !(Number.isInteger(args.floor_mib) && args.floor_mib > 0)) {
+          return {
+            status: 'invalid',
+            unloaded: false,
+            message: 'floor_mib 必须是大于 0 的整数（收到 ' + String(args.floor_mib) + '）：0 会让任何释放都算达标，回报假的 unloaded。'
+              + '不传则用配置默认值 ' + settings.floorMiB + 'MiB。',
+          };
+        }
+        const floor = Number.isInteger(args.floor_mib) && args.floor_mib > 0 ? args.floor_mib : settings.floorMiB;
+        // wait_seconds: 显式 0 = 只采一次样（不等待、不轮询）。以前 0 被当成「没传」而等满默认 600 秒（D-18）。
+        const wait = Number.isInteger(args.wait_seconds) && args.wait_seconds >= 0 ? args.wait_seconds : settings.waitSeconds;
         const { base, client } = await connect(false);
         if (client === undefined) {
           return { status: 'offline', online: false, message: 'ComfyUI 未运行，无法换载：先 comfy_start_service，或确认 8188 在监听。' };

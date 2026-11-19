@@ -1194,9 +1194,36 @@ function activeQueueIds(queue) {
  * unloaded:false —— 明明无事可做却像失败。判据是「几乎没占」或「几乎全空」，两种都算
  * 已经是空的：直接返回 unloaded:true + already_empty:true，连 /free 都不发。
  */
+/**
+ * 「显存腾出来了吗」的纯判定：samples[0] 是 /free 之前的基线，其后是实测采样。
+ * 只有「相对基线释放 >= floorMiB」**连续两次**成立才算腾出来了 —— 一次采样可能是
+ * /free 的懒执行还没生效，单次不足以下结论。
+ * floorMiB <= 0 时恒 false：released >= 0 永远成立，会报出假的 unloaded（D-04）。
+ */
+export function decideUnloaded(samples, floorMiB) {
+  const floor = Number(floorMiB);
+  if (!Number.isFinite(floor) || floor <= 0) {
+    return { unloaded: false, released: 0, reason: 'floor 必须大于 0：0 会让任何释放都算达标（假阳性）' };
+  }
+  const list = Array.isArray(samples)
+    ? samples.filter((item) => item !== null && typeof item === 'object' && Number.isFinite(Number(item.used)))
+    : [];
+  if (list.length < 3) return { unloaded: false, released: 0, reason: '采样不足：需要基线 + 连续两次采样' };
+  const base = Number(list[0].used);
+  let streak = 0;
+  let released = 0;
+  for (const sample of list.slice(1)) {
+    released = Math.max(0, base - Number(sample.used));
+    streak = released >= floor ? streak + 1 : 0;
+    if (streak >= 2) return { unloaded: true, released };
+  }
+  return { unloaded: false, released };
+}
+
 export async function freeModels(client, options = {}) {
   const floorRaw = Number(options.floorMiB);
-  const floor = Number.isFinite(floorRaw) && floorRaw >= 0 ? Math.round(floorRaw) : 512;
+  // floor<=0 会让任何释放都「达标」：内部一律不接受，交给默认阈值。
+  const floor = Number.isFinite(floorRaw) && floorRaw > 0 ? Math.round(floorRaw) : 512;
   const timeoutRaw = Number(options.timeoutMs);
   const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 600000;
   const intervalRaw = Number(options.intervalMs);
@@ -1241,15 +1268,15 @@ export async function freeModels(client, options = {}) {
 
   // ComfyUI 的 /free 是懒执行的：返回 200 只代表「收到」，显存要等队列循环腾出来。
   const started = Date.now();
-  let streak = 0;
+  const samples = [before];
   let sample = (await vramSample(client).catch(() => undefined)) ?? before;
   for (;;) {
-    const released = Math.max(0, before.used - sample.used);
-    streak = released >= floor ? streak + 1 : 0;
-    if (streak >= 2) return { unloaded: true, vram_used: sample.used, vram_free: sample.free };
+    samples.push(sample);
+    const decision = decideUnloaded(samples, floor);
+    if (decision.unloaded) return { unloaded: true, vram_used: sample.used, vram_free: sample.free };
     const elapsed = Date.now() - started;
     if (elapsed >= timeoutMs) {
-      warn('换载超时：已等 ' + Math.round(elapsed / 1000) + ' 秒仍未连续两次释放到 ' + floor + 'MiB（实测只释放 ' + released + 'MiB，vram_used=' + sample.used + 'MiB vram_free=' + sample.free + 'MiB）');
+      warn('换载超时：已等 ' + Math.round(elapsed / 1000) + ' 秒仍未连续两次释放到 ' + floor + 'MiB（实测只释放 ' + decision.released + 'MiB，vram_used=' + sample.used + 'MiB vram_free=' + sample.free + 'MiB）');
       return { unloaded: false, vram_used: sample.used, vram_free: sample.free };
     }
     await pause(Math.min(intervalMs, Math.max(0, timeoutMs - elapsed)));
