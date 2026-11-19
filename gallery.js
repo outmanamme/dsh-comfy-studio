@@ -3,7 +3,7 @@
  * 供创作台「图库」tab 回看参数与「用这些参数再生成」。纯读——除 writeMeta 落一个
  * 侧车文件外不写任何东西，也不连 ComfyUI（8188），可离线断言。
  */
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
 
 /** images 收三种位图，videos 收两种容器；其它扩展名一律不进图库。 */
@@ -200,6 +200,57 @@ export function scanGallery({ outputsDir, metaDir, limit = 60, kind, canvasDir, 
   const canvas = collectCanvasEntries(resolve(canvasRoot), wanted).sort(byNewest).slice(0, canvasCap);
   // 两批各截各的上限，再合起来统一按时间倒序——画布产物最多就占 canvasLimit 条。
   return { items: studio.concat(canvas).sort(byNewest).map((entry) => entry.item) };
+}
+
+/**
+ * 删除一条图库产物：媒体文件 + 对应侧车。
+ *
+ * 这是全插件唯一的删除路径，所以保守到刻薄：
+ *  - 路径先 resolve，再要求落在 outputs/{images,videos}（或画布 output 目录）之内；
+ *  - 扩展名必须在图库白名单里（png/jpg/webp/mp4/webm），别拿它当通用删文件接口；
+ *  - 侧车只在 metaDir 内、taskId 合法时才删，画布产物本来就没有侧车。
+ * @returns {{deleted: string, metaDeleted: boolean}}
+ */
+export function deleteGalleryItem({ file, taskId, outputsDir, metaDir, canvasDir } = {}) {
+  const raw = typeof file === 'string' ? file.trim() : '';
+  if (raw === '') throw new Error('deleteGalleryItem 需要 file（产物绝对路径）');
+  const target = resolve(raw);
+  if (!existsSync(target)) throw new Error('文件已不存在：' + target);
+  const stat = statSync(target);
+  if (!stat.isFile()) throw new Error('不是文件，拒绝删除：' + target);
+
+  const roots = [];
+  const outputsRoot = typeof outputsDir === 'string' && outputsDir.trim() !== '' ? resolve(outputsDir) : '';
+  if (outputsRoot !== '') {
+    roots.push(outputsRoot);
+    for (const which of KINDS) roots.push(join(outputsRoot, SUBDIR[which]));
+  }
+  const canvasRoot = typeof canvasDir === 'string' && canvasDir.trim() !== '' ? resolve(canvasDir) : '';
+  if (canvasRoot !== '') roots.push(canvasRoot);
+  if (roots.length === 0) throw new Error('没有配置图库目录，拒绝删除');
+  const inside = roots.some((root) => target === root || target.startsWith(root + sep));
+  if (!inside) throw new Error('拒绝删除图库目录之外的文件：' + target);
+
+  const ext = extname(target).toLowerCase();
+  if (!KINDS.some((which) => MEDIA_EXTENSIONS[which].has(ext))) {
+    throw new Error('拒绝删除非媒体文件：' + target);
+  }
+
+  unlinkSync(target);
+
+  let metaDeleted = false;
+  const metaRoot = typeof metaDir === 'string' && metaDir.trim() !== ''
+    ? resolve(metaDir)
+    : (outputsRoot === '' ? '' : join(outputsRoot, '.meta'));
+  const key = typeof taskId === 'string' ? taskId.trim() : '';
+  if (metaRoot !== '' && key !== '' && SAFE_ID.test(key)) {
+    const metaFile = join(metaRoot, key + '.json');
+    if (metaFile.startsWith(metaRoot + sep) && existsSync(metaFile)) {
+      unlinkSync(metaFile);
+      metaDeleted = true;
+    }
+  }
+  return {deleted: target, metaDeleted};
 }
 
 /**

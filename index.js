@@ -6,9 +6,9 @@
  * a set of agent tools that can build, validate and run graphs, and the
  * comfy-workflow skill that turns a shot description into an assembled graph.
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { basename, dirname, extname, join, relative } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { PassThrough, Readable, Writable } from 'node:stream';
 
@@ -46,7 +46,7 @@ import {
   writeJson,
 } from './comfy.js';
 import { baseWorkflowName, groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
-import { scanGallery, writeMeta } from './gallery.js';
+import { deleteGalleryItem, scanGallery, writeMeta } from './gallery.js';
 import { compactLine, createMonitor, hintLine, summarize } from './monitor.js';
 import { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
 import { deriveUi, normalizeUi } from './recipe-ui.js';
@@ -1173,6 +1173,28 @@ async function handleTemplates(req, res) {
   sendJson(res, 200, { items: items.map(publicTemplate) });
 }
 
+/**
+ * POST template/delete —— 删一个磁盘上的工作流文件（模板来源）。
+ *
+ * 模板是「磁盘上真实存在的工作流」，所以删除就是删文件，只允许落在 templateRoots() 之内、
+ * 且必须 .json；path 先 resolve 再比前缀，防止 ../ 越界。
+ */
+async function handleTemplateDelete(req, res) {
+  const body = (await readBody(req)) ?? {};
+  const id = typeof body.id === 'string' ? body.id.trim() : '';
+  if (id === '') throw new ComfyError('缺少 id', 400);
+  const match = templateFiles().find((item) => item.id === id || item.file === id);
+  if (!match) throw new ComfyError(`找不到模板 ${id}`, 404);
+  const target = resolve(join(match.dir, match.file));
+  const roots = templateRoots().map((root) => resolve(root));
+  const inside = roots.some((root) => target === root || target.startsWith(root + sep));
+  if (!inside) throw new ComfyError('拒绝删除模板目录之外的文件：' + target, 400);
+  if (!target.toLowerCase().endsWith('.json')) throw new ComfyError('只允许删除 .json 工作流文件：' + target, 400);
+  if (!existsSync(target)) throw new ComfyError('文件已不存在：' + target, 404);
+  unlinkSync(target);
+  sendJson(res, 200, { ok: true, id: match.id, deleted: target });
+}
+
 /** 产物目录：images 与 videos；404 时要原样报给调用方。 */
 function outputDirs() {
   return [join(OUTPUT_DIR, 'images'), join(OUTPUT_DIR, 'videos')];
@@ -1582,6 +1604,26 @@ async function handleGallery(req, res) {
   });
 }
 
+/**
+ * POST gallery/delete —— 删一条图库产物（媒体文件 + 侧车）。
+ * 只接受 file / taskId 两个字段；越界路径与非媒体扩展名一律 400，见 gallery.js。
+ */
+async function handleGalleryDelete(req, res) {
+  const body = (await readBody(req)) ?? {};
+  const file = typeof body.file === 'string' ? body.file.trim() : '';
+  if (file === '') throw new ComfyError('缺少 file（产物绝对路径）', 400);
+  const result = deleteGalleryItem({
+    file,
+    taskId: typeof body.taskId === 'string' ? body.taskId : '',
+    outputsDir: OUTPUT_DIR,
+    metaDir: join(OUTPUT_DIR, '.meta'),
+    canvasDir: canvasOutputDir(),
+  });
+  // 删完清了缓存：下一次 GET gallery 立刻反映真实磁盘，不会返回刚删掉的那条。
+  clearGalleryCache();
+  sendJson(res, 200, { ok: true, deleted: result.deleted, metaDeleted: result.metaDeleted });
+}
+
 /** <outputs>/images/<stem>.<ext> → /api/comfy-studio/output?id=<stem>；stem 不合白名单就原样交给 /output 去拒。 */
 function outputUrl(file) {
   const name = basename(String(file ?? ''));
@@ -1675,12 +1717,14 @@ const ROUTES = [
   ['POST', 'library', handleLibrarySave],
   ['POST', 'library/delete', handleLibraryDelete],
   ['GET', 'templates', handleTemplates],
+  ['POST', 'template/delete', handleTemplateDelete],
   ['GET', 'workflows', handleWorkflows],
   ['GET', 'recipes', handleRecipes],
   ['POST', 'recipe', handleRecipe],
   ['POST', 'recipe/run', handleRecipeRun],
   ['POST', 'recipe/save', handleRecipeSave],
   ['GET', 'gallery', handleGallery],
+  ['POST', 'gallery/delete', handleGalleryDelete],
   ['GET', 'jobs', handleJobs],
   ['GET', 'output', handleOutput],
   ['GET', 'runs', handleRuns],
@@ -1981,6 +2025,7 @@ function toolSet() {
       properties: {
         sample_ms: { type: 'integer', description: '先等这么久（毫秒）再取快照，让新的 tqdm 进度行落盘；默认 0 表示立刻返回缓存快照；上限 5000。' },
         watch_hint: { type: 'boolean', description: 'true 时追加一句中文建议，例如「队列还有 2 个任务」。' },
+        prompt_id: { type: 'string', description: '传了就查这个任务的最终状态与产物（含图/视频链接）；不传则看实时快照。' },
       },
       timeoutMs: 30000,
       // 只有这个工具返回这些字段：监控的形状与别的工具不同，别往共享 schema 里塞假契约。
@@ -1998,6 +2043,24 @@ function toolSet() {
         logPath: { type: 'string' },
       },
       run: async (args) => {
+        // 按 prompt_id 查单个任务（原 comfy_job_status）：状态 + 产物链接，一次拿全。
+        if (typeof args.prompt_id === 'string' && args.prompt_id !== '') {
+          const { client } = await connect(false);
+          if (client === undefined) return { status: 'offline', online: false, message: 'ComfyUI 未运行。' };
+          const result = await client.outputs(args.prompt_id);
+          const files = (result.files ?? []).map((file) => {
+            const url = '/api/comfy-studio/view?filename=' + encodeURIComponent(file.filename)
+              + '&subfolder=' + encodeURIComponent(file.subfolder ?? '') + '&type=' + encodeURIComponent(file.type ?? 'output');
+            return file.kind === 'image' ? '![' + file.filename + '](' + url + ')' : '[' + file.filename + '](' + url + ')';
+          });
+          return {
+            status: result.status,
+            prompt_id: args.prompt_id,
+            files,
+            errors: result.error ? [result.error] : [],
+            message: '状态 ' + result.status + '，' + files.length + ' 个产物',
+          };
+        }
         const requested = Number.isInteger(args.sample_ms) && args.sample_ms > 0 ? Math.min(args.sample_ms, 5000) : 0;
         const monitor = monitorNow();
         // sample_ms 是「等一下让新进度落盘」，不是「多刷几次」：刷新只有一次，且有 2.5s 超时。
@@ -2113,7 +2176,7 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_nodes',
-      description: '按关键字或分类检索 ComfyUI 节点库，返回节点类名、分类、输入参数（类型/默认值/范围/可选项）、输出槽位。搭建工作流前必须用它核对真实类名与参数名，不要凭记忆写节点。',
+      description: '按关键字或分类检索 ComfyUI 节点库，返回节点类名、分类、输入参数（类型/默认值/范围/可选项）、输出槽位。搭建工作流前必须用它核对真实类名与参数名，不要凭记忆写节点。搭出来的是「工作流」（节点图本体）；要复用就先 comfy_workflow_save，再基于它用 comfy_recipe_save 建配方。',
       properties: {
         query: { type: 'string', description: '类名或分类关键字，例如 KSampler、MiniMaxH3、video、image。' },
         category: { type: 'string', description: '按分类前缀过滤，例如 "image" 或 "MiniMax H3"。' },
@@ -2144,7 +2207,7 @@ function toolSet() {
     tool({
       name: 'comfy_build',
       description:
-        '装配并校验工作流。传 workflow 直接规范化（把 "3" 这类引用转成 ["3",0]，自动补布局）；传 spec 则按 {"nodes":[{id,class_type,inputs}],"links":[{"from":"3:0","to":"5.prompt"}]} 组装。返回校验后的 API 格式工作流与错误/提示清单。',
+        '装配并校验工作流。传 workflow 直接规范化（把 "3" 这类引用转成 ["3",0]，自动补布局）；传 spec 则按 {"nodes":[{id,class_type,inputs}],"links":[{"from":"3:0","to":"5.prompt"}]} 组装。返回校验后的 API 格式工作流与错误/提示清单。产物是「工作流」本体：要长期复用就 comfy_workflow_save，要预置参数就基于它 comfy_recipe_save。',
       properties: {
         workflow: { type: 'object', description: 'API 格式工作流对象（节点 id → {class_type, inputs}）。' },
         spec: { type: 'object', description: '简化装配描述：nodes + links。' },
@@ -2172,7 +2235,7 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_run',
-      description: '提交工作流到 ComfyUI 队列并等待结果。可用 workflow 直接提交，或用 library_id 提交已保存的工作流。返回 prompt_id、状态与产物（本地路径 + 预览链接）。',
+      description: '提交工作流到 ComfyUI 队列并等待结果。可用 workflow 直接提交，或用 library_id 提交已保存的工作流。返回 prompt_id、状态与产物（本地路径 + 预览链接）。这里提交的是「工作流本体」（临时改图/调试用）；常规出图出片优先 comfy_recipe_run —— 配方 = 某个工作流 + 预置参数。',
       properties: {
         workflow: { type: 'object', description: 'API 格式工作流。' },
         library_id: { type: 'string', description: '已保存工作流的 id，二选一。' },
@@ -2208,42 +2271,10 @@ function toolSet() {
             result.status === 'done'
               ? `完成：${(result.files ?? []).length} 个产物${(result.files ?? []).some((f) => f.path) ? `，已存到 ${(result.files ?? []).filter((f) => f.path).map((f) => f.path).join(', ')}` : ''}`
               : result.status === 'timeout'
-                ? `已提交但尚未完成（超时），用 comfy_job_status 带 prompt_id ${result.promptId} 继续查`
+                ? `已提交但尚未完成（超时），用 comfy_monitor 带 prompt_id ${result.promptId} 继续查`
                 : result.status === 'queued'
                   ? `已入队 prompt_id=${result.promptId}`
                   : `状态 ${result.status}${result.error ? `：${result.error}` : ''}`,
-        };
-      },
-    }),
-    tool({
-      name: 'comfy_job_status',
-      description: '查询一个 prompt_id 的执行状态与产物；不传 id 则列出最近的历史记录。',
-      properties: {
-        prompt_id: { type: 'string' },
-        limit: { type: 'integer' },
-      },
-      run: async (args) => {
-        const { client } = await connect(false);
-        if (client === undefined) return { status: 'offline', online: false, message: 'ComfyUI 未运行。' };
-        if (typeof args.prompt_id !== 'string' || args.prompt_id === '') {
-          const recent = await client.recentHistory(Number(args.limit ?? 20));
-          return {
-            status: 'ok',
-            items: recent.map((entry) => ({ promptId: entry.promptId, status: entry.status?.status_str ?? 'unknown' })),
-            message: `最近 ${recent.length} 条记录：${recent.map((e) => `${e.promptId.slice(0, 8)}=${e.status?.status_str ?? '?'}`).join(', ')}`,
-          };
-        }
-        const result = await client.outputs(args.prompt_id);
-        const files = (result.files ?? []).map((file) => {
-          const url = `/api/comfy-studio/view?filename=${encodeURIComponent(file.filename)}&subfolder=${encodeURIComponent(file.subfolder ?? '')}&type=${encodeURIComponent(file.type ?? 'output')}`;
-          return file.kind === 'image' ? `![${file.filename}](${url})` : `[${file.filename}](${url})`;
-        });
-        return {
-          status: result.status,
-          prompt_id: args.prompt_id,
-          files,
-          errors: result.error ? [result.error] : [],
-          message: `状态 ${result.status}，${files.length} 个产物`,
         };
       },
     }),
@@ -2268,7 +2299,7 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_workflow_save',
-      description: '把工作流存进 DSH 的工作流库（~/.dsh/comfy-studio/workflows），之后面板里能直接用 library_id 打开与运行。',
+      description: '把工作流存进 DSH 的工作流库（~/.dsh/comfy-studio/workflows），之后面板里能直接用 library_id 打开与运行。存的是「工作流本体」；要带预置参数的版本，用 comfy_recipe_save 基于它创建配方（一个工作流可以有多个配方）。',
       properties: {
         name: { type: 'string' },
         workflow: { type: 'object' },
@@ -2290,12 +2321,25 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_workflow_list',
-      description: '列出工作流（节点图本体）：模板（磁盘上的历史工作流）、工作流库（用 workflow_save 存的）、以及只存在于配方里的 base 工作流。每个工作流带 recipeCount / recipeIds —— 配方是挂在它下面、预置了参数的版本。',
+      description: '列出工作流（节点图本体）：模板（磁盘上的历史工作流）、工作流库（用 workflow_save 存的）、以及只存在于配方里的 base 工作流。每个工作流带 recipeCount / recipeIds —— 配方是它的下一级：基于它 + 预置参数，不复制节点图，也不能脱离它存在。要图就用本工具（传 id），要参数就用 comfy_recipe_list。',
       properties: {
-        source: { type: 'string', enum: ['all', 'template', 'library', 'recipe-base'], description: '只看某一类来源，默认全部。' },
+        source: { type: 'string', enum: ['all', 'template', 'library', 'recipe-base'], description: '只看某一类来源，默认全部；传 id 时作为读取来源提示（不传则依次尝试三种）。' },
         withRecipes: { type: 'boolean', description: 'true 时附带每个工作流下面的配方清单（id / name / label / kind / outputs）。' },
+        id: { type: 'string', description: '传了就只返回这个工作流的完整节点图（模板 id / 库 id / wf-<签名>）；不传则列清单。' },
       },
       run: async (args) => {
+        // 按 id 读单个工作流的节点图（原 comfy_workflow_get）。
+        if (typeof args.id === 'string' && args.id !== '') {
+          const found = readWorkflow(args.id, args.source);
+          return {
+            status: 'ok',
+            id: found.id,
+            name: found.name,
+            source: found.source,
+            workflow: found.workflow,
+            message: '工作流 ' + found.name + '：' + Object.keys(found.workflow ?? {}).length + ' 个节点',
+          };
+        }
         const wanted = typeof args.source === 'string' && args.source !== '' ? args.source : 'all';
         const all = listWorkflows();
         const items = wanted === 'all' ? all : all.filter((item) => item.source === wanted);
@@ -2322,28 +2366,8 @@ function toolSet() {
       },
     }),
     tool({
-      name: 'comfy_workflow_get',
-      description: '读取一个工作流的完整节点图：外部工作流（source=template）、你存库的（library）、或只存在于配方里的 base（recipe-base）。返回 API 格式 workflow，改完参数可直接 comfy_run。',
-      properties: {
-        id: { type: 'string', description: '工作流 id：模板 id / 库 id / wf-<结构签名>。' },
-        source: { type: 'string', enum: ['template', 'library', 'recipe-base'], description: '来源；不传时按 id 依次尝试三种。' },
-      },
-      required: ['id'],
-      run: async (args) => {
-        const found = readWorkflow(args.id, args.source);
-        return {
-          status: 'ok',
-          id: found.id,
-          name: found.name,
-          source: found.source,
-          workflow: found.workflow,
-          message: `工作流 ${found.name}：${Object.keys(found.workflow ?? {}).length} 个节点`,
-        };
-      },
-    }),
-    tool({
       name: 'comfy_workflow_delete',
-      description: '从工作流库删除一个工作流（只删库里的条目，不影响已生成的媒体）。',
+      description: '从工作流库删除一个工作流（只删库里的条目，不影响已生成的媒体）。只删「本体」：挂在它下面的配方不会被一起删（配方自带节点图，仍能运行），只是失去归属。',
       properties: { id: { type: 'string' } },
       required: ['id'],
       run: async (args) => {
@@ -2353,7 +2377,7 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_recipe_list',
-      description: '列出配方（挂在某个工作流下面的预置参数版本）。可按 kind 过滤，也可用 workflowId 只看某个工作流下面的配方；每行带 workflowSig，可与 workflow_list 的 signature 对上。',
+      description: '列出配方。配方 = 「某个工作流 + 预置参数」的下一级版本，不复制节点图：baseSig/workflowSig 就是它的工作流结构签名，与 comfy_workflow_list 的 signature 对应。可按 kind 过滤，也可用 workflowId 只看某个工作流下面的配方。',
       properties: {
         kind: { type: 'string', enum: ['image', 'video'], description: '只看图像配方或视频配方，默认两类都列。' },
         workflowId: { type: 'string', description: '只看挂在某个工作流下面的配方：传 wf-<签名> 或签名本身。' },
@@ -2392,7 +2416,7 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_recipe_save',
-      description: '把一份配方存进配方库：工作流 + bind 参数映射 + 产物类型，并可带 ui（表单 schema）、params（默认参数）与 label（显示名）——不带 ui 的配方在创作台里没有表单定义，只能当纯工作流用。id 恒由 sha256(kind:name) 前 16 位派生（同名同类型直接覆盖）；bind 的参数名不能用保留名 recipe / wait_seconds。',
+      description: '把一份配方存进配方库：工作流 + bind 参数映射 + 产物类型，并可带 ui（表单 schema）、params（默认参数）与 label（显示名）——不带 ui 的配方在创作台里没有表单定义，只能当纯工作流用。id 恒由 sha256(kind:name) 前 16 位派生（同名同类型直接覆盖）；bind 的参数名不能用保留名 recipe / wait_seconds。必须指向一个已存在的工作流（workflowId，或用内联 workflow 算出同一结构签名）；同一工作流可以有多个配方。',
       properties: {
         kind: { type: 'string', enum: ['image', 'video'], description: '配方类型：image 出图，video 出视频。' },
         name: { type: 'string', description: '配方名，例如 h3-turbo480。' },
@@ -2429,7 +2453,7 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_recipe_run',
-      description: '用户要出图、画图、生成图片、出片、生成视频时用我（首选入口）。按配方出图或出视频：把 params 里每个参数按 bind 写进工作流对应节点的 inputs，提交 /prompt、轮询 /history，再用 /view 取回产物存到 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>。返回 taskId、本地路径、sha256 与 /api/comfy-studio/output?id=<taskId> 播放地址。',
+      description: '用户要出图、画图、生成图片、出片、生成视频时用我（首选入口）。按配方出图或出视频：把 params 里每个参数按 bind 写进工作流对应节点的 inputs，提交 /prompt、轮询 /history，再用 /view 取回产物存到 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>。返回 taskId、本地路径、sha256 与 /api/comfy-studio/output?id=<taskId> 播放地址。注意：真正提交的是配方背后的那个工作流（bind 只是把参数写进它的节点）；要临时改图或拼新图，用 comfy_run。',
       properties: {
         recipe: { type: 'string', description: '配方 id；也可以把配方对象 JSON.stringify 后传进来。' },
         workflowId: { type: 'string', description: '可选：断言这份配方确实基于该工作流（wf-<签名> 或签名），不匹配直接报错。' },
@@ -2507,7 +2531,7 @@ function toolSet() {
             kind: (typeof recipe === 'object' ? recipe?.output?.type : undefined) ?? undefined,
             submittedAt: result.submittedAt,
             waitedMs: result.timeoutMs,
-            message: `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_job_status 带 prompt_id 继续查，或用 comfy_monitor 看进度。`,
+            message: `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_monitor 带 prompt_id 继续查，或直接看实时进度。`,
             items: [{ taskId: result.taskId, pending: true, timeoutMs: result.timeoutMs }],
           };
         }

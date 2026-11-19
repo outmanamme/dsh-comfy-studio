@@ -779,7 +779,7 @@ export async function runRecipe(input = {}, hooks = {}) {
     if (hooks.returnPending === true) {
       return { taskId, pending: true, timeoutMs, submittedAt: new Date().toISOString() };
     }
-    throw new ComfyError(`配方 ${recipe.id} 超时未完成，任务 ${taskId} 仍在 ComfyUI 队列里；可用 comfy_job_status 带 prompt_id 继续查`, 504);
+    throw new ComfyError(`配方 ${recipe.id} 超时未完成，任务 ${taskId} 仍在 ComfyUI 队列里；可用 comfy_monitor 带 prompt_id 继续查`, 504);
   }
   if (result.status === 'error') {
     throw new ComfyError(`配方 ${recipe.id} 执行失败：${result.error ?? 'ComfyUI 未给出原因'}`, 500);

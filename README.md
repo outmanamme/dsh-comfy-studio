@@ -1,14 +1,14 @@
 # dsh-comfy-studio
 
-在 DSH 里直接编辑、运行 ComfyUI 工作流的插件。侧边栏多一个 **ComfyUI** 面板：顶栏可以切「创作 / 工作流」两种模式——创作模式是配方表单（选配方、填 prompt、配 LoRA 与参考图、点生成），工作流模式是节点画布。底部五个 tab：队列 / 结果 / 任务记录 / 模板库 / 图库。同时注册一个 `comfy-workflow` 技能，让 agent 能用一段描述拆出镜头表、拼出完整工作流并跑起来。
+在 DSH 里直接编辑、运行 ComfyUI 工作流的插件。侧边栏多一个 **ComfyUI** 面板：只有一个节点画布（配方就是预置了参数的图，点一下载入画布就能改参数、运行）。底部四个 tab：队列 / 任务记录 / 工作流（含配方）/ 图库。同时注册一个 `comfy-workflow` 技能，让 agent 能用一段描述拆出镜头表、拼出完整工作流并跑起来。
 
 ## 装了会多出什么
 
 | 位置 | 内容 |
 | --- | --- |
 | 侧边栏 → ComfyUI | 可视化工作流编辑器（拖动节点、拉线、改参数、运行） |
-| 工具 | `comfy_status` `comfy_monitor` `comfy_start_service` `comfy_release` `comfy_nodes` `comfy_build` `comfy_run` `comfy_job_status` `comfy_cancel` `comfy_workflow_save` `comfy_workflow_list` `comfy_workflow_get` `comfy_workflow_delete` |
-| HTTP | `/api/comfy-studio/*` 共 23 条路由（含创作台用的 `GET recipes` / `POST recipe` / `POST recipe/run` / `POST recipe/save` / `GET gallery`，以及面板顶栏实时进度用的 `GET monitor`） |
+| 工具 | `comfy_status` `comfy_monitor`（带 `prompt_id` 查单个任务） `comfy_start_service` `comfy_release` `comfy_free` `comfy_nodes` `comfy_build` `comfy_run` `comfy_cancel` `comfy_workflow_list`（带 `id` 取节点图） `comfy_workflow_save` `comfy_workflow_delete` `comfy_recipe_list` `comfy_recipe_save` `comfy_recipe_run` |
+| HTTP | `/api/comfy-studio/*` 共 28 条路由（含配方 `GET recipes` / `POST recipe` / `POST recipe/run` / `POST recipe/save`、图库 `GET gallery` / `POST gallery/delete`、工作流 `GET workflows` / `POST library/delete` / `POST template/delete`，以及面板顶栏实时进度用的 `GET monitor`） |
 | 技能 | `comfy-workflow`（自然语言 → 镜头分解 → 节点组装 → 校验执行） |
 | 数据 | `~/.dsh/comfy-studio/`（`config.json`、`workflows/`、`jobs.json`、`outputs/`） |
 

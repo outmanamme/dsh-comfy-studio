@@ -341,6 +341,12 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 .cfs-gload{position:absolute;left:0;right:0;bottom:0;border:none;padding:1px 0;font:inherit;
   font-size:9px;line-height:12px;background:rgba(16,22,20,.86);color:var(--cfs-accent-strong);
   cursor:pointer}
+.cfs-gdel{position:absolute;right:4px;top:4px;width:20px;height:20px;padding:0;border-radius:4px;
+  border:1px solid var(--cfs-border-strong);background:rgba(12,17,15,.92);color:var(--cfs-text-soft);
+  font:inherit;font-size:11px;line-height:18px;cursor:pointer;opacity:0;transition:opacity .12s ease,color .12s ease}
+.cfs-gitem:hover .cfs-gdel{opacity:1}
+.cfs-gdel:hover{color:#f0a39c;border-color:#7a3a36}
+.cfs-danger:hover{color:#f0a39c;border-color:#7a3a36}
 .cfs-gsz{position:absolute;right:4px;bottom:4px;padding:0 4px;border-radius:3px;font-size:9px;
   line-height:13px;background:rgba(16,22,20,.88);color:var(--cfs-text-soft);
   opacity:0;transition:opacity .12s ease}
@@ -3233,7 +3239,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
    * 原实现是每个视频格子都用一个 src 直指原文件的 <video>，一开图库就是几百个并发请求
    * 去拉几十 MB 的 mp4（preload=metadata 也会真发请求）。
    */
-  function GalleryCell({item, selected, onOpen}) {
+  function GalleryCell({item, selected, onOpen, onDelete}) {
     const boxRef = useRef(null);
     const [near, setNear] = useState(false);
     const [videoReady, setVideoReady] = useState(false);
@@ -3268,7 +3274,12 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           ? h('img', {key: 'i', className: 'cfs-gthumb', src: item.url, alt: item.taskId, loading: 'lazy', decoding: 'async'})
           : h('div', {key: 'p', className: 'cfs-gph'})),
       item.source === 'canvas' ? h('span', {key: 'tag', className: 'cfs-gtag'}, '画布') : null,
-      sizeText ? h('span', {key: 'sz', className: 'cfs-gsz'}, sizeText) : null);
+      sizeText ? h('span', {key: 'sz', className: 'cfs-gsz'}, sizeText) : null,
+      // 删除只在悬停时出现：平时不打扰浏览，误触面积也小。
+      onDelete
+        ? h('button', {key: 'del', type: 'button', className: 'cfs-gdel', title: '删除这条产物（文件与参数侧车）',
+          onClick: (event) => { event.stopPropagation(); onDelete(item); }}, '✕')
+        : null);
   }
 
   /**
@@ -3800,6 +3811,28 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     }
 
     /** 打开大图/播放器预览：底部详情与预览浮层共享同一个选中态，两处永远一致。 */
+    /** 删除一条产物：媒体文件 + 参数侧车一起删，不可恢复，所以先确认。 */
+    async function removeGalleryItem(item) {
+      if (!item || typeof item.file !== 'string' || item.file.trim() === '') {
+        notify('这条产物没有可删除的文件路径', 'err');
+        return;
+      }
+      const name = String(item.file).split(/[\\/]/).pop() || String(item.taskId || '');
+      const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+        ? window.confirm('删除「' + name + '」？\n文件与参数侧车会一起删掉，不可恢复。')
+        : true;
+      if (!proceed) return;
+      try {
+        const data = await api('POST', 'gallery/delete', {file: item.file, taskId: item.taskId});
+        notify('已删除 ' + name + (data && data.metaDeleted ? '（含参数侧车）' : ''));
+        if (gallerySel === item.taskId) setGallerySel('');
+        if (galleryView !== null && galleryView.taskId === item.taskId) closeGalleryView();
+        loadGallery(undefined, undefined, true);
+      } catch (error) {
+        notify('删除失败：' + error.message, 'err');
+      }
+    }
+
     function openGalleryViewer(item) {
       if (!item) return;
       setGallerySel(item.taskId);
@@ -4534,14 +4567,40 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       }
     }
 
+    /** 删「工作流库」里的条目：只删库记录，不碰磁盘文件，删前确认一次。 */
     async function removeEntry(id) {
+      const key = String(id || '');
+      if (key === '') return;
+      const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+        ? window.confirm('从工作流库删除「' + key + '」？\n只删库里的记录，磁盘上的文件与已生成的产物都不动。')
+        : true;
+      if (!proceed) return;
       try {
-        await api('POST', 'library/delete', {id});
-        notify('已删除 ' + id);
-        if (libId === id) setLibId(undefined);
+        await api('POST', 'library/delete', {id: key});
+        notify('已从工作流库删除 ' + key);
+        if (libId === key) setLibId(undefined);
         loadLibrary();
       } catch (error) {
-        notify(error.message, 'err');
+        notify('删除失败：' + error.message, 'err');
+      }
+    }
+
+    /** 删磁盘上的工作流文件（模板来源）：不可恢复，确认框说清删的是哪个路径。 */
+    async function removeTemplate(node) {
+      const id = String((node && node.id) || '');
+      if (id === '') return;
+      const origin = node && typeof node.origin === 'string' && node.origin !== '' ? node.origin : '';
+      const where = origin === '' ? '' : '（' + origin + '）';
+      const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+        ? window.confirm('删除磁盘上的工作流文件「' + id + '」' + where + '？\n这会真的删掉 .json 文件，不可恢复；已生成的图片/视频不受影响。')
+        : true;
+      if (!proceed) return;
+      try {
+        await api('POST', 'template/delete', {id});
+        notify('已删除工作流文件 ' + id);
+        loadLibrary();
+      } catch (error) {
+        notify('删除失败：' + error.message, 'err');
       }
     }
 
@@ -4997,12 +5056,14 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
                     key: item.taskId + ':' + item.file,
                     item, selected: gallerySel === item.taskId,
                     onOpen: openGalleryViewer,
+                    onDelete: removeGalleryItem,
                   })))))
               : h('div', {key: 'ggrid', className: 'cfs-ggrid'},
                 ...galleryPage.map((item) => h(GalleryCell, {
                   key: item.taskId + ':' + item.file,
                   item, selected: gallerySel === item.taskId,
                   onOpen: openGalleryViewer,
+                  onDelete: removeGalleryItem,
                 }))),
             galleryVisible.length > galleryPage.length
               ? h('button', {key: 'gmore', className: 'cfs-btn cfs-gmore',
@@ -5415,14 +5476,22 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
                       (kids.length === 0 ? '· ' : (open ? '▾ ' : '▸ ')) + node.nodeCount + ' 节点'),
                     h('span', {className: 'cfs-wtitle', title: node.id}, node.name || node.id),
                     h('span', {className: 'cfs-badge dim'}, workflowSourceLabel(node.source)),
+                    node.source === 'recipe-base'
+                      ? h('span', {className: 'cfs-tag', title: '这张图只存在于配方里：要删请删下面的配方'},
+                        '删配方才能删它') : null,
                     node.source === 'template' && typeof node.origin === 'string' && node.origin !== ''
                       ? h('span', {className: 'cfs-tag'}, node.origin) : null,
                     h('span', {className: 'cfs-tag'}, kids.length + ' 个配方'),
                     h('span', {className: 'cfs-sp'}),
                     node.source === 'library'
-                      ? h('button', {className: 'cfs-btn', style: {padding: '1px 6px'},
+                      ? h('button', {className: 'cfs-btn cfs-danger', style: {padding: '1px 6px'},
+                        title: '从工作流库删除这条记录（不碰磁盘文件）',
                         onClick: () => removeEntry(node.id)}, '删除')
-                      : null,
+                      : node.source === 'template'
+                        ? h('button', {className: 'cfs-btn cfs-danger', style: {padding: '1px 6px'},
+                          title: '删除磁盘上的这个 .json 工作流文件（不可恢复）',
+                          onClick: () => removeTemplate(node)}, '删除')
+                        : null,
                     h('button', {className: 'cfs-btn', style: {padding: '1px 6px'},
                       title: '把这张节点图载入画布，参数手填',
                       onClick: () => openWorkflowNode(node)}, '打开画布')),
@@ -5486,6 +5555,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
               : h('button', {className: 'cfs-btn', title: '回到默认位置（屏幕下方）',
                 onClick: () => setGalleryViewPos(null)}, '复位'),
             h('a', {className: 'cfs-btn', href: galleryView.url, target: '_blank', rel: 'noreferrer'}, '打开原文件'),
+            h('button', {className: 'cfs-btn cfs-danger', title: '删除这条产物（文件与参数侧车）',
+              onClick: () => removeGalleryItem(galleryView)}, '删除'),
             h('button', {className: 'cfs-btn',
               disabled: !(galleryView.meta && typeof galleryView.meta.recipe === 'string' && galleryView.meta.recipe !== ''),
               title: '按侧车里的参数回填到节点，再载入画布',

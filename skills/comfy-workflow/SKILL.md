@@ -18,13 +18,21 @@ whenToUse: 用户要求用 ComfyUI 出图/出视频、拆分多镜头、把手�
 | `comfy_nodes` | **权威**节点库：类名、分类、每个输入的类型/默认值/范围/可选项、输出槽位 |
 | `comfy_build` | 装配/规范化/校验，返回校验后的 API 工作流 |
 | `comfy_run` | 提交并等待，返回产物本地路径与预览链接 |
-| `comfy_job_status` | 按 `prompt_id` 查进度与产物 |
+| `comfy_monitor` | 实时快照；带 `prompt_id` 则查该任务的最终状态与产物 |
 | `comfy_cancel` | 取消单个任务或清空等待队列 |
-| `comfy_workflow_save` / `_list` / `_get` | 工作流库存取；`_list` 同时列模板（含 H3 自带的 5 个工作流） |
+| `comfy_workflow_save` / `_list` / `_delete` | 工作流库存取；`_list` 同时列模板（含 H3 自带的 5 个工作流），传 `id` 直接取节点图 |
+| `comfy_recipe_list` / `_save` / `_run` | 配方（= 工作流 + 预置参数）的列 / 存 / 跑 |
 
-面板侧（人在 DSH 界面里操作）：左侧节点库可搜索并拖入画布，中间画布拖节点、拉端口连线、滚轮缩放、空格/中键平移，右侧改全部参数，顶部运行/中断/队列/导入导出/模板/存库。面板里存的工作流与 `comfy_workflow_*` 是同一份库（`~/.dsh/comfy-studio/workflows`）。
+## 0.1 工作流与配方是两级，不是两种东西
 
-面板顶栏还有「创作 / 工作流」两个模式。**创作模式**不需要碰节点图：左栏选配方的 `ui` 表单（prompt / 尺寸 / 步数 / LoRA / 参考图 / 视频时长 / 种子），点「生成」走 `POST recipe/run`（与 `comfy_recipe_run` 同一条执行路径），结果进「结果」tab；底部第五个 tab「图库」按时间回看产物，点开能看当时参数并「用这些参数再生成」。给 agent 的任务里如果只是「按某份配方出一张图/一段视频」，优先用 `comfy_recipe_run` + 配方 id，不必手工组图。
+- **工作流 = 节点图本体**（API 格式的节点 + 连线）。参数要手填，改图也改它。
+- **配方 = 某个工作流 + 预置参数**（`bid` 参数映射 + `ui` 表单 + 默认 `params`）。它**不复制节点图**：`baseSig` 就是背后工作流的结构签名，渲染时才排在那个工作流下一级。
+- 因此：同一个工作流可以挂几十份配方（不同尺寸 / 步数 / LoRA / 姿势）；配方不能脱离工作流存在；删工作流不会连坐删配方（配方仍能跑，只是失去归属）。
+- 选工具的判据：**要改图 → `comfy_run`（提交本体）**；**要按预置参数出一张/一段 → `comfy_recipe_run`**；**要看有哪些图/参数 → `comfy_workflow_list`（传 id 取图）/ `comfy_recipe_list`**。
+
+面板侧（人在 DSH 界面里操作）：左侧节点库可搜索并拖入画布，中间画布拖节点、拉端口连线、滚轮缩放、左键拖动平移，右侧改全部参数，顶部运行/中断/队列/导入导出/模板/存库。面板里存的工作流与 `comfy_workflow_*` 是同一份库（`~/.dsh/comfy-studio/workflows`）。
+
+面板只有一个画布模式（原来的「创作台」表单已下线）：工作流树里点任意配方，会把它的节点图连同预置参数载入画布，改完点「运行」走的还是 `POST prompt`；底部四个 tab 是 队列 / 任务记录 / 工作流（含配方）/ 图库。图库按时间回看产物，点开能看当时参数并「用这些参数再生成」（回填到节点后再载入画布）。给 agent 的任务里如果只是「按某份配方出一张图/一段视频」，优先用 `comfy_recipe_run` + 配方 id，不必手工组图。
 
 ## 1. 先确认环境，再动手
 
@@ -33,7 +41,7 @@ whenToUse: 用户要求用 ComfyUI 出图/出视频、拆分多镜头、把手�
    - 启动链只有两步：已在跑就复用（`via: "existing"`），否则直启 `python main.py`（`via: "spawn"`）。没有排队令牌、没有 gpu-switch 显存协商、没有计划任务兜底。
    - 想在图像与视频之间换载（腾显存但不杀进程）：`POST http://127.0.0.1:19488/v1/qwen/free`，状态看 `GET /v1/qwen/state`；`comfy_release` 才是真正停掉 8188 上的实例。
 2. 拿不准类名、参数名、可选模型文件名时，**必须** `comfy_nodes` 查。模型名是 Combobox 的可选项，猜错一定 400。
-3. 想看现成结构：`comfy_workflow_list` → `comfy_workflow_get {id, source:"template"}`。
+3. 想看现成结构：`comfy_workflow_list` 列清单 → 同一工具传 `{id, source:"template"}` 取节点图。
 
 ## 2. 工作流的数据形状（API 格式）
 
@@ -118,7 +126,7 @@ H3 走的是 `SamplerCustomAdvanced` 分支，不是 `KSampler`。稳定骨架�
  "14":{"class_type":"SaveVideo","inputs":{"video":["13",0],"filename_prefix":"comfy-studio/S01","format":"auto"}}}
 ```
 
-（示例只列改动点；完整图用 `comfy_workflow_get` 拉模板再改，比从零手写快且不会漏必填项。）
+（示例只列改动点；完整图用 `comfy_workflow_list {id}` 拉模板再改，比从零手写快且不会漏必填项。）
 
 ## 5. 组图：图片模板（Flux / SDXL）
 
@@ -143,7 +151,7 @@ H3 走的是 `SamplerCustomAdvanced` 分支，不是 `KSampler`。稳定骨架�
 ## 8. 校验 → 执行 → 取回
 
 1. `comfy_build {workflow}` → `status: "valid"` 才继续；`invalid` 按 `errors` 逐条修（缺必填、类名不存在、槽位越界、环）。若返回 `status: "unverified"`，说明 ComfyUI 离线、没对照节点库校验，先 `comfy_status` 确认在线再重跑 `comfy_build`。
-2. `comfy_run {workflow, name:"S01", wait_seconds:0}` 先确认入队（`status: "queued"`，拿到 `prompt_id`），再用 `comfy_job_status {prompt_id}` 轮询。视频类任务通常几分钟，不要在前端长阻塞。
+2. `comfy_run {workflow, name:"S01", wait_seconds:0}` 先确认入队（`status: "queued"`，拿到 `prompt_id`），再用 `comfy_monitor {prompt_id}` 轮询。视频类任务通常几分钟，不要在前端长阻塞。
 3. 完成后把返回的 `files` 原样贴进回复：图片是 `![name](url)`，视频是 `[name](url)`，再加上本地路径（`~/.dsh/comfy-studio/outputs/<prompt_id>/`）。
 4. 多镜就让每镜一个 `prompt_id`，命名 `S01`…，全部跑完按镜号汇报：镜号 / 时长 / seed / 状态 / 链接。
 
