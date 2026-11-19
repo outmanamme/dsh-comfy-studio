@@ -602,6 +602,8 @@ export function createMonitor(options = {}) {
     if (device !== undefined && Number.isFinite(Number(device.vram_total))) {
       const totalMiB = mib(device.vram_total);
       const freeMiB = mib(device.vram_free);
+      // vram_free 缺失时 totalMiB - undefined 是 NaN，宿主会整条拒收：宁可三个都 null。
+      if (!Number.isFinite(freeMiB)) return { usedMiB: null, freeMiB: null, totalMiB };
       return { usedMiB: totalMiB - freeMiB, freeMiB, totalMiB };
     }
     if (state.gpu !== undefined && Number.isFinite(Number(state.gpu.totalMiB))) {
@@ -611,13 +613,13 @@ export function createMonitor(options = {}) {
         totalMiB: mib(state.gpu.totalMiB),
       };
     }
-    return { usedMiB: undefined, freeMiB: undefined, totalMiB: undefined };
+    return { usedMiB: null, freeMiB: null, totalMiB: null };
   }
 
   function ramSnapshot() {
     const system = state.stats?.system;
     if (system === undefined || !Number.isFinite(Number(system.ram_total))) {
-      return { usedMiB: undefined, freeMiB: undefined, totalMiB: undefined, usedPct: undefined };
+      return { usedMiB: null, freeMiB: null, totalMiB: null, usedPct: null };
     }
     const totalMiB = mib(system.ram_total);
     const freeMiB = mib(system.ram_free);
@@ -671,8 +673,8 @@ export function createMonitor(options = {}) {
     return {
       ...base,
       source: 'log',
-      nodeId: undefined,
-      nodeClass: undefined,
+      nodeId: null,
+      nodeClass: null,
       step: logProgress?.step,
       totalSteps: logProgress?.total,
       percent: logProgress?.percent,
@@ -706,7 +708,9 @@ export function createMonitor(options = {}) {
     try {
       const current = currentSnapshot();
       state.currentStage = current.stage;
-      return {
+      // 契约：返回值不含 undefined 键、不含非有限数（宿主严格校验，一个 undefined 就整条拒收）。
+      // 「没有这个值」一律表达成「键不存在」或 null，而不是 undefined。
+      return dropUndefined({
         port,
         online: state.online === true,
         queue: {
@@ -723,7 +727,7 @@ export function createMonitor(options = {}) {
         logPath: state.logPath,
         ws: state.ws.state,
         sampledAt: new Date(now()).toISOString(),
-      };
+      });
     } catch {
       // 监视器坏掉也不能把宿主带下去：给一个最小可用的结构。
       return {
@@ -838,4 +842,25 @@ export function compactLine(snapshot) {
   return stepText
     + ' · VRAM ' + (Number.isFinite(vram.usedMiB) ? (vram.usedMiB / 1024).toFixed(1) + 'G' : '?')
     + ' · RAM ' + (Number.isFinite(ram.usedMiB) ? (ram.usedMiB / 1024).toFixed(1) + 'G' : '?');
+}
+
+/**
+ * 净化成 lossless JSON：删掉 undefined 键、非有限数（NaN/Infinity）转 null、Date 转 ISO。
+ * 宿主对工具返回值做严格校验，一个 undefined 键就让整条调用被拒收（D-01），
+ * 所以「没有这个值」要表达成「没有这个键」或 null，不能是 undefined。
+ * 数组保持长度与顺序：undefined 元素用 null 占位，避免下标错位（链接元组靠下标定位）。
+ */
+export function dropUndefined(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : dropUndefined(item)));
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (item === undefined) continue;
+    out[key] = dropUndefined(item);
+  }
+  return out;
 }

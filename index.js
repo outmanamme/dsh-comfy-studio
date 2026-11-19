@@ -47,7 +47,7 @@ import {
 } from './comfy.js';
 import { baseWorkflowName, groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
 import { deleteGalleryItem, scanGallery, writeMeta } from './gallery.js';
-import { compactLine, createMonitor, hintLine, summarize } from './monitor.js';
+import { compactLine, createMonitor, dropUndefined, hintLine, summarize } from './monitor.js';
 import { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
 import { deriveUi, normalizeUi } from './recipe-ui.js';
 import { h3Prepare, h3Validate } from './recipe-h3.js';
@@ -2069,7 +2069,9 @@ function toolSet() {
         const snapshot = monitor.snapshot();
         const summary = summarize(snapshot);
         const hint = args.watch_hint === true ? hintLine(snapshot) : undefined;
-        return {
+        // 出口兜底：宿主对返回值做严格校验，一个 undefined 键就整条拒收（D-01）。
+        // hint 未开启时靠 dropUndefined 删键（outputProperties 里 hint 是 string，不能给 null）。
+        return dropUndefined({
           status: snapshot.online === false ? 'offline' : (snapshot.current.source === 'idle' ? 'idle' : 'running'),
           online: snapshot.online,
           baseUrl: `http://127.0.0.1:${snapshot.port}`,
@@ -2086,7 +2088,7 @@ function toolSet() {
           logPath: snapshot.logPath,
           sampledAt: snapshot.sampledAt,
           items: snapshot.queue.items,
-        };
+        });
       },
     }),
     tool({
