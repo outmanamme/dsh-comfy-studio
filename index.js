@@ -30,6 +30,7 @@ import {
   rememberJob,
   requireBase,
   resolveConnection,
+  resolvePromptStatus,
   resolveRefs,
   saveLibrary,
   gpuInfo,
@@ -2047,18 +2048,43 @@ function toolSet() {
         if (typeof args.prompt_id === 'string' && args.prompt_id !== '') {
           const { client } = await connect(false);
           if (client === undefined) return { status: 'offline', online: false, message: 'ComfyUI 未运行。' };
-          const result = await client.outputs(args.prompt_id);
+          const pid = args.prompt_id;
+          // 三态：先看队列（运行中 / 排队中），再看历史（已完成）。只看 /history 会把
+          // 运行中的任务报成 unknown，跟编造的 id 返回一模一样，用户会以为任务丢了（D-02）。
+          // 两个查询各自失败都不致命：读不到就按「这一路没有」处理，最后落 unknown 才说明不存在。
+          const queue = await client.queue().catch(() => ({}));
+          const entry = await client.history(pid).catch(() => undefined);
+          const promptState = resolvePromptStatus(pid, queue, entry === undefined ? {} : { [pid]: entry });
+          if (promptState.status === 'unknown') {
+            return {
+              status: 'unknown',
+              prompt_id: pid,
+              queue_position: null,
+              files: [],
+              errors: [],
+              message: '任务 ' + pid + ' 不在队列也不在历史里，可能已过期或被 ComfyUI 清理（重启会清空历史）：'
+                + '如果它刚提交过，用不带 prompt_id 的 comfy_monitor 看实时进度。',
+            };
+          }
+          const result = await client.outputs(pid);
           const files = (result.files ?? []).map((file) => {
             const url = '/api/comfy-studio/view?filename=' + encodeURIComponent(file.filename)
               + '&subfolder=' + encodeURIComponent(file.subfolder ?? '') + '&type=' + encodeURIComponent(file.type ?? 'output');
             return file.kind === 'image' ? '![' + file.filename + '](' + url + ')' : '[' + file.filename + '](' + url + ')';
           });
+          // done 分支的 files / errors 与改造前逐字段一致（产物列表与失败原因不能被三态吞掉）。
+          const where = promptState.status === 'running'
+            ? '正在执行'
+            : promptState.status === 'pending'
+              ? '排队中，第 ' + String(promptState.queue_position) + ' 位'
+              : '已完成';
           return {
-            status: result.status,
-            prompt_id: args.prompt_id,
+            status: promptState.status,
+            prompt_id: pid,
+            queue_position: promptState.queue_position,
             files,
             errors: result.error ? [result.error] : [],
-            message: '状态 ' + result.status + '，' + files.length + ' 个产物',
+            message: where + '：' + files.length + ' 个产物',
           };
         }
         const requested = Number.isInteger(args.sample_ms) && args.sample_ms > 0 ? Math.min(args.sample_ms, 5000) : 0;

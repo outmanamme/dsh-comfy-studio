@@ -946,6 +946,28 @@ export async function waitForPrompt(client, promptId, options = {}) {
   }
 }
 
+/**
+ * 一个 prompt_id 现在处于哪个状态：running / pending / done / unknown。
+ * /queue 的两个数组元素形如 [number, promptId, prompt, extra, outputs]，**promptId 在索引 1**。
+ * 只看 /history 是不够的：运行中的任务还没落进历史，于是永远报 unknown（D-02）。
+ * 纯函数：queue / history 由调用方传入，形态不对一律按 unknown 处理，绝不抛。
+ */
+export function resolvePromptStatus(promptId, queue, history) {
+  const id = typeof promptId === 'string' ? promptId : '';
+  const running = Array.isArray(queue?.queue_running) ? queue.queue_running : [];
+  if (running.some((item) => Array.isArray(item) && item[1] === id)) {
+    // 位次只对排队任务有意义：正在跑的任务没有「第几位」。
+    return { status: 'running', queue_position: null };
+  }
+  const pending = Array.isArray(queue?.queue_pending) ? queue.queue_pending : [];
+  const index = pending.findIndex((item) => Array.isArray(item) && item[1] === id);
+  if (index >= 0) return { status: 'pending', queue_position: index + 1 };
+  if (history !== null && typeof history === 'object' && Object.hasOwn(history, id) && history[id] !== undefined && history[id] !== null) {
+    return { status: 'done', queue_position: null };
+  }
+  return { status: 'unknown', queue_position: null };
+}
+
 /** 直启统一实例的命令行参数（与手动在 studioDir 里跑 python main.py 等价）。 */
 export function studioArgs(config) {
   const port = Number(config?.port ?? 8188);
