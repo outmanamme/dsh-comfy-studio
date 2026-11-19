@@ -58,4 +58,20 @@ if (emptyNodes.includes('UI 格式')) throw new Error('空 nodes 还在说 UI �
 const noField = msg({ links: [] });
 if (!noField.includes('没有 nodes')) throw new Error('缺 nodes 字段的文案不对：' + noField);
 
+// 6) 没有 schema（离线 / validate:false）：不依赖节点库的结构错误仍要拦。
+// 只依赖工作流本身的两条 —— 链接元组形状、目标节点存在性 —— 不能因为「没取 nodes」就整段跳过。
+const noSchema = validateWorkflow({ 1: { class_type: 'KSampler', inputs: { model: ['404', 0] } } }, undefined);
+if (!(noSchema.errors ?? []).some((e) => e.includes('404'))) {
+  throw new Error('无 schema 时悬空链接未被拦：' + JSON.stringify(noSchema.errors));
+}
+const badShape = validateWorkflow({ 1: { class_type: 'KSampler', inputs: { model: ['1', 0, 0] } } }, undefined);
+if (!(badShape.errors ?? []).some((e) => /链接格式|两元素/.test(e))) {
+  throw new Error('无 schema 时三元素元组未被拦：' + JSON.stringify(badShape.errors));
+}
+// 合法图在没有 schema 时不该被误判
+const cleanNoSchema = validateWorkflow({ 1: { class_type: 'KSampler', inputs: { model: ['9', 0], seed: 1 } }, 9: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'a' } } }, undefined);
+if ((cleanNoSchema.errors ?? []).length !== 0) {
+  throw new Error('无 schema 时合法图被误判：' + JSON.stringify(cleanNoSchema.errors));
+}
+
 console.log('PASS build-strict-check');

@@ -1,6 +1,6 @@
 // monitor 出口必须 lossless：宿主会拒收含 undefined / NaN 的返回值（D-01 + D-03）。
 // 纯函数 dropUndefined 负责递归净化，snapshot() 自身也不该造出这些值。
-import { createMonitor, dropUndefined } from '../monitor.js';
+import { createMonitor, dropUndefined, monitorReply } from '../monitor.js';
 
 function assertLossless(value, path = 'snapshot') {
   if (value === undefined) throw new Error('undefined at ' + path);
@@ -32,4 +32,17 @@ assertLossless(snap);
 // 严格 JSON 往返：不能被 JSON.stringify 静默丢键
 const round = JSON.parse(JSON.stringify(m.snapshot()));
 assertLossless(round, 'roundtrip');
+// 4) 工具出口本身（D-01 的第一触发点）：hint 未开启时必须是「键不存在」而不是 undefined
+const reply = monitorReply(snap);
+assertLossless(reply);
+if ('hint' in reply) throw new Error('未开 watch_hint 时 hint 键必须消失');
+if (typeof reply.summary !== 'string' || typeof reply.compact !== 'string') throw new Error('summary/compact 应是字符串');
+if (reply.status !== 'offline') throw new Error('离线快照的 status 应为 offline：' + reply.status);
+assertLossless(JSON.parse(JSON.stringify(reply)), 'reply.roundtrip');
+
+// 5) watch_hint 开启时 hint 是字符串（outputProperties 声明 hint 是 string，不能是 null）
+const hinted = monitorReply(snap, { watchHint: true });
+if (typeof hinted.hint !== 'string') throw new Error('watch_hint 时 hint 应是字符串：' + JSON.stringify(hinted.hint));
+if (!hinted.message.includes(hinted.hint)) throw new Error('开启 hint 后 message 应拼上 hint');
+
 console.log('PASS monitor-lossless-check');

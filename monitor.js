@@ -850,6 +850,34 @@ export function compactLine(snapshot) {
  * 所以「没有这个值」要表达成「没有这个键」或 null，不能是 undefined。
  * 数组保持长度与顺序：undefined 元素用 null 占位，避免下标错位（链接元组靠下标定位）。
  */
+/**
+ * comfy_monitor 的返回体（工具出口）。抽成纯函数是为了让 D-01 的原始触发点可被测试：
+ * 未开启 watch_hint 时 hint 是 undefined —— 宿主会因此拒收整条返回，所以必须靠
+ * dropUndefined 删键而不是给 null（outputProperties 声明 hint 是 string）。
+ */
+export function monitorReply(snapshot, options = {}) {
+  const summary = summarize(snapshot);
+  const hint = options.watchHint === true ? hintLine(snapshot) : undefined;
+  return dropUndefined({
+    status: snapshot.online === false ? 'offline' : (snapshot.current.source === 'idle' ? 'idle' : 'running'),
+    online: snapshot.online,
+    baseUrl: `http://127.0.0.1:${snapshot.port}`,
+    message: hint === undefined ? summary : `${summary}；${hint}`,
+    summary,
+    hint,
+    compact: compactLine(snapshot),
+    current: snapshot.current,
+    queue: snapshot.queue,
+    vram: snapshot.vram,
+    ram: snapshot.ram,
+    gpu: snapshot.gpu,
+    recent: snapshot.recent,
+    logPath: snapshot.logPath,
+    sampledAt: snapshot.sampledAt,
+    items: snapshot.queue.items,
+  });
+}
+
 export function dropUndefined(value) {
   if (value === undefined) return undefined;
   if (value === null) return null;

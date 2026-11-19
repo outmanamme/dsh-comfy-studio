@@ -503,6 +503,18 @@ export function validateWorkflow(workflow, nodes) {
           if (Number.isFinite(flat.max) && value > flat.max) warnings.push(`节点 ${id} 的 ${name}=${value} 大于上限 ${flat.max}`);
         }
       }
+    } else {
+      // 没有 schema（ComfyUI 离线，或 comfy_build 传了 validate:false）时，节点库相关的
+      // 必填与类型比对做不了，但「链接元组必须两元素、目标节点必须存在」只依赖工作流本身，
+      // 照样要拦 —— 否则用户以为只是跳过类型对照，坏图却静默通过、提交时才 400（D-09/I1）。
+      for (const [name, value] of Object.entries(inputs)) {
+        if (!Array.isArray(value)) continue;
+        if (!isLinkTuple(value)) {
+          errors.push(`节点 ${id}(${cls}) 的 ${name} 链接格式不对：应为 [节点id, 输出槽位] 两元素，当前是 ${JSON.stringify(value)}`);
+        } else if (!Object.hasOwn(workflow, String(value[0]))) {
+          errors.push(`节点 ${id} 的 ${name} 指向不存在的节点 ${String(value[0])}`);
+        }
+      }
     }
   }
 
@@ -1020,20 +1032,37 @@ export async function waitForPrompt(client, promptId, options = {}) {
  * 只看 /history 是不够的：运行中的任务还没落进历史，于是永远报 unknown（D-02）。
  * 纯函数：queue / history 由调用方传入，形态不对一律按 unknown 处理，绝不抛。
  */
-export function resolvePromptStatus(promptId, queue, history) {
+export function resolvePromptStatus(promptId, queue, history, options = {}) {
+  // 两路都读失败时不能断言「不存在」：那是把一次网络抖动说成任务丢失（D-05 的教训）。
+  if (options.queueFailed === true && options.historyFailed === true) {
+    return { status: 'unavailable', queue_position: null, degraded: true };
+  }
+  const degraded = options.queueFailed === true || options.historyFailed === true;
   const id = typeof promptId === 'string' ? promptId : '';
   const running = Array.isArray(queue?.queue_running) ? queue.queue_running : [];
   if (running.some((item) => Array.isArray(item) && item[1] === id)) {
     // 位次只对排队任务有意义：正在跑的任务没有「第几位」。
-    return { status: 'running', queue_position: null };
+    return { status: 'running', queue_position: null, degraded };
   }
   const pending = Array.isArray(queue?.queue_pending) ? queue.queue_pending : [];
   const index = pending.findIndex((item) => Array.isArray(item) && item[1] === id);
-  if (index >= 0) return { status: 'pending', queue_position: index + 1 };
+  if (index >= 0) return { status: 'pending', queue_position: index + 1, degraded };
   if (history !== null && typeof history === 'object' && Object.hasOwn(history, id) && history[id] !== undefined && history[id] !== null) {
-    return { status: 'done', queue_position: null };
+    return { status: 'done', queue_position: null, degraded };
   }
-  return { status: 'unknown', queue_position: null };
+  return { status: 'unknown', queue_position: null, degraded };
+}
+
+/**
+ * prompt_id 查询的最终状态与中文说明：三态之外还要保住「历史有条目但执行失败」的 error，
+ * 否则失败任务会被显示成「已完成：0 个产物」，与改造前自相矛盾（I2）。
+ */
+export function promptStatusLabel(state, resultStatus) {
+  if (resultStatus === 'error') return { status: 'error', label: '执行失败' };
+  if (state === 'running') return { status: 'running', label: '正在执行' };
+  if (state === 'pending') return { status: 'pending', label: '排队中' };
+  if (state === 'unavailable') return { status: 'unavailable', label: '读不到状态' };
+  return { status: 'done', label: '已完成' };
 }
 
 /** 直启统一实例的命令行参数（与手动在 studioDir 里跑 python main.py 等价）。 */
@@ -1255,7 +1284,9 @@ export async function freeModels(client, options = {}) {
   // floor<=0 会让任何释放都「达标」：内部一律不接受，交给默认阈值。
   const floor = Number.isFinite(floorRaw) && floorRaw > 0 ? Math.round(floorRaw) : 512;
   const timeoutRaw = Number(options.timeoutMs);
-  const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 600000;
+  // timeoutMs=0 是合法值（只采一次样、不等待）：以前 > 0 的判定把它当「没传」，
+  // 显式传 0 反而等满默认 600 秒（D-18）。负数/非数才回落默认。
+  const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw >= 0 ? timeoutRaw : 600000;
   const intervalRaw = Number(options.intervalMs);
   const intervalMs = Number.isFinite(intervalRaw) && intervalRaw > 0 ? intervalRaw : 1000;
   const logger = options.logger ?? console;

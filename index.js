@@ -29,6 +29,7 @@ import {
   readLibrary,
   rememberJob,
   requireBase,
+  promptStatusLabel,
   resolveConnection,
   resolvePromptStatus,
   resolveRefs,
@@ -48,7 +49,7 @@ import {
 } from './comfy.js';
 import { baseWorkflowName, groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
 import { deleteGalleryItem, scanGallery, writeMeta } from './gallery.js';
-import { compactLine, createMonitor, dropUndefined, hintLine, summarize } from './monitor.js';
+import { compactLine, createMonitor, monitorReply } from './monitor.js';
 import { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
 import { deriveUi, normalizeUi } from './recipe-ui.js';
 import { h3Prepare, h3Validate } from './recipe-h3.js';
@@ -2069,9 +2070,25 @@ function toolSet() {
           // 三态：先看队列（运行中 / 排队中），再看历史（已完成）。只看 /history 会把
           // 运行中的任务报成 unknown，跟编造的 id 返回一模一样，用户会以为任务丢了（D-02）。
           // 两个查询各自失败都不致命：读不到就按「这一路没有」处理，最后落 unknown 才说明不存在。
-          const queue = await client.queue().catch(() => ({}));
-          const entry = await client.history(pid).catch(() => undefined);
-          const promptState = resolvePromptStatus(pid, queue, entry === undefined ? {} : { [pid]: entry });
+          // 读失败要能与「确实没有」区分开：把 .catch 成空对象后一律报 unknown，
+          // 等于把一次网络抖动说成任务丢失（I3，与 D-05 的教训相反）。
+          let queue = {};
+          let queueFailed = false;
+          try { queue = await client.queue(); } catch { queueFailed = true; }
+          let entry;
+          let historyFailed = false;
+          try { entry = await client.history(pid); } catch { historyFailed = true; }
+          const promptState = resolvePromptStatus(pid, queue, entry === undefined ? {} : { [pid]: entry }, { queueFailed, historyFailed });
+          if (promptState.status === 'unavailable') {
+            return {
+              status: 'unavailable',
+              prompt_id: pid,
+              queue_position: null,
+              files: [],
+              errors: [],
+              message: '读不到 ComfyUI 的队列与历史（连接失败）：无法判断任务 ' + pid + ' 的状态，稍后重试即可，不要当成任务丢失。',
+            };
+          }
           if (promptState.status === 'unknown') {
             return {
               status: 'unknown',
@@ -2080,7 +2097,8 @@ function toolSet() {
               files: [],
               errors: [],
               message: '任务 ' + pid + ' 不在队列也不在历史里，可能已过期或被 ComfyUI 清理（重启会清空历史）：'
-                + '如果它刚提交过，用不带 prompt_id 的 comfy_monitor 看实时进度。',
+                + '如果它刚提交过，用不带 prompt_id 的 comfy_monitor 看实时进度。'
+                + (promptState.degraded === true ? '（注意：队列或历史有一路读取失败，这个判断可能不完整。）' : ''),
             };
           }
           const result = await client.outputs(pid);
@@ -2090,13 +2108,11 @@ function toolSet() {
             return file.kind === 'image' ? '![' + file.filename + '](' + url + ')' : '[' + file.filename + '](' + url + ')';
           });
           // done 分支的 files / errors 与改造前逐字段一致（产物列表与失败原因不能被三态吞掉）。
-          const where = promptState.status === 'running'
-            ? '正在执行'
-            : promptState.status === 'pending'
-              ? '排队中，第 ' + String(promptState.queue_position) + ' 位'
-              : '已完成';
+          // 失败任务（history 有条目但 outputs 判 error）必须保持 error，不能被显示成「已完成」（I2）。
+          const { status, label } = promptStatusLabel(promptState.status, result.status);
+          const where = status === 'pending' ? label + '，第 ' + String(promptState.queue_position) + ' 位' : label;
           return {
-            status: promptState.status,
+            status,
             prompt_id: pid,
             queue_position: promptState.queue_position,
             files,
@@ -2110,28 +2126,9 @@ function toolSet() {
         if (requested > 0) await sleep(requested);
         await monitor.refresh();
         const snapshot = monitor.snapshot();
-        const summary = summarize(snapshot);
-        const hint = args.watch_hint === true ? hintLine(snapshot) : undefined;
-        // 出口兜底：宿主对返回值做严格校验，一个 undefined 键就整条拒收（D-01）。
-        // hint 未开启时靠 dropUndefined 删键（outputProperties 里 hint 是 string，不能给 null）。
-        return dropUndefined({
-          status: snapshot.online === false ? 'offline' : (snapshot.current.source === 'idle' ? 'idle' : 'running'),
-          online: snapshot.online,
-          baseUrl: `http://127.0.0.1:${snapshot.port}`,
-          message: hint === undefined ? summary : `${summary}；${hint}`,
-          summary,
-          hint,
-          compact: compactLine(snapshot),
-          current: snapshot.current,
-          queue: snapshot.queue,
-          vram: snapshot.vram,
-          ram: snapshot.ram,
-          gpu: snapshot.gpu,
-          recent: snapshot.recent,
-          logPath: snapshot.logPath,
-          sampledAt: snapshot.sampledAt,
-          items: snapshot.queue.items,
-        });
+        // 出口（含 lossless 净化）抽在 monitor.js 的 monitorReply 里：那一条 undefined 键
+        // 就整条被宿主拒收（D-01），所以它必须有独立可测的入口。
+        return monitorReply(snapshot, { watchHint: args.watch_hint === true });
       },
     }),
     tool({
