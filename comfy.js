@@ -386,6 +386,30 @@ export function validateWorkflow(workflow, nodes) {
   const ids = Object.keys(workflow ?? {});
   if (ids.length === 0) errors.push('工作流为空，至少需要一个节点');
 
+  // 合法链接元组只有一种形状：[节点 id, 输出槽位]，必须两元素、槽位是整数。
+  // ["1",0,0] 这种三元素元组以前会被静默按前两位当链接，元素数错误没人报。
+  const isLinkTuple = (value) => Array.isArray(value) && value.length === 2
+    && (typeof value[0] === 'string' || typeof value[0] === 'number')
+    && Number.isInteger(Number(value[1]));
+
+  // 「这个输入必须连线」在 ComfyUI 里没有可靠标志：MODEL 这类是纯连线类型，但自定义
+  // widget（COMFY_DYNAMICCOMBO_V3 动态下拉）也走 link kind。判定：标准 widget kind 之外，
+  // 只有「没带任何 widget 元数据」且「不是泛型类型」的才算必须连线 —— 宁可少报，不误伤
+  // 存量合法工作流（format: "auto" 这类动态下拉）。
+  const GENERIC_TYPES = new Set(['*', 'ARRAY', 'DICT', 'JSON', 'ANY']);
+  const WIDGET_META_KEYS = ['default', 'min', 'max', 'step', 'multiline', 'options', 'image_upload', 'control_after_generate', 'dynamicPrompts'];
+  const needsLink = (spec) => {
+    if (isWidgetSpec(spec)) return false;
+    if (GENERIC_TYPES.has(String(compactTypeSpec(spec).type))) return false;
+    // spec 有两种形态：原始位置参数 ['MODEL', {tooltip}]，或 compactObjectInfo 压过的对象
+    // {kind:'link', type:'COMFY_DYNAMICCOMBO_V3', options:[...]}。两种都要看 widget 元数据。
+    if (!Array.isArray(spec) && spec !== null && typeof spec === 'object') {
+      return !WIDGET_META_KEYS.some((key) => key in spec);
+    }
+    const meta = Array.isArray(spec) && spec.length > 1 && spec[1] !== null && typeof spec[1] === 'object' ? spec[1] : {};
+    return !WIDGET_META_KEYS.some((key) => key in meta);
+  };
+
   // 一个输入值是不是连线：数组一律按连线校验（目标节点存在、输出槽位在范围内）。
   // 自动增长组的槽位（images.image_1 …）走的也是这条路 —— 以前那两处 continue 把
   // 连线检查整段跳过了，槽位指向不存在的节点时只有 ComfyUI 提交后才会 400，
@@ -439,9 +463,17 @@ export function validateWorkflow(workflow, nodes) {
           for (const key of slots) checkLink(id, key, inputs[key], undefined);
           continue;
         }
-        if (!Object.hasOwn(inputs, name)) errors.push(`节点 ${id}(${cls}) 缺少必填输入 ${name}`);
-        else if (isWidgetSpec(spec) === false && !Array.isArray(inputs[name])) {
-          warnings.push(`节点 ${id}(${cls}) 的 ${name} 需要连线，当前是字面值`);
+        // 必填不是「键存在」就算过：连线型输入给了字面值（"1" / 1）、或者链接元组形状不对
+        // （["1",0,0]），ComfyUI 提交时都会 400，以前这里零报错（D-07）。
+        if (!Object.hasOwn(inputs, name)) {
+          errors.push(`节点 ${id}(${cls}) 缺少必填输入 ${name}`);
+        } else if (needsLink(spec)) {
+          const value = inputs[name];
+          if (!isLinkTuple(value)) {
+            errors.push(Array.isArray(value)
+              ? `节点 ${id}(${cls}) 的 ${name} 链接格式不对：应为 [节点id, 输出槽位] 两元素，当前是 ${JSON.stringify(value)}`
+              : `节点 ${id}(${cls}) 的 ${name} 需要连线，当前是字面值 ${JSON.stringify(value)}`);
+          }
         }
       }
       for (const [name, value] of Object.entries(inputs)) {
@@ -513,7 +545,13 @@ export function validateWorkflow(workflow, nodes) {
  */
 export function convertUiWorkflow(raw, nodes) {
   const list = Array.isArray(raw?.nodes) ? raw.nodes : [];
-  if (list.length === 0) throw new ComfyError('UI 格式里没有 nodes，无法转换');
+  if (list.length === 0) {
+    // 「没给 nodes 字段」和「给了但是空图」是两种输入，文案不能都推给「UI 格式」。
+    if (raw?.nodes === undefined || raw?.nodes === null) {
+      throw new ComfyError('没有 nodes：这不是 LiteGraph UI 格式的导出（UI 格式应为 {nodes, links}）；API 格式请用 workflow 参数直接给');
+    }
+    throw new ComfyError('工作流里没有节点：nodes 是空数组，画布上没有任何节点（先在 ComfyUI 里搭一张图，或换一份导出）');
+  }
   const linkTable = new Map();
   for (const link of Array.isArray(raw.links) ? raw.links : []) {
     if (Array.isArray(link) && link.length >= 5) linkTable.set(link[0], { origin: String(link[1]), originSlot: Number(link[2]) });

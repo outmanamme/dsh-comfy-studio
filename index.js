@@ -2246,17 +2246,27 @@ function toolSet() {
         let raw = args.workflow;
         if (!raw && args.spec) raw = specToWorkflow(args.spec);
         if (!raw) throw new ComfyError('需要 workflow 或 spec');
-        const { workflow, report } = await prepareWorkflow({ workflow: raw, validateOnly: true }, client);
-        // ComfyUI 离线时拿不到节点库，必填/类型检查全被跳过：这时只能说「未校验」，不能说「校验通过」。
-        const verified = client !== undefined;
+        // validate:false = 跳过「对照在线节点库」的必填/类型比对；结构校验（链接元组形状、
+        // 悬空链接、环形依赖）始终跑。以前这个参数完全没接进链路，true/false/缺省返回逐字节
+        // 相同、verified 恒 true（D-09）。
+        const wantValidate = args.validate !== false;
+        const { workflow, report } = await prepareWorkflow(
+          { workflow: raw, validateOnly: true, skipValidation: !wantValidate },
+          client,
+        );
+        // 只有「在线且没关校验」才算 verified；否则只能说未对照节点库校验，不能说校验通过。
+        const verified = client !== undefined && wantValidate;
+        const why = !wantValidate
+          ? '已按 validate:false 跳过在线节点库比对，只做了结构校验（链接元组 / 悬空链接 / 环形依赖）'
+          : '未对照节点库校验必填与类型；如需强校验请先 comfy_status 确认在线';
         return {
           status: !verified ? 'unverified' : report.ok ? 'valid' : 'invalid',
           verified,
           workflow,
           errors: report.errors,
-          warnings: verified ? report.warnings : [...report.warnings, 'ComfyUI 离线，未对照节点库校验必填与类型；如需强校验请先 comfy_status 确认在线。'],
+          warnings: verified ? report.warnings : [...report.warnings, why + '。'],
           message: !verified
-            ? `已规范化 ${Object.keys(workflow).length} 个节点（离线，未校验）`
+            ? `已规范化 ${Object.keys(workflow).length} 个节点（未对照节点库校验）`
             : report.ok ? `校验通过，${Object.keys(workflow).length} 个节点` : `校验失败：${report.errors.slice(0, 6).join('；')}`,
         };
       },
