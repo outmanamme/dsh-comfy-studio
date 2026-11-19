@@ -1105,43 +1105,60 @@ export function listWorkflows() {
   return items;
 }
 
-/** 按 id 取节点图：template / library / recipe-base 三种来源，未指定时依次尝试。 */
+/**
+ * 按 id 取节点图时的来源尝试顺序。
+ * source 只是「先查哪一路」的**提示**，不排除其他来源：以前用互斥的 if (kind === 'x')
+ * 分支，传 "all" 时两个分支都不进入，直接 404（D-08）。三种来源始终都在序列里。
+ */
+export function resolveReadOrder(source) {
+  const kind = typeof source === 'string' ? source.trim() : '';
+  if (kind === 'template') return ['template', 'library', 'recipe-base'];
+  if (kind === 'library') return ['library', 'template', 'recipe-base'];
+  if (kind === 'recipe-base') return ['recipe-base', 'template', 'library'];
+  // 'all' / 空 / 未知值一律按默认顺序，不报错也不缩小范围。
+  return ['template', 'library', 'recipe-base'];
+}
+
+/** 按 id 取节点图：按 resolveReadOrder 的顺序依次尝试 template / library / recipe-base。 */
 export function readWorkflow(id, source) {
   const wanted = String(id === undefined || id === null ? '' : id).trim();
   if (wanted === '') throw new ComfyError('需要工作流 id', 400);
-  const kind = typeof source === 'string' ? source : '';
-  if (kind === 'template' || kind === '') {
-    const match = templateFiles().find((item) => item.id === wanted || item.file === wanted);
-    if (match) {
-      return {
-        id: match.id, name: match.name, source: 'template', origin: match.origin,
-        workflow: JSON.parse(readFileSync(join(match.dir, match.file), 'utf8')),
-      };
+  for (const kind of resolveReadOrder(source)) {
+    if (kind === 'template') {
+      const match = templateFiles().find((item) => item.id === wanted || item.file === wanted);
+      if (match) {
+        return {
+          id: match.id, name: match.name, source: 'template', origin: match.origin,
+          workflow: JSON.parse(readFileSync(join(match.dir, match.file), 'utf8')),
+        };
+      }
+      continue;
     }
-    if (kind === 'template') throw new ComfyError(`找不到模板 ${wanted}`, 404);
-  }
-  if (kind === 'library' || kind === '') {
-    try {
-      const entry = readLibrary(wanted);
-      return { id: entry.id, name: entry.name, source: 'library', origin: 'library', workflow: entry.workflow ?? {} };
-    } catch (error) {
-      if (kind === 'library') throw error;
+    if (kind === 'library') {
+      try {
+        const entry = readLibrary(wanted);
+        return { id: entry.id, name: entry.name, source: 'library', origin: 'library', workflow: entry.workflow ?? {} };
+      } catch {
+        // 这一路没有就继续下一条，不因为「先查 library」就只查 library。
+      }
+      continue;
     }
+    const group = groupRecipes(loadRecipes({ slim: true }))
+      .find((item) => item.id === wanted || item.signature === wanted);
+    if (!group) continue;
+    const first = group.recipes[0];
+    if (!first) throw new ComfyError(`工作流 ${wanted} 没有可读取的配方`, 404);
+    const recipe = readRecipe(first.id);
+    return {
+      id: group.id,
+      name: baseWorkflowName(group.recipes, group.nodeCount),
+      source: 'recipe-base',
+      origin: 'recipes',
+      workflow: recipe.workflow ?? {},
+      recipeCount: group.recipes.length,
+    };
   }
-  const group = groupRecipes(loadRecipes({ slim: true }))
-    .find((item) => item.id === wanted || item.signature === wanted);
-  if (!group) throw new ComfyError(`找不到工作流 ${wanted}`, 404);
-  const first = group.recipes[0];
-  if (!first) throw new ComfyError(`工作流 ${wanted} 没有可读取的配方`, 404);
-  const recipe = readRecipe(first.id);
-  return {
-    id: group.id,
-    name: baseWorkflowName(group.recipes, group.nodeCount),
-    source: 'recipe-base',
-    origin: 'recipes',
-    workflow: recipe.workflow ?? {},
-    recipeCount: group.recipes.length,
-  };
+  throw new ComfyError(`找不到工作流 ${wanted}`, 404);
 }
 
 function handleWorkflows(req, res) {
