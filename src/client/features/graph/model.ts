@@ -10,6 +10,7 @@
  */
 import { DEF_W } from '../../shared/constants.ts';
 import { isWidget } from '../../shared/format.ts';
+import { isLinkRef } from '../json-tree/model.ts';
 
 /** __ui 在旧代码里是「有就有、值随便」的松散对象，保留这个松散度。 */
 export interface UILike {
@@ -121,6 +122,27 @@ export function layout(workflow: Workflow): Workflow {
  * 这份值能不能当作「图」载入：null / 非对象 / 数组 / 没有键一律算没有图。
  * 放在 normalize 之前判断，因为 normalize({}) 会抛「无法识别的格式」。
  */
+/**
+ * 工作流只存「节点形态」：连线（[id, slot]）保留，其余标量参数一律剥掉。
+ * 参数属于配方（= 这张工作流 + 填进去的模型/参数），不写进工作流文件。
+ * 这正是「工作流」与「配方」的分界：前者只有形状，后者带值。
+ */
+export function stripWorkflowParams(workflow: unknown): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (workflow === null || typeof workflow !== 'object' || Array.isArray(workflow)) return out;
+  for (const [id, node] of Object.entries(workflow as Record<string, any>)) {
+    if (node === null || typeof node !== 'object') continue;
+    const inputs: Record<string, any> = {};
+    const source = node.inputs !== null && typeof node.inputs === 'object' ? node.inputs : {};
+    for (const [key, value] of Object.entries(source)) {
+      // 只有 [节点 id, 输出槽] 这种连线算「形态」；普通数组/对象参数属于配方。
+      if (isLinkRef(value)) inputs[key] = value;
+    }
+    out[id] = {...node, inputs};
+  }
+  return out;
+}
+
 export function isEmptyGraph(value: unknown): boolean {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return true;
   return Object.keys(value as Record<string, unknown>).length === 0;

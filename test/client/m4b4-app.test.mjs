@@ -74,7 +74,7 @@ const NEW_HOOKS = hookCallsOf(PAGE_SOURCE, 'ts', 'Page');
  * M4 之后新增的 hook：只允许这三处白名单按序插入，其余顺序仍必须与旧实现逐项相同。
  * 三个 useState 对应 jsonText 浮层编辑器 / 图库选图浮层 / 上传目标字段。
  */
-const NEW_HOOK_INSERTIONS = ['useState', 'useState', 'useState'];
+const NEW_HOOK_INSERTIONS = ['useState', 'useState', 'useState', 'useState'];
 
 /** 从左到右对齐：允许在白名单里的 hook 处跳过新实现多出来的项。 */
 function alignHooks(oldNames, newNames, insertions) {
@@ -159,7 +159,9 @@ test('R2 · 25 个 useRef 仍在 Page 体内，且 key ref 的读写点没被搬
   // wfRef +1 来自 validate() 的空画布守卫（读当前工作流判空），是 D2 修复的必要读取。
   // wfRef +1：D1 的空图守卫要读当前画布；
 // nodesRef +1：载入外部图后按节点真实尺寸适配视野（fitViewToGraph）。
-const allowedExtra = {wfRef: 1, nodesRef: 1};
+// wfRef +7：D1 空图守卫 1 处；保存浮层与「存为工作流 / 存为配方」共 6 处（读当前画布做剥离与提交）。
+// nodesRef +1：载入外部图后按节点真实尺寸适配视野（fitViewToGraph）。
+const allowedExtra = {wfRef: 6, nodesRef: 1, nameRef: 2, libIdRef: 1};
   for (const name of bridges) {
     const oldCount = refUseCount(LEGACY_SOURCE, 'js', name);
     const newCount = refUseCount(PAGE_SOURCE, 'ts', name);

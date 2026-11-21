@@ -44,6 +44,7 @@ import {
 import { isWidget } from '../shared/format.ts';
 import { clampBottomHeight, clampSidebarWidth, readFlag, readSize, writeFlag, writeSize } from '../shared/persist.ts';
 import { TYPE_COLOR } from '../features/graph/constants.ts';
+import { stripWorkflowParams } from '../features/graph/model.ts';
 import { JsonTextTree } from '../features/json-tree/JsonTextTree.ts';
 import { hitsInBox, measure, portPoint } from '../features/graph/geometry.ts';
 import { isEmptyGraph, layout, linkPath, nextId, normalize, normalizeGraphSafe } from '../features/graph/model.ts';
@@ -261,6 +262,8 @@ export function Page() {
   const [galleryView, setGalleryView] = useState(null);
   // jsonText 输入的浮层编辑器（regions_data / caption_json 这类）：节点卡片里只留摘要。
   const [jsonEdit, setJsonEdit] = useState(null);
+  // 保存浮层：「存为工作流（只存形态）」还是「存为配方（形态 + 当前参数）」。
+  const [saveDialog, setSaveDialog] = useState(null);
   // image 类输入的两个入口：图库选择浮层 / 本机上传目标字段。
   const [imagePick, setImagePick] = useState(null);
   const [uploadTarget, setUploadTarget] = useState(null);
@@ -1693,21 +1696,80 @@ export function Page() {
     }
   }
 
-  async function save() {
+  /**
+   * 「存库」不再直接把整张画布写进工作流库（那样工作流里会塞满参数）。
+   * 打开浮层让人选：存为工作流（只存节点形态）还是存为配方（形态 + 当前参数）。
+   */
+  function save() {
     if (Object.keys(wfRef.current).length === 0) { notify('画布是空的', 'err'); return; }
-    // 用 ref 读名字与 id：键盘处理器只注册一次，闭包里的 name/libId 会停在首次渲染的旧值。
-    const currentName = nameRef.current || '未命名工作流';
-    const currentId = libIdRef.current;
+    setSaveDialog({name: nameRef.current || '未命名', busy: false});
+  }
+
+  /** 存为工作流：只写节点与连线，参数不落盘（参数请在配方里填）。 */
+  async function saveAsWorkflow(name?: any) {
+    if (Object.keys(wfRef.current).length === 0) { notify('画布是空的', 'err'); return null; }
+    const label = String(name || nameRef.current || '未命名工作流').trim() || '未命名工作流';
     setBusy('保存中…');
     try {
-      const data = await api('POST', 'library', {id: currentId, name: currentName, workflow: wfRef.current});
+      const data: any = await api('POST', 'library', {
+        id: libIdRef.current, name: label, workflow: stripWorkflowParams(wfRef.current),
+      });
       setLibId(data.id);
-      notify('已保存到工作流库：' + data.name);
+      setName(label);
       loadLibrary();
       setTab('library');
+      notify('已存为工作流「' + (data.name || label) + '」：只含节点形态，参数请存成配方');
+      return data;
     } catch (error: any) {
-      notify('保存失败：' + error.message, 'err');
+      notify('保存工作流失败：' + error.message, 'err');
+      return null;
     } finally { setBusy(''); }
+  }
+
+  /** 存为配方：绑定到工作流，并把当前画布的参数一起记下来。没有工作流就先存一份形态。 */
+  async function saveAsRecipe(name?: any) {
+    if (Object.keys(wfRef.current).length === 0) { notify('画布是空的', 'err'); return null; }
+    const label = String(name || nameRef.current || '未命名配方').trim() || '未命名配方';
+    setBusy('保存中…');
+    try {
+      let workflowId = libIdRef.current;
+      if (!workflowId) {
+        const saved: any = await api('POST', 'library', {
+          name: label + ' · 工作流', workflow: stripWorkflowParams(wfRef.current),
+        });
+        workflowId = saved && saved.id;
+        if (workflowId) setLibId(workflowId);
+      }
+      const data: any = await api('POST', 'recipe/save', {
+        kind: 'image', name: label, label, workflow: wfRef.current, workflowId,
+      });
+      loadLibrary();
+      setTab('library');
+      notify('已存为配方「' + label + '」'
+        + (workflowId ? '：绑定工作流 ' + String(workflowId).slice(0, 10) : '') + '，当前参数已记录');
+      return data;
+    } catch (error: any) {
+      notify('保存配方失败：' + error.message, 'err');
+      return null;
+    } finally { setBusy(''); }
+  }
+
+  /** 删一份配方：只动这份配方，工作流本体与已生成的媒体都不受影响。 */
+  async function removeRecipe(item?: any) {
+    const id = String((item && item.id) || '');
+    if (id === '') return;
+    const label = String((item && (item.label || item.name)) || id);
+    const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm('删除配方「' + label + '」？\n工作流本体与已生成的图片/视频不受影响。')
+      : true;
+    if (!proceed) return;
+    try {
+      await api('POST', 'recipe/delete', {id});
+      notify('已删除配方「' + label + '」');
+      loadLibrary();
+    } catch (error: any) {
+      notify('删除配方失败：' + error.message, 'err');
+    }
   }
   saveRef.current = save;
 
@@ -2846,6 +2908,17 @@ export function Page() {
     openRecipeOnCanvas(id);
   }
 
+  /** 库视图里的一行配方：点行 = 载入画布；右侧「删」只删这份配方，工作流本体保留。 */
+  function recipeRowItem(item: any) {
+    return h('div', {className: 'cfs-item cfs-wchild',
+      key: 'r' + item.id, title: item.id, onClick: () => jumpRecipe(item)},
+      h('span', {}, item.label || item.name || item.id),
+      h('i', {}, recipeOutputLabel(item)),
+      h('button', {className: 'cfs-btn cfs-danger', style: {padding: '0 5px', marginLeft: 4},
+        title: '删除这份配方（工作流本体保留）',
+        onClick: (event: any) => { event.stopPropagation(); void removeRecipe(item); }}, '删'));
+  }
+
   /* ------------------------- 队列 tab ------------------------- */
 
   // promptId -> 记录：队列条目拿得到「这是哪个配方提交的」，不用再猜。
@@ -3191,12 +3264,7 @@ export function Page() {
                   h('button', {className: 'cfs-btn', style: {padding: '1px 6px'},
                     title: '把这张节点图载入画布，参数手填',
                     onClick: () => openWorkflowNode(node)}, '打开画布')),
-                open
-                  ? kids.map((item: any) => h('div', {className: 'cfs-item cfs-wchild',
-                    key: 'r' + item.id, title: item.id, onClick: () => jumpRecipe(item)},
-                    h('span', {}, item.label || item.name || item.id),
-                    h('i', {}, recipeOutputLabel(item))))
-                  : null);
+                open ? kids.map(recipeRowItem) : null);
             })),
         ] : null,
         tab === 'gallery' ? galleryNodes : null)
@@ -3213,6 +3281,45 @@ export function Page() {
         ? h('video', {className: 'cfs-pvid', src: preview.url, controls: true, autoPlay: true})
         : h('img', {src: preview.url, alt: String(preview.filename || '')}))
       : null,
+
+    // 保存浮层：工作流只存形态，配方才带参数 —— 这个区别必须在按下按钮前说清。
+    ...(saveDialog === null ? [] : [h('div', {
+      key: 'savedlg', className: 'cfs-overlay cfs-jmask', role: 'dialog', 'aria-modal': 'true',
+      'aria-label': '存到库',
+      onClick: (event: any) => { if (event.target === event.currentTarget && saveDialog.busy !== true) setSaveDialog(null); },
+    },
+      h('div', {className: 'cfs-jeditor cfs-savedlg'},
+        h('div', {className: 'cfs-jeditor-head'},
+          h('b', {}, '存到库'),
+          h('span', {className: 'cfs-tag'}, Object.keys(wfRef.current).length + ' 节点'),
+          h('span', {className: 'cfs-sp'}),
+          h('button', {className: 'cfs-btn', disabled: saveDialog.busy === true,
+            onClick: () => setSaveDialog(null)}, '取消')),
+        h('div', {className: 'cfs-jeditor-body cfs-savebody'},
+          h('div', {className: 'cfs-field'},
+            h('div', {className: 'cfs-label'}, h('b', {}, '名称')),
+            h('input', {className: 'cfs-bignum', value: saveDialog.name, autoFocus: true,
+              onChange: (event: any) => setSaveDialog((prev: any) => (prev === null ? prev : {...prev, name: event.target.value}))})),
+          h('div', {className: 'cfs-savehint'},
+            h('div', {}, h('b', {}, '工作流'), '：只有节点形态 —— 连线保留，参数不落盘。'),
+            h('div', {}, h('b', {}, '配方'), '：这份工作流 + 当前填的模型/参数，挂在工作流下面。')),
+          h('div', {className: 'cfs-saverow'},
+            h('button', {className: 'cfs-btn p', disabled: saveDialog.busy === true,
+              title: '只写节点与连线，参数不写进文件',
+              onClick: async () => {
+                setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: true}));
+                const saved = await saveAsWorkflow(saveDialog.name);
+                if (saved === null) setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: false}));
+                else setSaveDialog(null);
+              }}, '存为工作流'),
+            h('button', {className: 'cfs-btn p', disabled: saveDialog.busy === true,
+              title: '绑定工作流，并记录当前画布上的参数',
+              onClick: async () => {
+                setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: true}));
+                const saved = await saveAsRecipe(saveDialog.name);
+                if (saved === null) setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: false}));
+                else setSaveDialog(null);
+              }}, '存为配方')))))]),
 
     // jsonText 浮层编辑器：节点卡片只留摘要，真正改结构在这里（宽度够、行不挤）。
     ...(jsonEdit === null ? [] : [h('div', {

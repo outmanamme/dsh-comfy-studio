@@ -26,3 +26,11 @@
   border-radius:var(--cfs-r);overflow:hidden;cursor:pointer;aspect-ratio:1;line-height:0}
 .cfs-ipick-cell img{width:100%;height:100%;object-fit:cover;display:block}
 .cfs-ipick-cell:hover{border-color:var(--cfs-accent-strong)}
+
+/* 保存浮层：工作流 vs 配方的区别要在按下按钮前说清，排版必须能读。 */
+.cfs-savedlg{width:min(560px,92vw)}
+.cfs-savebody{gap:8px}
+.cfs-savehint{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);line-height:1.65;
+  background:rgba(127,127,127,.08);border-radius:var(--cfs-r);padding:7px 9px}
+.cfs-savehint b{color:var(--cfs-text)}
+.cfs-saverow{display:flex;gap:8px;margin-top:2px;padding-top:8px;border-top:1px solid var(--cfs-border)}
