@@ -4153,9 +4153,16 @@ export function apply(ctx) {
     // 但它**晚于** webServer 就绪：启动瞬间 owner.get('connection') 是 undefined（cordis 的
     // get 默认 strict，提供者 fiber 未 active 时返回 undefined），一站到底就会永久落到
     // webServer exact 回退分支。所以给一个短窗口重探：探到 fetch 注册表就优先用它，超时才回退。
+    // 默认 0 = 不等：实测在这个宿主上，晚 3 秒再注册的 fetch 路由**不会被 /api 前缀采纳**
+    // （probe 走 webServer 正常 200，但所有 /api/comfy-studio/* 落到宿主的 shared handler，
+    // 连不存在的 /api/__nope__ 都是同一个纯文本 401）。也就是说「等 connection 就绪」这条路
+    // 在这个宿主上代价是全站 401，比它要解决的问题严重得多。
+    //
+    // 所以默认回到「探测一次就定型」，POST /queue 那类缺失由回退分支按 path 合并解决（见下方）。
+    // 留这个环境变量是为了让 host 修好晚注册之后能一行打开重探，不必再改代码。
     const probeBudgetMs = Number.isFinite(Number(process.env.CFS_CONNECTION_PROBE_MS)) && Number(process.env.CFS_CONNECTION_PROBE_MS) >= 0
       ? Number(process.env.CFS_CONNECTION_PROBE_MS)
-      : 3000;
+      : 0;
     const probeStepMs = 50;
     let settled = false;
     let timer;
