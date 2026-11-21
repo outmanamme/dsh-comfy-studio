@@ -45,7 +45,7 @@ import { isWidget } from '../shared/format.ts';
 import { clampBottomHeight, clampSidebarWidth, readFlag, readSize, writeFlag, writeSize } from '../shared/persist.ts';
 import { TYPE_COLOR } from '../features/graph/constants.ts';
 import { JsonTextTree } from '../features/json-tree/JsonTextTree.ts';
-import { hitsInBox, portPoint } from '../features/graph/geometry.ts';
+import { hitsInBox, measure, portPoint } from '../features/graph/geometry.ts';
 import { isEmptyGraph, layout, linkPath, nextId, normalize, normalizeGraphSafe } from '../features/graph/model.ts';
 import { canvasShortcutAllowed } from '../features/graph/drag.ts';
 import { Inspector, dependsOn } from '../features/graph/Inspector.ts';
@@ -1771,6 +1771,40 @@ export function Page() {
    * 画布是唯一入口：任何来源（模板/库/配方/运行记录）都走这里。
    * runInfo = {promptId, record}：带上它，节点才会显示运行高亮与产物。
    */
+  /**
+   * 把视野适配到这张图的全部节点。
+   * 载入别人的图（运行记录 / 配方 / 模板 / 导入）时必须做这一步：否则沿用上一次的平移与缩放，
+   * 节点落在视野外，表现就是「点了记录，画布上什么都没有」。
+   */
+  function fitViewToGraph(graph?: any) {
+    const rect = canvasRef.current ? canvasRef.current.getBoundingClientRect() : null;
+    if (!rect || rect.width < 80 || rect.height < 80) return;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [, node] of entriesOf(graph)) {
+      const ui = node.__ui || {};
+      const size = measure(node, nodesRef.current[node.class_type]);
+      const x = Number.isFinite(ui.x) ? ui.x : 0;
+      const y = Number.isFinite(ui.y) ? ui.y : 0;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x + size.width);
+      maxY = Math.max(maxY, y + size.height);
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX) || maxX <= minX || maxY <= minY) return;
+    const pad = 48;
+    const k = Math.max(0.2, Math.min(1, Math.min(
+      (rect.width - pad * 2) / (maxX - minX),
+      (rect.height - pad * 2) / (maxY - minY))));
+    setView({
+      k,
+      x: rect.width / 2 - ((minX + maxX) / 2) * k,
+      y: rect.height / 2 - ((minY + maxY) / 2) * k,
+    });
+  }
+
   function openWorkflowOnCanvas(workflow?: any, label?: any, runInfo?: any) {
     const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : null;
     // 形状守卫挡不住「非空但不是图」（{foo:1} 这类），normalize 会抛错并冒到 click handler；
@@ -1784,6 +1818,8 @@ export function Page() {
     setLibId(undefined);
     setCanvasRun(runInfo || null);
     setMode('graph');
+    // 先让节点进渲染，再按新图适配视野（rect 此时是画布真实尺寸）。
+    requestAnimationFrame(() => fitViewToGraph(wf));
     return true;
   }
 
