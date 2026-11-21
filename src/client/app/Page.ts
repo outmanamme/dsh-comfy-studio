@@ -663,6 +663,40 @@ export function Page() {
     applyRecipeParams(meta.recipe, meta.params);
   }
 
+  /**
+   * 「复用工作流」：图库产物 → 它关联的运行记录 → 节点图 → 画布。
+   * 记录在且 workflow 非空就直接载入（这是最短的一条链路）；
+   * 记录缺失、被旧版本精简、或产物根本不是这次运行产出的，回退到反查（运行记录 → PNG 内嵌 prompt → 侧车）。
+   */
+  async function reuseGalleryWorkflow(item?: any) {
+    const taskId = String((item && item.taskId) || '').trim();
+    if (taskId === '') {
+      notify('这条产物没有关联的运行记录，无法复用工作流', 'err');
+      return;
+    }
+    try {
+      const record = await api('GET', 'run?id=' + encodeURIComponent(taskId));
+      const workflow = record && record.workflow;
+      if (workflow !== null && typeof workflow === 'object' && Object.keys(workflow).length > 0) {
+        const ok = openWorkflowOnCanvas(workflow, '复用 ' + taskId.slice(0, 8), {promptId: taskId, record});
+        if (ok) {
+          closeGalleryView();
+          setShowBottom(false);
+          notify('已把运行记录 ' + taskId.slice(0, 8) + ' 的节点图载入画布');
+          return;
+        }
+        notify('运行记录里的节点图没有可用节点，改用反查', 'err');
+      } else {
+        notify('运行记录 ' + taskId.slice(0, 8) + ' 没有节点图（可能被旧版本精简），改用反查');
+      }
+    } catch (error: any) {
+      notify('没有关联的运行记录（' + String((error && error.message) || error) + '），改用反查');
+    }
+    await recoverGalleryItem(item);
+    // 反查成功或失败都把预览收掉：点「复用工作流」的人下一步要看的是画布，不是这张图。
+    closeGalleryView();
+  }
+
   /** 打开大图/播放器预览：底部详情与预览浮层共享同一个选中态，两处永远一致。 */
   /**
    * 删除 = 乐观移除 + 5 秒撤销窗口，不再先弹 window.confirm：
@@ -864,10 +898,15 @@ export function Page() {
     galleryAnchorRef.current = '';
   }
 
-  /** 进入选择模式并全选本页：工具条上的「全选」就是唯一入口。 */
-  function enterGallerySelect() {
+  /**
+   * 进入选择模式：工具条上的「选择」就是唯一入口。
+   * 默认一条都不勾（以前进来就全选，误点批量删除的代价太大）；
+   * 要全选走选择模式内的「全选本页」。
+   */
+  function enterGallerySelect(selectAll: boolean = false) {
     setGallerySelectMode(true);
-    checkAllVisible();
+    if (selectAll) checkAllVisible();
+    else clearGalleryChecks();
   }
 
   /** 退出选择模式：清空勾选，格子回到「点击预览」。 */
@@ -2278,8 +2317,8 @@ export function Page() {
         gallerySelectMode
           ? null
           : h('button', {key: 'gsel', type: 'button', className: 'cfs-btn',
-            title: '进入选择模式并全选本页（' + galleryVisible.length + ' 项）',
-            onClick: enterGallerySelect}, '全选'),
+            title: '进入选择模式（本页 ' + galleryVisible.length + ' 项，进来后默认不勾选）',
+            onClick: () => enterGallerySelect(false)}, '选择'),
         h('span', {key: 'gsp', className: 'cfs-sp'}),
         h('span', {key: 'gcount', className: 'cfs-tag'},
           (galleryFiltered ? '匹配 ' + galleryTotal + ' / ' : '共 ') + galleryTotalAll + ' 项'
@@ -2943,6 +2982,8 @@ export function Page() {
             setShowBottom(true);
             if (id === 'jobs') loadRuns();
             if (id === 'library') loadLibrary();
+            // 图库每次进来都重扫一次：新产物落在 outputs 里时，没有 fresh 会一直看旧缓存。
+            if (id === 'gallery') void loadGallery({fresh: true});
           },
           onToggle: () => setShowBottom(!showBottom),
         }),
@@ -3061,6 +3102,9 @@ export function Page() {
           h('b', {}, (galleryView.meta && typeof galleryView.meta.recipe === 'string' && galleryView.meta.recipe !== '')
             ? galleryView.meta.recipe
             : (galleryView.source === 'canvas' ? '画布产物' : '未记录配方')),
+          // 图库条目与运行记录的关联直接摆在头上：没有它，用户不知道"复用工作流"复用的是哪一次。
+          h('span', {className: 'cfs-tag', title: '关联的运行记录 promptId：' + String(galleryView.taskId || '')},
+            '运行 ' + (String(galleryView.taskId || '').slice(0, 8) || '未知')),
           h('span', {}, galleryView.kind === 'video' ? '视频' : '图像'),
           h('span', {}, String(galleryView.mtime || '').slice(0, 19).replace('T', ' ')),
           typeof galleryView.size === 'number' && galleryView.size > 0
@@ -3077,6 +3121,9 @@ export function Page() {
           h('a', {className: 'cfs-btn', href: galleryView.url, target: '_blank', rel: 'noreferrer'}, '打开原文件'),
           h('button', {className: 'cfs-btn cfs-danger', title: '删除这条产物（Delete 键同效，5 秒内可撤销）',
             onClick: () => removeGalleryItem(galleryView)}, '删除'),
+          h('button', {className: 'cfs-btn p',
+            title: '把这条产物对应运行记录的节点图直接载入画布（找不到记录会自动反查）',
+            onClick: () => { void reuseGalleryWorkflow(galleryView); }}, '复用工作流'),
           h('button', {className: 'cfs-btn',
             disabled: !(galleryView.meta && typeof galleryView.meta.recipe === 'string' && galleryView.meta.recipe !== ''),
             title: '按侧车里的参数回填到节点，再载入画布',
