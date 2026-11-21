@@ -2954,8 +2954,15 @@ function registerProbe(owner) {
 }
 
 /**
- * 优先把 25 条路由挂到 connection.fetch（DSH 唯一能绕开 /api prefix 鉴权的出口），
- * 宿主没有 connection 服务时退回原来的 webServer exact 注册。
+ * 优先把路由挂到 connection.fetch；拿不到 connection 服务时退回 webServer exact 注册。
+ *
+ * 两条 transport 的鉴权闸门**方向是相反的**（2026-11-21 查证 dsh-client-connection）：
+ * - fetch 路由挂在 /api 前缀下，请求先过 connection.admit()，要 host 认证 cookie
+ *   （浏览器由 ?token= 打开页面时自动带上）。没有 cookie 一律 401，压根到不了插件 handler，
+ *   所以它只适合面板这种同源带 cookie 的场景。
+ * - webServer exact 表优先于 /api 前缀匹配，命中后全程不经过 host 鉴权，
+ *   鉴权交给插件自己的 x-cfs-ticket —— 脚本与外部调用方走的是这条。
+ * 早期注释把 fetch 写成「唯一能绕开 /api prefix 鉴权的出口」，方向正好相反。
  * @param owner - 注入了 webServer 的上下文。
  * @param connection - 可选的 connection 服务；缺省时读 owner。
  */
@@ -4153,13 +4160,15 @@ export function apply(ctx) {
     // 但它**晚于** webServer 就绪：启动瞬间 owner.get('connection') 是 undefined（cordis 的
     // get 默认 strict，提供者 fiber 未 active 时返回 undefined），一站到底就会永久落到
     // webServer exact 回退分支。所以给一个短窗口重探：探到 fetch 注册表就优先用它，超时才回退。
-    // 默认 0 = 不等：实测在这个宿主上，晚 3 秒再注册的 fetch 路由**不会被 /api 前缀采纳**
-    // （probe 走 webServer 正常 200，但所有 /api/comfy-studio/* 落到宿主的 shared handler，
-    // 连不存在的 /api/__nope__ 都是同一个纯文本 401）。也就是说「等 connection 就绪」这条路
-    // 在这个宿主上代价是全站 401，比它要解决的问题严重得多。
+    // 默认 0 = 探测一次就定型。
     //
-    // 所以默认回到「探测一次就定型」，POST /queue 那类缺失由回退分支按 path 合并解决（见下方）。
-    // 留这个环境变量是为了让 host 修好晚注册之后能一行打开重探，不必再改代码。
+    // 不是「晚注册不被采纳」——fetchRoutes 是活 Map，晚注册同样生效（已查证）。真正的原因是：
+    // 切到 fetch 分支后请求先过宿主的 connection.admit()，没有 host 认证 cookie 一律 401。
+    // 面板同源带 cookie 没问题，但脚本/工具只带 x-cfs-ticket，一升级就全站 401。
+    // 回退分支（webServer exact）优先于 /api 前缀匹配、不经过 host 鉴权，才是无 cookie 场景的可用路径，
+    // POST /queue 那类「同 path 两个方法」的问题由回退分支按 path 合并解决（见下方）。
+    //
+    // 环境变量留住：将来若所有调用方都自带 host cookie，一行就能打开重探。
     const probeBudgetMs = Number.isFinite(Number(process.env.CFS_CONNECTION_PROBE_MS)) && Number(process.env.CFS_CONNECTION_PROBE_MS) >= 0
       ? Number(process.env.CFS_CONNECTION_PROBE_MS)
       : 0;
