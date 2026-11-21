@@ -2960,8 +2960,11 @@ function registerHttp(owner, connection = owner.get('connection')) {
     return;
   }
   const server = owner.get('webServer');
-  for (const [method, suffix, handler] of ROUTES) {
-    const path = PREFIX + suffix;
+  // 回退分支同样按 path 合并：宿主 exact 表按 path 去重，同 path 注册第二条直接抛
+  // 「duplicate exact route」，GET 在 ROUTES 里排在 POST 前面时 POST 会被静默丢掉。
+  // 启动竞态拿不到 connection 服务时走的就是这里（07a 之前 POST /queue 恒 405 的根因）。
+  for (const [path, handlers] of groupRoutesByPath()) {
+    const suffix = path.slice(PREFIX.length);
     const guarded = !PUBLIC_SUFFIXES.has(suffix);
     registerRoute(
       owner,
@@ -2970,8 +2973,11 @@ function registerHttp(owner, connection = owner.get('connection')) {
           kind: 'exact',
           path,
           handler: async (req, res) => {
-            if ((req.method ?? 'GET').toUpperCase() !== method) {
-              sendJson(res, 405, { error: `只支持 ${method}` });
+            const method = (req.method ?? 'GET').toUpperCase();
+            const handler = handlers.get(method);
+            if (handler === undefined) {
+              // 文案与 fetch 分支的 toFetchDispatch 逐字同形：两种 transport 对调用方没有区别。
+              sendJson(res, 405, { error: '只支持 ' + [...handlers.keys()].join(' / ') });
               return;
             }
             const mode = authModeOf();
@@ -2993,7 +2999,7 @@ function registerHttp(owner, connection = owner.get('connection')) {
             }
           },
         }),
-      `comfy-studio route ${method} ${path}`,
+      `comfy-studio route ${path}`,
     );
   }
 }
