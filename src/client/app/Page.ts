@@ -45,7 +45,7 @@ import { isWidget } from '../shared/format.ts';
 import { clampBottomHeight, clampSidebarWidth, readFlag, readSize, writeFlag, writeSize } from '../shared/persist.ts';
 import { TYPE_COLOR } from '../features/graph/constants.ts';
 import { hitsInBox, portPoint } from '../features/graph/geometry.ts';
-import { isEmptyGraph, layout, linkPath, nextId, normalize } from '../features/graph/model.ts';
+import { isEmptyGraph, layout, linkPath, nextId, normalize, normalizeGraphSafe } from '../features/graph/model.ts';
 import { canvasShortcutAllowed } from '../features/graph/drag.ts';
 import { Inspector, dependsOn } from '../features/graph/Inspector.ts';
 import { GraphBar } from '../features/graph/GraphBar.ts';
@@ -1640,11 +1640,10 @@ export function Page() {
    */
   function openWorkflowOnCanvas(workflow?: any, label?: any, runInfo?: any) {
     const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : null;
-    // 空图必须在 normalize 之前拦下：normalize({}) 会抛「无法识别的格式」，
-    // 从运行记录点进来时异常会冒到 click handler，用户只看到控制台报错、画布不变。
-    if (graph === null || isEmptyGraph(graph)) return false;
-    const wf = normalize(graph, nodesRef.current);
-    if (Object.keys(wf).length === 0) return false;
+    // 形状守卫挡不住「非空但不是图」（{foo:1} 这类），normalize 会抛错并冒到 click handler；
+    // 所以异常边界一起收进 normalizeGraphSafe：载不进就返回 null，由调用方给可读提示。
+    const wf = normalizeGraphSafe(graph, nodesRef.current);
+    if (wf === null) return false;
     pushUndo();
     setWorkflow(wf);
     setSelected([]);

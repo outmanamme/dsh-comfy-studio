@@ -193,3 +193,20 @@ export function normalize(raw: any, nodes: Record<string, any>): Workflow {
   }
   return layout(workflow);
 }
+
+
+/**
+ * 把任意来源的 workflow 收成「能载入画布的图」，载不进就返回 null。
+ * normalize 的抛错不属于调用方能处理的失败（它是数据形状问题），
+ * 让它冒到 click handler 只会得到一条控制台异常；这里统一兜住，
+ * 由调用方走既有的「这条记录没有可用的节点图」提示分支。
+ */
+export function normalizeGraphSafe(raw: unknown, nodes: Record<string, any>): Workflow | null {
+  if (isEmptyGraph(raw)) return null;
+  try {
+    const wf = normalize(raw, nodes);
+    return Object.keys(wf).length === 0 ? null : wf;
+  } catch {
+    return null;
+  }
+}
