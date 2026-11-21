@@ -160,6 +160,33 @@ await check('submitTracked：waitSeconds=0 立即返回，但后台仍把产物�
   assert.ok(states.every((state) => state === 'ready'), '后台链应把槽位写成 ready，实际：' + JSON.stringify(states));
 });
 
+await check('submitTracked：wait_seconds 等不到时也转后台收集（长视频不丢产物）', async () => {
+  const stateDir = join(ROOT, 'bg-timeout');
+  mkdirSync(stateDir, { recursive: true });
+  let calls = 0;
+  const out = await submitTracked({
+    origin: 'tool',
+    source: 'canvas',
+    workflow: WORKFLOW,
+    promptId: 'bg-timeout-1',
+    waitSeconds: 30,
+  }, {
+    stateDir,
+    client: makeClient(),
+    // 第一次（主等待）超时，第二次（后台链）立刻完成
+    waitForPrompt: async () => {
+      calls += 1;
+      return calls === 1 ? { status: 'timeout' } : { status: 'done', files };
+    },
+  });
+  assert.equal(out.status, 'queued', '主等待超时仍返回 queued，prompt_id 不能丢');
+  assert.ok(out.done, '必须交出后台收集链');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const run = JSON.parse(readFileSync(join(stateDir, 'runs', 'bg-timeout-1.json'), 'utf8'));
+  const states = run.outputSlots.map((slot) => slot.state);
+  assert.ok(states.every((state) => state === 'ready'), '超时后后台链应继续收集，实际：' + JSON.stringify(states));
+});
+
 await check('submitTracked：submit 抛错时记录标 error 并保留原因', async () => {
   const client = {
     async submit() { throw new Error('队列满'); },

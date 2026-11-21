@@ -265,7 +265,12 @@ export async function submitTracked(input = {}, hooks = {}) {
   // 3) 等结果 + 逐槽落盘
   const result = await wait(client, id, { timeoutMs: waitSeconds * 1000 });
   if (result === undefined || result === null || result.status === 'timeout') {
-    return { promptId: id, requestId, status: 'queued', planned: planned.length, outputs: [], timeout: true };
+    // 等不到 ≠ 不收集：任务还在队列里跑。长视频（H3 一条 5-10 分钟）永远等不满 wait_seconds，
+    // 不转后台就必然丢产物——图库空、/output 404，只剩一个 prompt_id。
+    const done = planned.length === 0
+      ? Promise.resolve({ status: 'done', outputs: [] })
+      : backgroundCollect({ client, stateDir, promptId: id, wait, source, origin });
+    return { promptId: id, requestId, status: 'queued', planned: planned.length, outputs: [], timeout: true, done };
   }
   const collected = await collectAndFinalize({
     stateDir, client, promptId: id, files: result.files, source, origin,
