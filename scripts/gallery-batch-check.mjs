@@ -14,7 +14,7 @@ const ROOT = join(tmpdir(), 'dsh-gallery-batch-' + process.pid);
 rmSync(ROOT, { recursive: true, force: true });
 console.log('临时目录：' + ROOT);
 
-const { deleteGalleryItem, deleteGalleryItems } = await import('../gallery.js');
+const { deleteGalleryItem, deleteGalleryItems, normalizeDeleteItems } = await import('../gallery.js');
 
 let passed = 0;
 const failures = [];
@@ -107,6 +107,32 @@ check('超过上限整批拒绝：不静默截断、不部分执行', () => {
   assert.equal(r.deleted.length, 0, '超限应一条都不删');
   assert.equal(r.failed.length, 1, '失败项要能解释整批为什么没执行');
   assert.ok(r.failed[0].error.includes('一次最多删除'), r.failed[0].error);
+});
+
+check('files 里混入字符串元素：按 {file} 归一化，非对象进 rejected', () => {
+  const s1 = join(IMAGES, 'str-1.png');
+  writeFileSync(s1, 'x');
+  const norm = normalizeDeleteItems({ files: [s1, join(OUTSIDE, 'secret.png'), null] });
+  assert.equal(norm.items.length, 2, '字符串元素应被当成 {file}');
+  assert.equal(norm.items[0].file, s1);
+  assert.equal(norm.rejected.length, 1);
+  assert.match(norm.rejected[0].error, /缺少 file/);
+});
+
+check('files 超过 1000 条：归一化阶段就 400', () => {
+  assert.throws(
+    () => normalizeDeleteItems({ files: Array.from({ length: 1001 }, (_, i) => join(IMAGES, 'bulk-n' + i + '.png')) }),
+    (error) => error.status === 400,
+  );
+});
+
+check('字符串元素能真的删掉（归一化 → deleteGalleryItems 全程）', () => {
+  const s2 = join(IMAGES, 'str-2.png');
+  writeFileSync(s2, 'x');
+  const norm = normalizeDeleteItems({ files: [s2] });
+  const r = deleteGalleryItems({ items: norm.items, ...base });
+  assert.equal(r.deleted.length, 1);
+  assert.equal(existsSync(s2), false);
 });
 
 check('单删接口仍按原形状工作（回归）', () => {

@@ -5,6 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
+import { ComfyError } from './comfy.js';
 
 /** images 收三种位图，videos 收两种容器；其它扩展名一律不进图库。 */
 const MEDIA_EXTENSIONS = {
@@ -36,6 +37,47 @@ const CANVAS_MAX_ENTRIES = 4000;
 const CANVAS_MAX_DEPTH = 4;
 /** 侧车文件名不许含路径分隔符：传进来的 taskId 只能落在 metaDir 里。 */
 const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+/** 一次批量删除的上限：再多就分批，别让一个请求扫穿整块盘。 */
+const MAX_DELETE_ITEMS = 1000;
+
+/**
+ * 把批量删除的请求体归一化成 { items, rejected }。
+ *
+ * files 的元素允许两种形状：字符串（视为 {file}）与对象 {file, taskId}。
+ * 其它形状（null / 数字 / 空串）进 rejected 逐条报错——批量接口的价值就是
+ * 「合法的照删、非法的逐条解释」，不因为它们形状不对就整批 400。
+ * 但整体超限是例外：那是请求本身的错，直接 400。
+ */
+export function normalizeDeleteItems(body = {}) {
+  const raw = body !== null && typeof body === 'object' ? body : {};
+  const rejected = [];
+  let list;
+  if (Array.isArray(raw.files)) {
+    if (raw.files.length === 0) throw new ComfyError('files 是空数组：没有要删的产物', 400);
+    if (raw.files.length > MAX_DELETE_ITEMS) {
+      throw new ComfyError('一次最多删除 ' + MAX_DELETE_ITEMS + ' 条，收到 ' + raw.files.length + ' 条：请分批删', 400);
+    }
+    list = raw.files;
+  } else {
+    const single = typeof raw.file === 'string' ? raw.file.trim() : '';
+    if (single === '') throw new ComfyError('缺少 file（产物绝对路径）或 files（批量）', 400);
+    list = [{ file: single, taskId: typeof raw.taskId === 'string' ? raw.taskId : '' }];
+  }
+  const items = [];
+  for (const entry of list) {
+    if (typeof entry === 'string') {
+      const file = entry.trim();
+      if (file === '') rejected.push({ file: '', error: '缺少 file（产物绝对路径）' });
+      else items.push({ file, taskId: '' });
+      continue;
+    }
+    const object = entry !== null && typeof entry === 'object' ? entry : {};
+    const file = typeof object.file === 'string' ? object.file.trim() : '';
+    if (file === '') rejected.push({ file: '', error: '缺少 file（产物绝对路径）' });
+    else items.push({ file, taskId: typeof object.taskId === 'string' ? object.taskId : '' });
+  }
+  return { items, rejected };
+}
 
 /** 文件名 → 图库 id。 */
 function taskIdOf(filename) {

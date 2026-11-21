@@ -52,7 +52,7 @@ import {
 } from './comfy.js';
 import { baseWorkflowName, groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
 import { deleteOneRecipe, deleteWorkflowWithRecipes } from './studio-deletion.js';
-import { GALLERY_MAX_LIMIT, deleteGalleryItem, deleteGalleryItems, isGalleryMedia, isInsideGallery, linkCounts, queryGallery, scanGallery, writeMeta } from './gallery.js';
+import { GALLERY_MAX_LIMIT, deleteGalleryItem, deleteGalleryItems, isGalleryMedia, isInsideGallery, linkCounts, normalizeDeleteItems, queryGallery, scanGallery, writeMeta } from './gallery.js';
 import { recoverWorkflow } from './recover.js';
 import { submitTracked } from './submit.js';
 import { deleteOutputs, deleteRun, pruneOrphanRuns } from './deletion.js';
@@ -2408,24 +2408,13 @@ async function handleGalleryDelete(req, res) {
   const single = Array.isArray(body.files)
     ? undefined
     : (typeof body.file === 'string' ? body.file.trim() : '');
-  const rawItems = Array.isArray(body.files)
-    ? body.files
-    : (single === '' ? [] : [{ file: single, taskId: typeof body.taskId === 'string' ? body.taskId : '' }]);
-  if (rawItems.length === 0) {
-    throw new ComfyError(Array.isArray(body.files) ? 'files 是空数组：没有要删的产物' : '缺少 file（产物绝对路径）或 files（批量）', 400);
-  }
-  if (rawItems.length > 1000) {
-    throw new ComfyError('一次最多删除 1000 条，收到 ' + rawItems.length + ' 条：请分批删', 400);
-  }
+  // 元素形状归一化（字符串也算 {file}、null 进 rejected）在 gallery.js，单测覆盖；
+  // 这里只做安全校验：越界路径与非媒体文件一律逐条拒绝。
+  const normalized = normalizeDeleteItems(body);
   const accepted = [];
-  const rejected = [];
-  for (const raw of rawItems) {
-    const entry = raw !== null && typeof raw === 'object' ? raw : {};
-    const file = typeof entry.file === 'string' ? entry.file.trim() : '';
-    if (file === '') {
-      rejected.push({ file: '', error: '缺少 file（产物绝对路径）' });
-      continue;
-    }
+  const rejected = [...normalized.rejected];
+  for (const entry of normalized.items) {
+    const file = entry.file;
     if (!isInsideGallery(file, { outputsDir: OUTPUT_DIR, canvasDir })) {
       rejected.push({ file, error: '拒绝删除图库目录之外的文件：' + file });
       continue;
