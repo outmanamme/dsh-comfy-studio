@@ -3762,9 +3762,26 @@ export function toolSet() {
         params: { type: 'object', description: '参数默认值，键名与 bind 一致；创作台一打开就填这些值。' },
         ui: { type: 'object', description: '表单 schema（{version:1, fields:[...]}），与 POST recipe/save 的 ui 同形状；非法 ui 在写盘前就以 400 失败。' },
         output: { type: 'object', description: '{type:"image"|"video"}，决定产物落 images 还是 videos。' },
+        workflowId: { type: 'string', description: '可选：断言这份配方确实基于该工作流（wf-<签名> / 裸签名 / 工作流 id），不匹配直接报错。' },
       },
       required: ['kind', 'name', 'workflow'],
       run: async (args) => {
+        // workflowId 是断言，不是装饰：描述里承诺「必须指向已存在的工作流」，就真的校验一次，
+        // 否则打错一个 id 也能存进去，等到运行时才发现配方挂错了图。
+        const wantedWf = typeof args.workflowId === 'string' ? args.workflowId.trim() : '';
+        if (wantedWf !== '') {
+          let found;
+          try {
+            found = readWorkflow(wantedWf);
+          } catch {
+            throw new ComfyError('找不到工作流 ' + wantedWf + '：workflowId 要用库 id、模板 id 或 wf-<签名>', 404);
+          }
+          const wantSig = workflowSignature(found.workflow);
+          const gotSig = workflowSignature(args.workflow);
+          if (wantSig !== gotSig) {
+            throw new ComfyError('配方的结构签名 ' + gotSig + ' 与工作流 ' + wantedWf + ' 的 ' + wantSig + ' 不一致', 400);
+          }
+        }
         // ui 先规范化再做任何写入：和 HTTP 路由同一条规矩，坏 ui 不该留下半份配方。
         const ui = args.ui === undefined || args.ui === null ? undefined : normalizeUi(args.ui);
         const saved = saveRecipe({
