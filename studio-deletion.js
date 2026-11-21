@@ -65,6 +65,8 @@ export function deleteWorkflowWithRecipes(id, options = {}) {
       workflowDeleted: false,
       partial: true,
       recipes,
+      sharedWith: siblingLibraryEntries(signature, fromLibrary ? wanted : ''),
+      recipeNames: [...new Set(recipes.removed.map((item) => item.name).filter((name) => typeof name === 'string' && name !== ''))],
       // partial 只报失败：再全量扫一遍同签名条目纯属浪费，而且这时本体还没删，数字也不代表最终影响面。
       siblingsRemaining: 0,
       message: `${recipes.failed.length} 份配方删不掉（${failedIds}）；`
@@ -83,7 +85,9 @@ export function deleteWorkflowWithRecipes(id, options = {}) {
 
   // 同一张图（同签名）可能有不止一个库条目，而配方只按签名归属、分不到条目：
   // 删掉的是整组配方，回执里必须说清楚还剩几个条目，否则用户不会发现别的条目也失去了配方。
-  const siblingsRemaining = countSiblingLibraryEntries(signature, fromLibrary ? wanted : '');
+  const sharedWith = siblingLibraryEntries(signature, fromLibrary ? wanted : '');
+  const siblingsRemaining = sharedWith.length;
+  const recipeNames = [...new Set(recipes.removed.map((item) => item.name).filter((name) => typeof name === 'string' && name !== ''))];
   const removedCount = recipes.removed.length;
   // 四个象限分开写：keep 时一个字节都没删，说「已删除」就是假回执（reviewer N1）。
   // 先算主体再拼后缀：条件表达式的优先级低于 +，不包括号的话后缀只会挂到最后一个分支上。
@@ -100,26 +104,28 @@ export function deleteWorkflowWithRecipes(id, options = {}) {
     : '';
   const message = head + tail;
   return {
-    id: wanted, signature, workflowDeleted: fromLibrary, partial: false, recipes, siblingsRemaining, message,
+    id: wanted, signature, workflowDeleted: fromLibrary, partial: false, recipes, siblingsRemaining, sharedWith, recipeNames, message,
   };
 }
 
 /**
- * 同一签名下还剩多少个库条目（刚删掉的那条已不在磁盘上，excludeId 只是保险）。
+ * 同一签名下的其他库条目（刚删掉的那条已不在磁盘上，excludeId 只是保险）。
+ * 返回明细而不只是数量：配方按签名归属，删一条会连坐别的条目挂的配方，
+ * 回执必须能点名「还有谁在共用这批配方」，只给个数字用户看不出影响面。
  * 读不出来的条目跳过：一条坏文件不该让删除回执整体失败。
  */
-function countSiblingLibraryEntries(signature, excludeId) {
-  if (typeof signature !== 'string' || signature === '') return 0;
-  let count = 0;
+function siblingLibraryEntries(signature, excludeId) {
+  if (typeof signature !== 'string' || signature === '') return [];
+  const siblings = [];
   for (const entry of listLibrary()) {
     if (excludeId !== '' && entry.id === excludeId) continue;
     try {
       const workflow = readLibrary(entry.id).workflow;
       if (workflow === null || typeof workflow !== 'object' || Object.keys(workflow).length === 0) continue;
-      if (workflowSignature(workflow) === signature) count += 1;
+      if (workflowSignature(workflow) === signature) siblings.push({ id: entry.id, name: entry.name });
     } catch { /* 坏条目跳过 */ }
   }
-  return count;
+  return siblings;
 }
 
 /** 删单份配方；不存在的 id 一律 404（配方层 deleteRecipe 的口径）。 */

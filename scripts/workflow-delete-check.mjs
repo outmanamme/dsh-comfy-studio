@@ -203,6 +203,24 @@ check('配方删不掉时返回 partial 并保留本体，修好后重试幂等'
   assert.deepEqual(recipeIds(), []);
 });
 
+check('删除回执带 sharedWith 与 recipeNames（同签名共享可解释）', () => {
+  const graphC = {
+    '1': { class_type: 'PreviewImage', inputs: { x: 1 } },
+    '2': { class_type: 'SaveImage', inputs: { images: ['1', 0] } },
+  };
+  const twinA = makeWorkflow('wf-twin-a', graphC).id;
+  const twinB = makeWorkflow('wf-twin-b', graphC).id;
+  const sharedRecipe = makeRecipe('shared-recipe', graphC).id;
+  const result = deleteWorkflowWithRecipes(twinA);
+  assert.ok(Array.isArray(result.sharedWith), 'sharedWith 必须是数组');
+  assert.equal(result.sharedWith.length, 1, '同签名下还有 1 个条目');
+  assert.equal(result.sharedWith[0].id, twinB);
+  assert.ok(String(result.sharedWith[0].name).includes('twin-b'), 'sharedWith 要带名字：' + result.sharedWith[0].name);
+  assert.deepEqual(result.recipeNames, ['shared-recipe'], '真删掉的配方名要列出来');
+  assert.equal(existsSync(libFile(twinB)), true, '别的库条目不能被删');
+  assert.equal(recipeIds().includes(sharedRecipe), false, '配方确实删了');
+});
+
 console.log('');
 if (failures.length > 0) {
   console.log('FAIL ' + failures.length + ' 项：' + failures.join(' / ') + '（通过 ' + passed + '）');

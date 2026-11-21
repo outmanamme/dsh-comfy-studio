@@ -3676,6 +3676,8 @@ export function toolSet() {
         partial: { type: 'boolean' },
         recipes: { type: 'object' },
         siblingsRemaining: { type: 'integer' },
+        sharedWith: { type: 'array', description: '同签名下的其他库条目（它们的配方也在这批里）' },
+        recipeNames: { type: 'array', description: '本次真删掉的配方名' },
       },
       run: async (args) => {
         const result = deleteWorkflowWithRecipes(args.id, { recipes: args.recipes });
