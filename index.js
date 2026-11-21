@@ -3764,8 +3764,12 @@ export function toolSet() {
           let found;
           try {
             found = readWorkflow(wantedWf);
-          } catch {
-            throw new ComfyError('找不到工作流 ' + wantedWf + '：workflowId 要用库 id、模板 id 或 wf-<签名>', 404);
+          } catch (error) {
+            // 只把「找不到」改写成 404；模板 JSON 解析失败之类原样抛，别伪装成 404 掩盖真因。
+            if (error instanceof ComfyError && error.status === 404) {
+              throw new ComfyError('找不到工作流 ' + wantedWf + '：workflowId 要用库 id、模板 id 或 wf-<签名>', 404);
+            }
+            throw error;
           }
           const wantSig = workflowSignature(found.workflow);
           const gotSig = workflowSignature(args.workflow);
@@ -3869,6 +3873,8 @@ export function toolSet() {
         if (result.pending === true) {
           const label0 = typeof recipe === 'string' ? recipe : recipe.id ?? '（对象）';
           const ahead = Number.isInteger(result.queuedAhead) ? result.queuedAhead : 0;
+          // 早退不是超时：ahead=0（我排第一）但队列里别人正在跑，同样是毫秒级返回。
+          const early = typeof result.earlyReturn === 'string' ? result.earlyReturn : (ahead > 0 ? 'ahead' : 'timeout');
           return {
             status: 'queued',
             prompt_id: result.taskId,
@@ -3877,11 +3883,13 @@ export function toolSet() {
             ...(typeof recipe === 'object' && typeof recipe?.output?.type === 'string' ? { kind: recipe.output.type } : {}),
             submittedAt: result.submittedAt,
             ...(Number.isInteger(result.queuePosition) ? { queue_position: result.queuePosition } : {}),
-            waitedMs: ahead > 0 ? 0 : result.timeoutMs,
-            message: ahead > 0
-              // 排队早退：不是超时，是「还没轮到，等下去没意义」。
-              ? `配方 ${label0} 已入队，前面还有 ${ahead} 个任务（队列第 ${ahead + 1} 位）：没有在这里挂着等，跑到了再用 comfy_monitor 带 prompt_id 查，或直接看实时进度。`
-              : `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_monitor 带 prompt_id 继续查，或直接看实时进度。`,
+            waitedMs: early === 'timeout' ? result.timeoutMs : 0,
+            message: early === 'timeout'
+              ? `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_monitor 带 prompt_id 继续查，或直接看实时进度。`
+              : early === 'busy'
+                // GPU 忙：任务排在第 1 位，但别人正占着卡，这时候等下去是在等别人的任务。
+                ? `配方 ${label0} 已入队，前面没有排队的任务但 GPU 正被别的任务占用：没有在这里挂着等，轮到它再用 comfy_monitor 带 prompt_id 查，或直接看实时进度。`
+                : `配方 ${label0} 已入队，前面还有 ${ahead} 个任务（队列第 ${ahead + 1} 位）：没有在这里挂着等，跑到了再用 comfy_monitor 带 prompt_id 查，或直接看实时进度。`,
             items: [{
               taskId: result.taskId,
               pending: true,

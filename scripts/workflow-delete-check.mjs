@@ -179,6 +179,8 @@ check('空图库条目不拿空图常量签名去误删配方', () => {
 
 check('配方删不掉时返回 partial 并保留本体，修好后重试幂等', () => {
   const libE = makeWorkflow('wf-test-e').id;
+  // 同签名的第二个条目：partial 回执要能同时报出「还有谁在共用配方」与正确计数。
+  makeWorkflow('wf-test-e2').id;
   // 只读属性与 ACL 都挡不住 Node 的 unlink（实测），所以「删一半失败」走 deleteRecipesBySignature
   // 的测试钩子注入：这就是真实磁盘删不掉（EBUSY / 权限）时代码会走的那条分支。
   const created = makeRecipe('cascade-e1', graphA);
@@ -196,6 +198,9 @@ check('配方删不掉时返回 partial 并保留本体，修好后重试幂等'
   assert.equal(result.workflowDeleted, false, 'partial 时不能删本体');
   assert.equal(existsSync(libFile(libE)), true, '配方删不掉时库文件必须留着');
   assert.equal(result.recipes.failed.length, 1);
+  // partial 与正常分支的回执形状必须一致：sharedWith 有明细，siblingsRemaining 就不能写死 0。
+  assert.equal(result.sharedWith.length, 1, '同签名兄弟要被列出来');
+  assert.equal(result.siblingsRemaining, result.sharedWith.length, 'partial 的 siblingsRemaining 应与 sharedWith 一致');
   const retry = deleteWorkflowWithRecipes(libE);
   assert.equal(retry.partial, false);
   assert.equal(retry.workflowDeleted, true);

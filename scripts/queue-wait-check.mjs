@@ -76,6 +76,7 @@ assert.ok(Date.now() - t2 < 500, '早退必须立刻返回，不能等满 wait_s
 assert.equal(pendingRun.pending, true, '应返回 pending 而不是抛超时');
 assert.equal(pendingRun.queuedAhead, 2, '应告诉调用方前面还有几个');
 assert.equal(pendingRun.queuePosition, 3, '队列位置是 1-based');
+assert.equal(pendingRun.earlyReturn, 'ahead', '早退要说明原因：前面还有 pending');
 assert.equal(pendingRun.taskId, 'target');
 
 // 2b) 我在队首，但队列里有别人正在跑：任务还没开始，立刻交回队位
@@ -94,6 +95,7 @@ assert.ok(Date.now() - t2b < 500, '队首但有人正在跑时必须立刻返回
 assert.equal(headRun.pending, true);
 assert.equal(headRun.queuedAhead, 0);
 assert.equal(headRun.queuePosition, 1);
+assert.equal(headRun.earlyReturn, 'busy', '早退要说明原因：GPU 被别人占着');
 
 // 3) 队列空、我在队首：照常等待（马上就会开跑，这次等待是有意义的）
 const atFront = { queue_running: [], queue_pending: [[1, 'target', {}, {}]] };

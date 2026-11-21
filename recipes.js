@@ -43,6 +43,16 @@ export const RECIPE_KINDS = ['image', 'video'];
  * 工作流结构签名：只看「节点类型 + 连线拓扑」，不看参数值。
  * 改参数不改签名，所以同一张图派生出的多份配方会归到同一个 base 工作流下。
  */
+/** 等 promise，但不超过 timeoutMs；超时返回 null。定时器 unref：别把进程按着不放（复审 I2）。 */
+function raceWithTimeout(promise, timeoutMs) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 export function workflowSignature(workflow) {
   const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : {};
   const nodes = Object.entries(graph)
@@ -835,6 +845,9 @@ export async function runRecipe(input = {}, hooks = {}) {
     return {
       taskId,
       pending: true,
+      // 早退原因交给调用方：ahead=0 但 running>0 时「前面没有 pending」不等于「没在等别人」，
+      // 消费端拿它区分「排队早退」「GPU 忙」「真超时」，别把毫秒级返回说成等了 600 秒。
+      earlyReturn: spot.ahead > 0 ? 'ahead' : 'busy',
       queuedAhead: spot.ahead,
       queuePosition: spot.ahead + 1,
       timeoutMs,
@@ -842,8 +855,15 @@ export async function runRecipe(input = {}, hooks = {}) {
     };
   }
 
-  const result = await wait(client, taskId, { timeoutMs });
-  if (result.status === 'timeout') {
+  // 收集者唯一化（复审 C1）：submitTracked 的后台链已经负责等完 + 落盘 + 写侧车。
+  // 这里只等它，绝不再自己 wait/view/write —— 两处都收会把同一产物下载两次，
+  // 图库里还会出现一条无侧车的 v1 幽灵（没参数、不能复现）。
+  const donePromise = submitted !== null && typeof submitted === 'object' ? submitted.done : undefined;
+  if (donePromise === undefined) {
+    throw new ComfyError(`配方 ${recipe.id} 的提交没有交回收集链（submitTracked 未返回 done）`, 500);
+  }
+  const result = await raceWithTimeout(donePromise, timeoutMs);
+  if (result === null || result.status === 'timeout') {
     // 超时不等于失败：任务已经入队，promptId 是调用方唯一能继续追踪的凭据。
     // 默认（hooks.returnPending !== true）保留旧的 504 语义给路由/测试；
     // 工具与 recipe/run 传 returnPending=true，改成返回结构化 pending 结果，
@@ -856,25 +876,20 @@ export async function runRecipe(input = {}, hooks = {}) {
   if (result.status === 'error') {
     throw new ComfyError(`配方 ${recipe.id} 执行失败：${result.error ?? 'ComfyUI 未给出原因'}`, 500);
   }
-  const file = pickFile(result.files, type);
-  if (!file) {
-    const seen = (result.files ?? []).map((item) => item.filename).join(', ') || '（没有产物）';
+  const slots = Array.isArray(result.outputs) ? result.outputs : [];
+  const picked = slots.find((item) => item.kind === type && typeof item.file === 'string' && item.file !== '')
+    ?? slots.find((item) => typeof item.file === 'string' && item.file !== '');
+  if (picked === undefined) {
+    const seen = slots.map((item) => item.kind).join(', ') || '（没有产物）';
     throw new ComfyError(`配方 ${recipe.id} 没有产出 ${type}，ComfyUI 输出的是：${seen}`, 500);
   }
-
-  const response = await client.view({ filename: file.filename, subfolder: file.subfolder, type: file.type });
-  if (!response.ok || response.body === null) {
-    throw new ComfyError(`取回产物失败：/view 返回 HTTP ${response.status}`, 502);
-  }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  const filePath = join(OUTPUTS_DIR, OUTPUT_SUBDIR[type], `${taskId}.${fileExtension(file.filename, type)}`);
-  writeBytesAtomic(filePath, bytes);
+  const bytes = readFileSync(picked.file);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   return {
     taskId,
-    filePath,
+    filePath: picked.file,
     sha256,
-    playbackUrl: `/api/comfy-studio/output?id=${encodeURIComponent(taskId)}`,
+    playbackUrl: `/api/comfy-studio/output?id=${encodeURIComponent(picked.id)}`,
     timeoutMs,
     warnings: report.warnings.slice(),
   };

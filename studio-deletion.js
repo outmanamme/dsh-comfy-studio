@@ -22,7 +22,8 @@ import { deleteRecipe, deleteRecipesBySignature, recipeIdsBySignature, workflowS
  * 失败语义：有一份配方删不掉就**不删库文件**，返回 partial —— 否则会留下「本体没了、配方还在」的
  * 半删状态（树里立刻冒出一条 recipe-base 行），用户还以为已经清干净了。修掉占用再重试即可（幂等）。
  *
- * @returns {{id: string, signature: string, workflowDeleted: boolean, partial: boolean, recipes: object, siblingsRemaining: number, message: string}}
+ * @returns {{id: string, signature: string, workflowDeleted: boolean, partial: boolean, recipes: object,
+ *   siblingsRemaining: number, sharedWith: Array<{id: string, name: string}>, recipeNames: string[], message: string}}
  */
 export function deleteWorkflowWithRecipes(id, options = {}) {
   const wanted = typeof id === 'string' ? id.trim() : '';
@@ -59,16 +60,17 @@ export function deleteWorkflowWithRecipes(id, options = {}) {
   // 半删比不删更糟：留库文件，把失败项原样交出去。
   if (recipes.failed.length > 0) {
     const failedIds = recipes.failed.map((item) => item.id).join(', ');
+    const sharedWith = siblingLibraryEntries(signature, fromLibrary ? wanted : '');
     return {
       id: wanted,
       signature,
       workflowDeleted: false,
       partial: true,
       recipes,
-      sharedWith: siblingLibraryEntries(signature, fromLibrary ? wanted : ''),
-      recipeNames: [...new Set(recipes.removed.map((item) => item.name).filter((name) => typeof name === 'string' && name !== ''))],
-      // partial 只报失败：再全量扫一遍同签名条目纯属浪费，而且这时本体还没删，数字也不代表最终影响面。
-      siblingsRemaining: 0,
+      sharedWith,
+      recipeNames: removedRecipeNames(recipes),
+      // 本体还在，同签名条目数就是 sharedWith 的长度：写死 0 会和同一份回执里的明细自相矛盾。
+      siblingsRemaining: sharedWith.length,
       message: `${recipes.failed.length} 份配方删不掉（${failedIds}）；`
         + (fromLibrary ? '工作流本体已保留' : '这张图只存在于配方里，没有本体需要保留')
         + '，修掉占用后重试即可'
@@ -87,7 +89,7 @@ export function deleteWorkflowWithRecipes(id, options = {}) {
   // 删掉的是整组配方，回执里必须说清楚还剩几个条目，否则用户不会发现别的条目也失去了配方。
   const sharedWith = siblingLibraryEntries(signature, fromLibrary ? wanted : '');
   const siblingsRemaining = sharedWith.length;
-  const recipeNames = [...new Set(recipes.removed.map((item) => item.name).filter((name) => typeof name === 'string' && name !== ''))];
+  const recipeNames = removedRecipeNames(recipes);
   const removedCount = recipes.removed.length;
   // 四个象限分开写：keep 时一个字节都没删，说「已删除」就是假回执（reviewer N1）。
   // 先算主体再拼后缀：条件表达式的优先级低于 +，不包括号的话后缀只会挂到最后一个分支上。
@@ -114,6 +116,11 @@ export function deleteWorkflowWithRecipes(id, options = {}) {
  * 回执必须能点名「还有谁在共用这批配方」，只给个数字用户看不出影响面。
  * 读不出来的条目跳过：一条坏文件不该让删除回执整体失败。
  */
+/** 真删掉的配方名（去重去空）：两个分支都要用，别各写一遍表达式。 */
+function removedRecipeNames(recipes) {
+  return [...new Set((recipes?.removed ?? []).map((item) => item.name).filter((name) => typeof name === 'string' && name !== ''))];
+}
+
 function siblingLibraryEntries(signature, excludeId) {
   if (typeof signature !== 'string' || signature === '') return [];
   const siblings = [];

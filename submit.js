@@ -61,9 +61,10 @@ export function slotsFromFiles(files) {
   return out;
 }
 
-/** run.outputSlots 的轻量形状：只留面板与删除要用的字段，不带文件名与 sha。 */
 /** 非阻塞提交的后台收集上限：6 小时。H3 长片也不会超过它，超了只告警不改状态。 */
-const BACKGROUND_WAIT_MS = 6 * 60 * 60 * 1000;
+const BACKGROUND_WAIT_MS = Number.isFinite(Number(process.env.CFS_BACKGROUND_WAIT_MS)) && Number(process.env.CFS_BACKGROUND_WAIT_MS) > 0
+  ? Number(process.env.CFS_BACKGROUND_WAIT_MS)
+  : 6 * 60 * 60 * 1000;
 
 /**
  * waitSeconds=0 的后台收集链：任务完成后再落盘、写侧车，不阻塞调用方。
@@ -75,7 +76,7 @@ function backgroundCollect({ client, stateDir, promptId, wait, source, origin })
     const result = await wait(client, promptId, { timeoutMs: BACKGROUND_WAIT_MS });
     if (result === undefined || result === null || result.status === 'timeout') {
       console.warn('[comfy-studio] 后台收集超时或拿不到结果，产物仍停在 planned：' + promptId);
-      return;
+      return { status: 'timeout', outputs: [] };
     }
     const collected = await collectAndFinalize({ stateDir, client, promptId, files: result.files, source, origin });
     const status = result.status === 'error' ? 'error' : 'done';
@@ -86,17 +87,21 @@ function backgroundCollect({ client, stateDir, promptId, wait, source, origin })
         ? { message: typeof result.error === 'string' && result.error !== '' ? result.error : '执行失败', nodeId: null, nodeType: null }
         : null,
     });
+    return { status, outputs: collected, error: status === 'error' ? result.error : undefined };
   };
-  void finish().catch((error) => {
+  // 把 promise 交出去：配方运行要等它拿 slots，绝不能自己再收集一遍（双下载、图库两条）。
+  return finish().catch((error) => {
     try {
       updateRun(stateDir, promptId, {
         status: 'error',
         error: { message: error instanceof Error ? error.message : String(error), nodeId: null, nodeType: null },
       });
     } catch { /* 连记录都写不进时放弃，但绝不冒泡 */ }
+    return { status: 'error', outputs: [], error: error instanceof Error ? error.message : String(error) };
   });
 }
 
+/** run.outputSlots 的轻量形状：只留面板与删除要用的字段，不带文件名与 sha。 */
 function slotLight(slot) {
   return {
     id: slot.id,
@@ -228,10 +233,14 @@ export async function submitTracked(input = {}, hooks = {}) {
   const wait = typeof hooks.waitForPrompt === 'function' ? hooks.waitForPrompt : waitForPrompt;
   if (waitSeconds === 0) {
     // 非阻塞提交 ≠ 不收集：后台把这条任务等完、落盘、写侧车，调用方立刻拿回 promptId。
-    backgroundCollect({ client, stateDir, promptId: id, wait, source, origin });
+    // done 同时交出去：需要「等它收完」的调用方（配方运行）直接 await 它，不要再收一遍。
+    // 没有保存类节点的图不会产出任何东西：起一条 6 小时的后台等待纯属浪费。
+    const done = planned.length === 0
+      ? Promise.resolve({ status: 'done', outputs: [] })
+      : backgroundCollect({ client, stateDir, promptId: id, wait, source, origin });
     return {
       promptId: id, requestId, status: 'queued', planned: planned.length, outputs: [],
-      number: queuedNumber, nodeErrors: queuedNodeErrors,
+      number: queuedNumber, nodeErrors: queuedNodeErrors, done,
     };
   }
 

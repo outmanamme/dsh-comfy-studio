@@ -1145,6 +1145,9 @@ export async function pollHistory(client, promptId, options = {}) {
  *
  * 读不到队列一律返回 unknown（调用方据此退回原来的等待行为），绝不因为一次 500 就
  * 把「已经提交的任务」说成失败。
+ *
+ * @returns {{state: 'running'|'pending'|'unknown', ahead: number, running: number}}
+ *   running 是 queue_running 的长度：调用方靠它区分「队列空、我在队首」与「我在队首但别人占着 GPU」。
  */
 export async function queuePosition(client, promptId) {
   const id = String(promptId ?? '');
@@ -1170,6 +1173,10 @@ export async function waitForPrompt(client, promptId, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 10 * 60_000;
   const intervalMs = Number.isFinite(options.intervalMs) ? options.intervalMs : 1200;
   const started = Date.now();
+  // 「既不在 history 也不在队列」连续命中才认定任务没了：单次读不到可能只是 ComfyUI 抖了一下。
+  // 没有这个出口，面板清队/ComfyUI 重启后后台链会每 1.2s 空转满 6 小时（约 1.8 万次请求）。
+  let absentRounds = 0;
+  let polls = 0;
   for (;;) {
     // 单次抖动不再直接抛：由 pollHistory 在内部重试，达上限才报（带 prompt_id）。
     const entry = await pollHistory(client, promptId, { maxFailures: 3, intervalMs: 250 });
@@ -1182,7 +1189,24 @@ export async function waitForPrompt(client, promptId, options = {}) {
     if (Date.now() - started > timeoutMs) {
       return { status: 'timeout', files: [], entry: undefined };
     }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    polls += 1;
+    if (!entry && polls % 5 === 0 && typeof client.queue === 'function') {
+      try {
+        const queue = await client.queue();
+        const running = Array.isArray(queue?.queue_running) ? queue.queue_running : [];
+        const pending = Array.isArray(queue?.queue_pending) ? queue.queue_pending : [];
+        const stillQueued = [...running, ...pending].some((item) => Array.isArray(item) && item[1] === promptId);
+        absentRounds = stillQueued ? 0 : absentRounds + 1;
+        if (absentRounds >= 3) {
+          return { status: 'timeout', files: [], entry: undefined, reason: 'vanished' };
+        }
+      } catch { /* 读不到队列就照常等，绝不因为一次读失败就说任务没了 */ }
+    }
+    // unref：这条等待不该按着进程不放（复审 I2）。进程退出后由 run 记录对账。
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, intervalMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
   }
 }
 
