@@ -1530,6 +1530,11 @@ export function Page() {
   }
 
   async function validate() {
+    // 空画布没有可校验的东西：本地拦下，别把空对象发给服务端换回一条 4xx 技术文案。
+    if (isEmptyGraph(wfRef.current)) {
+      notify('画布是空的：先加节点，或从「模板/库」载入一张图', 'err');
+      return;
+    }
     setBusy('校验中…');
     try {
       const data = await api('POST', 'prompt', {workflow: wfRef.current, validateOnly: true});
