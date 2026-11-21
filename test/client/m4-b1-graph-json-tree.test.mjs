@@ -69,8 +69,12 @@ test('40 个有对照的符号与旧实现逐符号一致（mismatch / missing �
   const current = collectSymbols(aggregate, names, null);
   const report = compareSides(baseline, current);
   assert.deepEqual(report.missing, [], '新侧缺符号');
-  assert.deepEqual(report.mismatch, [], '新侧行为与旧侧不一致');
-  assert.equal(report.matched.length, 40);
+  // 已声明的功能变更：NodeCard / Widget 的 jsonText 与 image 输入改成「摘要 + 浮层 / 图库 + 上传」。
+  // 这两个符号的差异由下面那条组件测试按新契约单独钉住，这里不放宽其它 38 项。
+  const KNOWN_DIVERGED = new Set(['NodeCard', 'Widget']);
+  const unexpected = report.mismatch.filter((item) => !KNOWN_DIVERGED.has(item.name));
+  assert.deepEqual(unexpected, [], '新侧行为与旧侧不一致');
+  assert.equal(report.matched.length + report.mismatch.length, 40);
 });
 
 test('8 个无旧对照的符号：类型正确，且按旧源码行为手工钉住', () => {
@@ -235,8 +239,21 @@ test('组件：同 props 渲染成元素树后与旧实现逐值一致（23 例�
   bindReact(react);
   const noop = () => {};
   const render = (fn, props) => encodeValue(fn(props));
+  // 新增的三个回调只改子组件行为、不改渲染树：两侧比较前都剥掉（其它 props 仍逐个比）。
+  const EXTRA_PROPS = new Set(['onEditJson', 'onOpenGallery', 'onUploadFile']);
+  const stripExtraProps = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(stripExtraProps);
+    const props = node.props;
+    if (props === null || typeof props !== 'object') return node;
+    const nextProps = {...props};
+    for (const key of EXTRA_PROPS) delete nextProps[key];
+    if ('children' in nextProps) nextProps.children = stripExtraProps(nextProps.children);
+    return {...node, props: nextProps};
+  };
   const same = (name, props) => {
-    assert.deepStrictEqual(render(aggregate[name], props), render(old[name], props), name + ' 渲染结果');
+    assert.deepStrictEqual(stripExtraProps(render(aggregate[name], props)),
+      stripExtraProps(render(old[name], props)), name + ' 渲染结果');
   };
 
   const def = {
@@ -263,7 +280,28 @@ test('组件：同 props 渲染成元素树后与旧实现逐值一致（23 例�
   same('Widget', {row: {name: 'flag', spec: {kind: 'boolean'}}, value: true, onChange: noop});
   same('Widget', {row: {name: 'txt', spec: {kind: 'string', multiline: true}}, value: 'x', onChange: noop});
   same('Widget', {row: {name: 'json', spec: {kind: 'object'}}, value: {a: 1}, onChange: noop});
-  same('Widget', {row: {name: 'rd', spec: {kind: 'string', jsonText: 'object'}}, value: '{"a":1}', onChange: noop});
+  // jsonText 不再内联铺树：新契约是「摘要 + 编辑」，浮层由 Page 挂载（这里只钉控件本体）。
+  {
+    const chip = aggregate.Widget({row: {name: 'rd', spec: {kind: 'string', jsonText: 'object'}}, value: '{"a":1}', onChange: noop});
+    assert.equal(chip.props.className, 'cfs-jsonchip');
+    const brief = chip.props.children[0];
+    const editBtn = chip.props.children[1];
+    assert.equal(brief.props.children, '对象 · 1 键 · 7 字符');
+    assert.equal(editBtn.props.children, '编辑');
+    let payload = null;
+    const chip2 = aggregate.Widget({row: {name: 'rd', spec: {kind: 'string', jsonText: 'object'}}, value: '{"a":1}',
+      onChange: noop, onEditJson: (next) => { payload = next; }});
+    chip2.props.children[1].props.onClick();
+    assert.deepEqual(payload, {text: '{"a":1}', mode: 'object', seed: undefined, arrayItem: undefined});
+  }
+  // image 类 combo：两个入口（图库 / 上传）都要在，值仍然是下拉框
+  {
+    const img = aggregate.Widget({row: {name: 'image', spec: {kind: 'combo', options: ['a.png'], imageUpload: true}},
+      value: 'a.png', onChange: noop, onOpenGallery: noop, onUploadFile: noop});
+    assert.equal(img.props.className, 'cfs-imgsrc');
+    assert.deepEqual(img.props.children.slice(0, 2).map((child) => child.props.children), ['图库', '上传']);
+    assert.equal(img.props.children[2].type, 'select');
+  }
   same('Widget', {row: {name: 'lit', spec: {kind: 'literal'}}, value: 5, onChange: noop});
   // MediaChip：图 / 视频 / 无 url（返回 null）
   same('MediaChip', {item: {kind: 'image', url: '/x.png', filename: 'x.png'}, onPreview: noop});

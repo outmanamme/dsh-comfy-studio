@@ -44,6 +44,7 @@ import {
 import { isWidget } from '../shared/format.ts';
 import { clampBottomHeight, clampSidebarWidth, readFlag, readSize, writeFlag, writeSize } from '../shared/persist.ts';
 import { TYPE_COLOR } from '../features/graph/constants.ts';
+import { JsonTextTree } from '../features/json-tree/JsonTextTree.ts';
 import { hitsInBox, portPoint } from '../features/graph/geometry.ts';
 import { isEmptyGraph, layout, linkPath, nextId, normalize, normalizeGraphSafe } from '../features/graph/model.ts';
 import { canvasShortcutAllowed } from '../features/graph/drag.ts';
@@ -258,6 +259,11 @@ export function Page() {
   // 来源/时间/分组这些「低频筛选」收进抽屉，主行只留类型、搜索、排序、刷新。
   const [galleryFilterOpen, setGalleryFilterOpen] = useState(false);
   const [galleryView, setGalleryView] = useState(null);
+  // jsonText 输入的浮层编辑器（regions_data / caption_json 这类）：节点卡片里只留摘要。
+  const [jsonEdit, setJsonEdit] = useState(null);
+  // image 类输入的两个入口：图库选择浮层 / 本机上传目标字段。
+  const [imagePick, setImagePick] = useState(null);
+  const [uploadTarget, setUploadTarget] = useState(null);
   // 批量删除：选择模式 + 已勾选的产物（按 file 绝对路径去重，画布产物与 DSH 产物不会撞）。
   const [galleryChecked, setGalleryChecked] = useState([]);
   // Shift 连选的锚点（file）：不参与渲染，放 ref。
@@ -1130,6 +1136,94 @@ export function Page() {
     clearTimeout(valueTimer.current);
     valueTimer.current = setTimeout(() => { valueTimer.current = 0; }, 700);
     setWorkflow({...wfRef.current, [id]: {...node, inputs: {...node.inputs, [key]: value}}});
+  }
+
+  /* ---------------- jsonText 浮层编辑器 / image 双入口 ---------------- */
+
+  /** 打开 JSON 编辑器浮层：节点卡片只有 270px，整棵树铺进去会把卡片撑到 800px。 */
+  function openJsonEditor(nodeId: any, name: any, payload: any) {
+    setJsonEdit({nodeId: String(nodeId), name: String(name),
+      mode: String((payload && payload.mode) || 'object'), text: payload ? payload.text : undefined,
+      seed: payload ? payload.seed : undefined, arrayItem: payload ? payload.arrayItem : undefined});
+  }
+
+  /** 浮层里每次改动直接写回节点（与画布内联编辑同一个入口 setValue）。 */
+  function commitJsonEdit(next: any) {
+    if (jsonEdit === null) return;
+    setValue(jsonEdit.nodeId, jsonEdit.name, next);
+    setJsonEdit((prev: any) => (prev ? {...prev, text: next} : prev));
+  }
+
+  /** 把任意来源（本机文件 / 图库产物）喂进 ComfyUI 的 input 目录，返回它给的文件名。 */
+  async function uploadToInput(file: File): Promise<string> {
+    const form = new FormData();
+    form.append('image', file, file.name);
+    const ticket = await panelTicketImpl();
+    const init: any = {method: 'POST', body: form};
+    if (ticket !== '') init.headers = {'x-cfs-ticket': ticket};
+    const response = await fetch('/api/comfy-studio/upload', init);
+    const text = await response.text();
+    let data: any;
+    try { data = text === '' ? undefined : JSON.parse(text); } catch { data = undefined; }
+    if (!response.ok) throw new Error((data && data.error) || ('上传失败 HTTP ' + response.status));
+    const name = String((data && (data.name || data.filename)) || '');
+    if (name === '') throw new Error('上传返回里没有文件名');
+    return name;
+  }
+
+  /** 入口一：本机文件选择器（动态建 input，不额外占 hooks）。 */
+  function startUploadFor(nodeId: any, name: any) {
+    setUploadTarget({nodeId: String(nodeId), name: String(name)});
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.onchange = async () => {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      try {
+        const uploaded = await uploadToInput(file);
+        setValue(nodeId, name, uploaded);
+        // 新文件此刻才出现在 ComfyUI 的 input 目录里：不重拉节点定义，下拉框没有这个选项，值会显示成旧文件。
+        void loadNodes(true);
+        notify('已上传 ' + uploaded + ' 并写入 ' + name);
+      } catch (error: any) {
+        notify('上传失败：' + String((error && error.message) || error), 'err');
+      }
+    };
+    input.click();
+  }
+
+  /** 入口二：从图库挑一张 —— 先拉到浏览器，再走同一条 upload 进 input 目录。 */
+  async function openImagePicker(nodeId: any, name: any) {
+    setImagePick({nodeId: String(nodeId), name: String(name), items: [], loading: true, error: ''});
+    try {
+      const data: any = await api('GET', 'gallery?limit=60&kind=image&source=all&range=all&sort=new');
+      setImagePick((prev: any) => (prev === null ? prev
+        : {...prev, items: Array.isArray(data && data.items) ? data.items : [], loading: false}));
+    } catch (error: any) {
+      setImagePick((prev: any) => (prev === null ? prev
+        : {...prev, loading: false, error: String((error && error.message) || error)}));
+    }
+  }
+
+  async function pickGalleryImage(item: any) {
+    const target = imagePick;
+    if (target === null || !item || typeof item.url !== 'string') return;
+    try {
+      const ticket = await panelTicketImpl();
+      const response = await fetch(item.url, ticket === '' ? {} : {headers: {'x-cfs-ticket': ticket}});
+      if (!response.ok) throw new Error('读取产物失败 HTTP ' + response.status);
+      const blob = await response.blob();
+      const base = String(item.name || (item.file || '').split(/[\\/]/).pop() || 'gallery.png');
+      const uploaded = await uploadToInput(new File([blob], base, {type: blob.type || 'image/png'}));
+      setValue(target.nodeId, target.name, uploaded);
+      // 同上：失败在这一步会让「选好了但下拉框还显示旧文件」，看起来像没生效。
+      void loadNodes(true);
+      setImagePick(null);
+      notify('已从图库选入 ' + uploaded + ' 并写入 ' + target.name);
+    } catch (error: any) {
+      notify('从图库选图失败：' + String((error && error.message) || error), 'err');
+    }
   }
 
   function rename(id?: any, title?: any) {
@@ -2937,6 +3031,9 @@ export function Page() {
             onDisconnect: disconnect,
             onRename: rename,
             onResize: onResizeStart,
+            onEditJson: openJsonEditor,
+            onOpenGallery: openImagePicker,
+            onUploadFile: startUploadFor,
           })),
           marquee ? h('div', {className: 'cfs-marquee', style: {
             left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h,
@@ -2954,6 +3051,9 @@ export function Page() {
         node: selectedNode, id: selectedId, def: selectedNode ? nodes[selectedNode.class_type] : undefined,
         onValue: setValue, onDisconnect: disconnect, onRename: rename,
         onDelete: removeSelected,
+        onEditJson: openJsonEditor,
+        onOpenGallery: openImagePicker,
+        onUploadFile: startUploadFor,
         onFocus: (id: any) => {
           const node = wfRef.current[id];
           if (!node) return;
@@ -3077,6 +3177,48 @@ export function Page() {
         ? h('video', {className: 'cfs-pvid', src: preview.url, controls: true, autoPlay: true})
         : h('img', {src: preview.url, alt: String(preview.filename || '')}))
       : null,
+
+    // jsonText 浮层编辑器：节点卡片只留摘要，真正改结构在这里（宽度够、行不挤）。
+    ...(jsonEdit === null ? [] : [h('div', {
+      key: 'jeditor', className: 'cfs-overlay cfs-jmask', role: 'dialog', 'aria-modal': 'true',
+      'aria-label': 'JSON 编辑器 ' + jsonEdit.name,
+      onClick: (event: any) => { if (event.target === event.currentTarget) setJsonEdit(null); },
+    },
+      h('div', {className: 'cfs-jeditor'},
+        h('div', {className: 'cfs-jeditor-head'},
+          h('b', {}, 'JSON'),
+          h('span', {className: 'cfs-tag'}, jsonEdit.name),
+          h('span', {className: 'cfs-tag'}, jsonEdit.mode),
+          h('span', {className: 'cfs-sp'}),
+          h('button', {className: 'cfs-btn', onClick: () => setJsonEdit(null)}, '完成')),
+        h('div', {className: 'cfs-jeditor-body'},
+          h(JsonTextTree, {text: jsonEdit.text, onChange: commitJsonEdit, mode: jsonEdit.mode,
+            seed: jsonEdit.seed, arrayItem: jsonEdit.arrayItem, maxNodes: 400}))))]),
+
+    // 图库选图：给 image 类输入挑一张，选中后自动复制进 ComfyUI 的 input 目录。
+    ...(imagePick === null ? [] : [h('div', {
+      key: 'ipick', className: 'cfs-overlay cfs-ipmask', role: 'dialog', 'aria-modal': 'true',
+      'aria-label': '从图库选图 ' + imagePick.name,
+      onClick: (event: any) => { if (event.target === event.currentTarget) setImagePick(null); },
+    },
+      h('div', {className: 'cfs-ipick'},
+        h('div', {className: 'cfs-jeditor-head'},
+          h('b', {}, '从图库选图'),
+          h('span', {className: 'cfs-tag'}, imagePick.name),
+          h('span', {className: 'cfs-sp'}),
+          h('button', {className: 'cfs-btn', onClick: () => setImagePick(null)}, '取消')),
+        h('div', {className: 'cfs-ipick-body'},
+          imagePick.loading
+            ? h('div', {className: 'cfs-empty'}, '加载图库…')
+            : imagePick.error !== ''
+              ? h('div', {className: 'cfs-empty'}, '读图库失败：' + imagePick.error)
+              : imagePick.items.length === 0
+                ? h('div', {className: 'cfs-empty'}, '图库还没有图：先用「上传」，或在画布上跑一张')
+                : imagePick.items.map((item: any) => h('button', {
+                  key: String(item.taskId || item.file), type: 'button', className: 'cfs-ipick-cell',
+                  title: String(item.name || item.file || ''),
+                  onClick: () => { void pickGalleryImage(item); }},
+                  h('img', {src: item.thumbUrl || item.url, alt: '', loading: 'lazy', decoding: 'async'}))))))]),
 
     // 图库预览：大图/播放器 + 上一张/下一张 + 打开原文件 + 复用参数（← → 翻页，Esc 关闭）。
     galleryView === null ? null : h('div', {

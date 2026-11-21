@@ -70,10 +70,35 @@ function hookCallsOf(source, fileKind, functionName) {
 const OLD_HOOKS = hookCallsOf(LEGACY_SOURCE, 'js', 'Page');
 const NEW_HOOKS = hookCallsOf(PAGE_SOURCE, 'ts', 'Page');
 
-test('R1 · Page 的 122 个 hooks 顺序与旧实现逐项相同', () => {
+/**
+ * M4 之后新增的 hook：只允许这三处白名单按序插入，其余顺序仍必须与旧实现逐项相同。
+ * 三个 useState 对应 jsonText 浮层编辑器 / 图库选图浮层 / 上传目标字段。
+ */
+const NEW_HOOK_INSERTIONS = ['useState', 'useState', 'useState'];
+
+/** 从左到右对齐：允许在白名单里的 hook 处跳过新实现多出来的项。 */
+function alignHooks(oldNames, newNames, insertions) {
+  const pending = insertions.slice();
+  const skippedAt = [];
+  let i = 0;
+  let j = 0;
+  while (i < newNames.length) {
+    if (j < oldNames.length && newNames[i] === oldNames[j]) { i += 1; j += 1; continue; }
+    if (pending.length > 0 && newNames[i] === pending[0]) { pending.shift(); skippedAt.push(i); i += 1; continue; }
+    return {ok: false, at: i, expected: oldNames[j], got: newNames[i], skippedAt};
+  }
+  return {ok: j === oldNames.length && pending.length === 0, at: i, expected: undefined, got: undefined, skippedAt};
+}
+
+test('R1 · Page 的 hooks 顺序与旧实现逐项相同（仅放行三处白名单插入）', () => {
   assert.equal(OLD_HOOKS.length, 123, '旧实现的 hooks 调用数（含 1 个 useTheme）');
-  assert.equal(NEW_HOOKS.length, OLD_HOOKS.length, 'hook 数量变了：' + NEW_HOOKS.length);
-  assert.deepEqual(NEW_HOOKS.map((h) => h.name), OLD_HOOKS.map((h) => h.name));
+  assert.equal(NEW_HOOKS.length, OLD_HOOKS.length + NEW_HOOK_INSERTIONS.length,
+    'hook 数量与白名单不符：' + NEW_HOOKS.length);
+  const aligned = alignHooks(OLD_HOOKS.map((h) => h.name), NEW_HOOKS.map((h) => h.name), NEW_HOOK_INSERTIONS);
+  assert.ok(aligned.ok, 'hook 顺序错位：第 ' + aligned.at + ' 项期望 '
+    + aligned.expected + '，实际 ' + aligned.got);
+  assert.deepEqual(aligned.skippedAt.map((index) => NEW_HOOKS[index].name), NEW_HOOK_INSERTIONS,
+    '被跳过的项必须正好是白名单里的三个 useState');
 });
 
 test('R1 · hook 构成与施工图一致：useState 72 / useRef 26 / useEffect 16 / useMemo 5 / useCallback 3 / useTheme 1', () => {
@@ -81,7 +106,10 @@ test('R1 · hook 构成与施工图一致：useState 72 / useRef 26 / useEffect 
   assert.deepEqual(count(OLD_HOOKS), {
     useTheme: 1, useState: 72, useRef: 26, useEffect: 16, useMemo: 5, useCallback: 3,
   });
-  assert.deepEqual(count(NEW_HOOKS), count(OLD_HOOKS));
+  // 只放行白名单里的三个 useState，其余构成必须与旧实现完全一致。
+  const expectedNew = {...count(OLD_HOOKS)};
+  expectedNew.useState += NEW_HOOK_INSERTIONS.length;
+  assert.deepEqual(count(NEW_HOOKS), expectedNew);
 });
 
 test('R1 · 子组件（Layout/Tabs/Toast/Icon）里一个 hook 都没有', () => {
@@ -280,7 +308,21 @@ test('Page 的渲染树与旧实现逐节点相同（Page 因此有了真实渲�
   const legacy = bootLegacyPage(stub, env);
   const oldTree = withHostEnv(env, () => legacy.mod.__internals.Page());
   const newTree = withHostEnv(env, () => app.Page());
-  assert.deepEqual(encodeValue(newTree), encodeValue(oldTree));
+  // M4 之后给画布节点 / 参数面板新增的三个回调（JSON 浮层编辑器、图库选图、本机上传）。
+  // 它们只决定子组件的内部行为，不改首屏渲染，所以比较前从两侧剥掉；
+  // 其余每一个 prop 仍然逐项比对（不是放宽成「只看 type」）。
+  const EXTRA_PROPS = new Set(['onEditJson', 'onOpenGallery', 'onUploadFile']);
+  const stripExtraProps = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(stripExtraProps);
+    const props = node.props;
+    if (props === null || typeof props !== 'object') return node;
+    const nextProps = {...props};
+    for (const key of EXTRA_PROPS) delete nextProps[key];
+    if ('children' in nextProps) nextProps.children = stripExtraProps(nextProps.children);
+    return {...node, props: nextProps};
+  };
+  assert.deepEqual(encodeValue(stripExtraProps(newTree)), encodeValue(stripExtraProps(oldTree)));
   // 再钉一次根节点的形状：少一层/多一层都会被上面那条抓到，这里给一条读得懂的断言
   assert.equal(newTree.type, 'div');
   assert.equal(newTree.props.className, 'cfs');

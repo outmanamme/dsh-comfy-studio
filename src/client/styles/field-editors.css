@@ -1,0 +1,25 @@
+/* jsonText 浮层编辑器 + image 双入口（field-editors.css）
+ * 这两块是 M4 之后新增的交互：节点卡片只有 270px，JSON 树与图片下拉都不能内联铺开。
+ * 因为它不属于 client.js 旧模板串，m4b5-styles.test.mjs 把它当作「扩展段」排除在字节对照之外。
+ */
+.cfs-jsonchip{display:flex;align-items:center;gap:5px;min-width:0;flex:1}
+.cfs-jsonchip-brief{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);font-variant-numeric:tabular-nums}
+.cfs-imgsrc{display:flex;align-items:center;gap:4px;min-width:0;flex:1}
+.cfs-imgsrc .cfs-input{flex:1;min-width:0}
+.cfs-jmask,.cfs-ipmask{display:flex;align-items:center;justify-content:center;padding:24px}
+.cfs-jeditor{width:min(780px,94vw);max-height:78vh;display:flex;flex-direction:column;
+  background:var(--cfs-surface);border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
+  box-shadow:var(--cfs-shadow-2);overflow:hidden}
+.cfs-jeditor-head{display:flex;align-items:center;gap:8px;padding:8px 10px;
+  border-bottom:1px solid var(--cfs-border);flex:none}
+.cfs-jeditor-body{flex:1;min-height:0;overflow:auto;padding:8px 10px;display:flex;flex-direction:column}
+.cfs-ipick{width:min(840px,94vw);max-height:78vh;display:flex;flex-direction:column;
+  background:var(--cfs-surface);border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
+  box-shadow:var(--cfs-shadow-2);overflow:hidden}
+.cfs-ipick-body{flex:1;min-height:0;overflow:auto;padding:8px;display:grid;gap:6px;
+  grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}
+.cfs-ipick-cell{padding:0;border:1px solid var(--cfs-border);background:var(--cfs-media-bg);
+  border-radius:var(--cfs-r);overflow:hidden;cursor:pointer;aspect-ratio:1;line-height:0}
+.cfs-ipick-cell img{width:100%;height:100%;object-fit:cover;display:block}
+.cfs-ipick-cell:hover{border-color:var(--cfs-accent-strong)}

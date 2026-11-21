@@ -22,9 +22,30 @@ export interface WidgetProps {
   row: any;
   value?: any;
   onChange: (next: any) => void;
+  /** jsonText 输入：不内联铺树，交给 Page 的浮层编辑器。 */
+  onEditJson?: any;
+  /** image 类输入（spec.imageUpload）：从图库挑一张。 */
+  onOpenGallery?: any;
+  /** image 类输入：从本机选文件上传。 */
+  onUploadFile?: any;
 }
 
-export function Widget({row, value, onChange}: WidgetProps) {
+/** jsonText 的紧凑摘要：节点卡片只有 270px，整棵树铺开会把卡片撑到 800px。 */
+export function jsonBriefText(text: any): string {
+  const raw = typeof text === 'string' ? text.trim() : '';
+  if (raw === '') return '空';
+  const size = raw.length < 1024 ? raw.length + ' 字符' : (raw.length / 1024).toFixed(1) + ' KB';
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return '数组 · ' + parsed.length + ' 项 · ' + size;
+    if (parsed !== null && typeof parsed === 'object') return '对象 · ' + Object.keys(parsed).length + ' 键 · ' + size;
+    return typeof parsed + ' · ' + size;
+  } catch {
+    return 'JSON 文本 · ' + size + '（待修正）';
+  }
+}
+
+export function Widget({row, value, onChange, onEditJson, onOpenGallery, onUploadFile}: WidgetProps) {
   const spec = row.spec || {};
   const seed = /seed/i.test(row.name);
 
@@ -40,16 +61,29 @@ export function Widget({row, value, onChange}: WidgetProps) {
   // 节点定义里是 STRING，内容是整份结构，塞进单行 input 等于让人手写 JSON。
   const jsonTextMode = typeof spec.jsonText === 'string' ? spec.jsonText : '';
   if (jsonTextMode !== '' && (value === undefined || value === null || typeof value === 'string')) {
-    return h('div', {className: 'fill', style: {alignItems: 'stretch'}},
-      h(JsonTextTree, {
-        text: value, onChange, mode: jsonTextMode,
-        seed: spec.jsonSeed, arrayItem: spec.jsonArrayItem,
-        compact: true, maxNodes: 200,
-      }));
+    return h('div', {className: 'cfs-jsonchip'},
+      h('span', {className: 'cfs-jsonchip-brief', title: '在浮层里编辑（' + jsonTextMode + '）'}, jsonBriefText(value)),
+      h('button', {type: 'button', className: 'cfs-mini', title: '打开 JSON 编辑器',
+        onClick: () => onEditJson && onEditJson({text: value, mode: jsonTextMode,
+          seed: spec.jsonSeed, arrayItem: spec.jsonArrayItem})}, '编辑'));
   }
   if (spec.kind === 'combo') {
     const options = spec.options || [];
     const current = value === undefined || value === null ? '' : String(value);
+    // image 类输入：不再让人去翻 ComfyUI input 目录的下拉，给两个入口（图库 / 本机上传）。
+    if (spec.imageUpload === true) {
+      return h('div', {className: 'cfs-imgsrc'},
+        h('button', {type: 'button', className: 'cfs-mini',
+          title: '从图库选一张（会复制进 ComfyUI 的 input 目录）',
+          onClick: () => onOpenGallery && onOpenGallery()}, '图库'),
+        h('button', {type: 'button', className: 'cfs-mini',
+          title: '从本机选文件上传',
+          onClick: () => onUploadFile && onUploadFile()}, '上传'),
+        h('select', {className: 'cfs-input', value: current, title: current,
+          onChange: (event: any) => onChange(event.target.value)},
+          options.length === 0 ? h('option', {value: ''}, '（无选项）') : null,
+          options.map((option: any) => h('option', {key: String(option), value: String(option)}, String(option)))));
+    }
     return h('div', {className: 'fill'},
       h('select', {className: 'cfs-input', value: current, onChange: (event: any) => onChange(event.target.value)},
         options.length === 0 ? h('option', {value: ''}, '（无选项）') : null,
@@ -120,9 +154,13 @@ export interface NodeCardProps {
   onDisconnect: any;
   onRename: any;
   onResize: any;
+  /** jsonText 输入 → Page 打开浮层编辑器；image 输入 → 图库选择 / 本机上传。 */
+  onEditJson?: any;
+  onOpenGallery?: any;
+  onUploadFile?: any;
 }
 
-export function NodeCard({id, node, def, selected, running, progress, outputs, mediaOf, onPreview, onSelect, onDragStart, onPortDown, onValue, onDisconnect, onRename, onResize}: NodeCardProps) {
+export function NodeCard({id, node, def, selected, running, progress, outputs, mediaOf, onPreview, onSelect, onDragStart, onPortDown, onValue, onDisconnect, onRename, onResize, onEditJson, onOpenGallery, onUploadFile}: NodeCardProps) {
   const [editing, setEditing] = useState(false);
   const size = measure(node, def);
   const title = (node.__ui && node.__ui.title) || (def ? id + ' · ' + node.class_type : node.class_type);
@@ -219,7 +257,11 @@ export function NodeCard({id, node, def, selected, running, progress, outputs, m
               h('b', {}, '← ' + value[0] + (Number(value[1]) > 0 ? ':' + value[1] : '')),
               h('button', {title: '断开连线', onPointerDown: (event: any) => event.stopPropagation(),
                 onClick: () => onDisconnect(id, row.name)}, '✕'))
-          : h(Widget, {row, value, onChange: (next: any) => onValue(id, row.name, next)}))),
+          : h(Widget, {row, value,
+            onChange: (next: any) => onValue(id, row.name, next),
+            onEditJson: (payload: any) => onEditJson && onEditJson(id, row.name, payload),
+            onOpenGallery: () => onOpenGallery && onOpenGallery(id, row.name),
+            onUploadFile: () => onUploadFile && onUploadFile(id, row.name)}))),
       outRows.map(({output, index, top}) => h('div', {key: 'out' + index, className: 'cfs-row', style: {height: ROW}},
         h('span', {className: 'cfs-oname', style: {color: TYPE_COLOR[output.type] || 'var(--cfs-text-dim)'}, title: output.type + ' · 槽位 ' + index}, output.name),
         h(MediaChip, {item: outMedia[index], onPreview}),

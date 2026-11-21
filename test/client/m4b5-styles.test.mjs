@@ -97,12 +97,31 @@ test('把四个基元放回原位后，12 个文件按 index.ts 的顺序拼接 
   assert.equal(strip(concatenated), strip(LEGACY_CSS), '两边各抽掉 §3.3 的 8 行后必须逐字节相等');
 });
 
-/** 从 styles/index.ts 读出 CSS_SEGMENTS 的顺序（唯一真源）。 */
+/**
+ * M4 之后新增的样式段：它们没有对应的 client.js 行区间，所以不进字节对照，
+ * 但必须在 CSS_SEGMENTS 里排在 12 个旧段之后（否则会改变旧段的级联结果）。
+ */
+const EXTRA_SEGMENTS = ['field-editors.css'];
+
+/** 从 styles/index.ts 读出 CSS_SEGMENTS 的顺序（唯一真源），只返回参与字节对照的旧段。 */
 function segmentOrder() {
   const source = readFileSync(resolve(STYLES_DIR, 'index.ts'), 'utf8');
   const tail = source.slice(source.indexOf('CSS_SEGMENTS'));
-  return [...tail.matchAll(/\{file: '([^']+)'/g)].map((match) => match[1]);
+  return [...tail.matchAll(/\{file: '([^']+)'/g)].map((match) => match[1])
+    .filter((name) => !EXTRA_SEGMENTS.includes(name));
 }
+
+/** 扩展段必须真的登记过，且排在所有旧段之后。 */
+test('扩展段（M4 后新增）只在旧段之后追加，不插进旧段中间', () => {
+  const source = readFileSync(resolve(STYLES_DIR, 'index.ts'), 'utf8');
+  const tail = source.slice(source.indexOf('CSS_SEGMENTS'));
+  const all = [...tail.matchAll(/\{file: '([^']+)'/g)].map((match) => match[1]);
+  const firstExtra = all.findIndex((name) => EXTRA_SEGMENTS.includes(name));
+  if (firstExtra >= 0) {
+    assert.equal(firstExtra, RANGES.length, '扩展段必须紧跟在最后一个旧段之后');
+    assert.deepEqual(all.slice(firstExtra), EXTRA_SEGMENTS, '扩展段的顺序应与白名单一致');
+  }
+});
 
 test('级联顺序（R3）：端口色覆写最后、视觉细化层倒数第二、亮色覆盖在暗色令牌之后', () => {
   const order = segmentOrder();

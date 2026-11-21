@@ -41,6 +41,9 @@ import galleryCss from './gallery.css';
 import jobsCss from './jobs.css';
 import appRefineCss from './app-refine.css';
 import portsCss from './ports.css';
+// M4 之后新增的交互（JSON 浮层编辑器 / image 双入口）：不在 client.js 旧模板串里，
+// 必须排在 12 个旧段之后，m4b5-styles.test.mjs 的字节对照只认前 12 段。
+import fieldEditorsCss from './field-editors.css';
 
 /** 一段样式：文件名、它在 client.js 里的源行区间、以及 text loader 读进来的原文。 */
 export interface CssSegment {
@@ -63,6 +66,7 @@ export const CSS_SEGMENTS: readonly CssSegment[] = [
   {file: 'jobs.css', source: 'client.js 631-730', text: jobsCss},
   {file: 'app-refine.css', source: 'client.js 731-780', text: appRefineCss},
   {file: 'ports.css', source: 'client.js 781-783', text: portsCss},
+  {file: 'field-editors.css', source: 'M4 后新增：JSON 浮层编辑器 / image 双入口', text: fieldEditorsCss},
 ];
 
 /**

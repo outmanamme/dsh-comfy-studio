@@ -18,9 +18,13 @@ export interface InspectorProps {
   onRename: any;
   onDelete: any;
   onFocus: any;
+  /** 传给 Widget：jsonText 浮层编辑器 / image 图库选择 / 本机上传。 */
+  onEditJson?: any;
+  onOpenGallery?: any;
+  onUploadFile?: any;
 }
 
-export function Inspector({node, id, def, onValue, onDisconnect, onRename, onDelete, onFocus}: InspectorProps) {
+export function Inspector({node, id, def, onValue, onDisconnect, onRename, onDelete, onFocus, onEditJson, onOpenGallery, onUploadFile}: InspectorProps) {
   if (!node) {
     return h('div', {className: 'cfs-right'},
       h('div', {className: 'cfs-h'}, '参数'),
@@ -54,7 +58,11 @@ export function Inspector({node, id, def, onValue, onDisconnect, onRename, onDel
             linked
               ? h('div', {className: 'cfs-linktag'}, h('b', {}, '← ' + value[0] + ':' + (value[1] || 0)),
                   h('button', {onClick: () => onDisconnect(id, row.name)}, '断开'))
-              : h(Widget, {row, value, onChange: (next: any) => onValue(id, row.name, next)}));
+              : h(Widget, {row, value,
+                onChange: (next: any) => onValue(id, row.name, next),
+                onEditJson: (payload: any) => onEditJson && onEditJson(id, row.name, payload),
+                onOpenGallery: () => onOpenGallery && onOpenGallery(id, row.name),
+                onUploadFile: () => onUploadFile && onUploadFile(id, row.name)}));
         }),
         size.rows.outputs.length > 0 ? h('div', {className: 'cfs-field'},
           h('div', {className: 'cfs-label'}, h('b', {}, '输出')),

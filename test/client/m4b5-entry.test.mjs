@@ -99,7 +99,9 @@ function expectedCssText() {
   const source = readFileSync(resolve(STYLES_DIR, 'index.ts'), 'utf8');
   const tail = source.slice(source.indexOf('CSS_SEGMENTS'));
   const order = [...tail.matchAll(/\{file: '([^']+)'/g)].map((match) => match[1]);
-  assert.equal(order.length, 12, 'CSS_SEGMENTS 不是 12 段');
+  // 12 段是 client.js 旧模板串的归属；M4 之后允许在末尾追加扩展段（不含旧行区间）。
+  const EXTRA = ['field-editors.css'];
+  assert.equal(order.filter((name) => !EXTRA.includes(name)).length, 12, '旧的 12 段必须还在');
   return '\n' + order.map((name) => readFileSync(resolve(STYLES_DIR, name), 'utf8')).join('') + '\n';
 }
 
