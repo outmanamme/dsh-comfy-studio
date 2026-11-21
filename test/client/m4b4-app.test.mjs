@@ -127,10 +127,14 @@ test('R2 · 25 个 useRef 仍在 Page 体内，且 key ref 的读写点没被搬
   assert.equal(OLD_HOOKS.filter((h) => h.name === 'useRef').length, 26);
   const bridges = ['wfRef', 'viewRef', 'selectedRef', 'nodesRef', 'undoRef', 'redoRef', 'dragRef',
     'saveRef', 'nameRef', 'libIdRef', 'modeRef', 'toastRef', 'galleryReqSeq'];
+  // 白名单只放行「修复 bug 时新增的读取点」，其余 ref 仍要求与旧实现逐字相等：
+  // wfRef +1 来自 validate() 的空画布守卫（读当前工作流判空），是 D2 修复的必要读取。
+  const allowedExtra = {wfRef: 1};
   for (const name of bridges) {
     const oldCount = refUseCount(LEGACY_SOURCE, 'js', name);
     const newCount = refUseCount(PAGE_SOURCE, 'ts', name);
-    assert.equal(newCount, oldCount, name + ' 的引用次数变了（旧 ' + oldCount + ' / 新 ' + newCount + '）');
+    assert.equal(newCount, oldCount + (allowedExtra[name] || 0),
+      name + ' 的引用次数变了（旧 ' + oldCount + ' / 新 ' + newCount + '）');
   }
   // 拖拽相关回调仍在 Page 体内（它们读 ref 拿最新值；挪到子组件就会变成上一帧快照）
   for (const fn of ['applyDrag', 'endDrag', 'onPortDown', 'nearestPort', 'onCanvasDown', 'onNodeDragStart']) {

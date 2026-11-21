@@ -117,6 +117,15 @@ export function layout(workflow: Workflow): Workflow {
  * UI 格式：widgets_values 顺序对位 + links 表还原连线（seed 后面那个 fixed/randomize 要跳过）。
  * 两种都不是就抛 —— 调用方会把 message 直接显示给用户。
  */
+/**
+ * 这份值能不能当作「图」载入：null / 非对象 / 数组 / 没有键一律算没有图。
+ * 放在 normalize 之前判断，因为 normalize({}) 会抛「无法识别的格式」。
+ */
+export function isEmptyGraph(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return true;
+  return Object.keys(value as Record<string, unknown>).length === 0;
+}
+
 export function normalize(raw: any, nodes: Record<string, any>): Workflow {
   if (!raw || typeof raw !== 'object') throw new Error('不是合法的工作流 JSON');
   const isApi = Object.values(raw).some((value: any) => value && typeof value === 'object' && typeof value.class_type === 'string');
@@ -183,4 +192,21 @@ export function normalize(raw: any, nodes: Record<string, any>): Workflow {
     throw new Error('无法识别的格式：既不是 API 格式也不是 UI 格式');
   }
   return layout(workflow);
+}
+
+
+/**
+ * 把任意来源的 workflow 收成「能载入画布的图」，载不进就返回 null。
+ * normalize 的抛错不属于调用方能处理的失败（它是数据形状问题），
+ * 让它冒到 click handler 只会得到一条控制台异常；这里统一兜住，
+ * 由调用方走既有的「这条记录没有可用的节点图」提示分支。
+ */
+export function normalizeGraphSafe(raw: unknown, nodes: Record<string, any>): Workflow | null {
+  if (isEmptyGraph(raw)) return null;
+  try {
+    const wf = normalize(raw, nodes);
+    return Object.keys(wf).length === 0 ? null : wf;
+  } catch {
+    return null;
+  }
 }

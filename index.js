@@ -1257,9 +1257,13 @@ async function handleQueueOp(req, res) {
   sendJson(res, 200, { ok: true, deleted: ids });
 }
 
-async function prepareWorkflow(body, client) {
+export async function prepareWorkflow(body, client) {
   const raw = body.workflow;
-  if (!raw) throw new ComfyError('缺少 workflow', 400);
+  // 空对象/空数组/标量都按「没有 workflow」处理：否则 normalizeWorkflow 会抛普通 Error，
+  // 调用方按 500 收口，用户看到的是 Internal Server Error 而不是能读的提示。
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length === 0) {
+    throw new ComfyError('缺少 workflow：画布是空的，先加节点或从模板/库载入', 400);
+  }
   let nodes;
   if (body.skipValidation !== true && client !== undefined) {
     nodes = await nodeSchema(client);

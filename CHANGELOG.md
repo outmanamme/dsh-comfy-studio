@@ -2,6 +2,11 @@
 
 ## 1.0.0 — 2026-11-21
 
+### 修复：E2E 全量测试发现的两处
+
+- **点击缺少节点图的运行记录会抛异常**：`record.workflow` 为 `{}` 的记录（旧版瘦身 / 运行中占位）点开时，`openWorkflowOnCanvas` 先 `normalize({})` 再判空，异常直接冒到 click handler——控制台报「无法识别的格式」，画布不变、也没有提示。现在空图在 `normalize` 之前用 `isEmptyGraph()` 拦下，落到既有的「这条记录没有可用的节点图」提示。
+- **空画布点「校验」换回 500**：前端把空对象发给 `POST prompt`，服务端 `prepareWorkflow` 只判 `!raw`，`{}` 是 truthy，于是 `normalizeWorkflow` 抛普通 Error 被当成 500，面板把技术文案原样弹给用户。现在前端空画布本地拦截（提示先加节点或载入模板），服务端对 `{}` / `[]` / 标量一律 400「缺少 workflow」。
+
 架构重构（M0–M6）。**Agent 调用面与 HTTP 契约零变化**：16 个 `comfy_*` 工具的名字/参数/schema 逐字不变，33 条路由的路径/方法/响应字段逐条对齐。
 
 ### 存储层：文件系统 → SQLite

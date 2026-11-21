@@ -45,7 +45,7 @@ import { isWidget } from '../shared/format.ts';
 import { clampBottomHeight, clampSidebarWidth, readFlag, readSize, writeFlag, writeSize } from '../shared/persist.ts';
 import { TYPE_COLOR } from '../features/graph/constants.ts';
 import { hitsInBox, portPoint } from '../features/graph/geometry.ts';
-import { layout, linkPath, nextId, normalize } from '../features/graph/model.ts';
+import { isEmptyGraph, layout, linkPath, nextId, normalize, normalizeGraphSafe } from '../features/graph/model.ts';
 import { canvasShortcutAllowed } from '../features/graph/drag.ts';
 import { Inspector, dependsOn } from '../features/graph/Inspector.ts';
 import { GraphBar } from '../features/graph/GraphBar.ts';
@@ -1530,6 +1530,11 @@ export function Page() {
   }
 
   async function validate() {
+    // 空画布没有可校验的东西：本地拦下，别把空对象发给服务端换回一条 4xx 技术文案。
+    if (isEmptyGraph(wfRef.current)) {
+      notify('画布是空的：先加节点，或从「模板/库」载入一张图', 'err');
+      return;
+    }
     setBusy('校验中…');
     try {
       const data = await api('POST', 'prompt', {workflow: wfRef.current, validateOnly: true});
@@ -1635,9 +1640,10 @@ export function Page() {
    */
   function openWorkflowOnCanvas(workflow?: any, label?: any, runInfo?: any) {
     const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : null;
-    if (graph === null) return false;
-    const wf = normalize(graph, nodesRef.current);
-    if (Object.keys(wf).length === 0) return false;
+    // 形状守卫挡不住「非空但不是图」（{foo:1} 这类），normalize 会抛错并冒到 click handler；
+    // 所以异常边界一起收进 normalizeGraphSafe：载不进就返回 null，由调用方给可读提示。
+    const wf = normalizeGraphSafe(graph, nodesRef.current);
+    if (wf === null) return false;
     pushUndo();
     setWorkflow(wf);
     setSelected([]);
