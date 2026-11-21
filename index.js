@@ -2124,6 +2124,60 @@ async function handleRecipeRun(req, res) {
  *    字节一个不变。
  * ui 一律先过 normalizeUi：非法 ui 在写任何文件之前就以 400 失败。
  */
+/**
+ * 配方保存的唯一实现：HTTP POST /recipe/save 与工具 comfy_recipe_save 都调它。
+ *
+ * 两条入口的差别只允许是「回执怎么拼」——workflowId 校验、写盘、ui 推导必须同一套，
+ * 否则会出现「工具里打错 workflowId 报 404、HTTP 传同一个 id 却静默存下去」这种分叉。
+ *
+ * @param {{kind?: string, name?: string, label?: string, workflow: object, bind?: object,
+ *   params?: object, output?: object, ui?: object, workflowId?: string}} input
+ * @returns {{saved: {id: string, kind: string, name: string, path: string}, ui: object, derivedUi: boolean}}
+ */
+export function saveRecipeCore(input = {}) {
+  const wanted = typeof input.workflowId === 'string' ? input.workflowId.trim() : '';
+  if (wanted !== '') {
+    let found;
+    try {
+      found = readWorkflow(wanted);
+    } catch (error) {
+      // 只把「找不到」改写成 404；模板 JSON 解析失败之类原样抛，别伪装成 404 掩盖真因。
+      if (error instanceof ComfyError && error.status === 404) {
+        throw new ComfyError('找不到工作流 ' + wanted + '：workflowId 要用库 id、模板 id 或 wf-<签名>', 404);
+      }
+      throw error;
+    }
+    const wantSig = workflowSignature(found.workflow);
+    const gotSig = workflowSignature(input.workflow);
+    if (wantSig !== gotSig) {
+      throw new ComfyError('配方的结构签名 ' + gotSig + ' 与工作流 ' + wanted + ' 的 ' + wantSig + ' 不一致', 400);
+    }
+  }
+  // ui 先规范化再做任何写入：坏 ui 不该留下半份配方。
+  const explicitUi = input.ui === undefined || input.ui === null ? undefined : normalizeUi(input.ui);
+  const saved = saveRecipe({
+    kind: input.kind,
+    name: input.name,
+    label: input.label,
+    workflow: input.workflow,
+    bind: input.bind ?? {},
+    params: input.params,
+    output: input.output,
+  });
+  // 不传 ui 就按配方推导：两条入口同一行为。HTTP 以前不推导，从面板存出来的配方
+  // 因此在创作台里没有表单定义，只能用工作流模式打开。
+  const effectiveUi = explicitUi ?? normalizeUi(deriveUi({
+    kind: input.kind,
+    name: input.name,
+    workflow: input.workflow,
+    bind: input.bind ?? {},
+    params: input.params,
+    output: input.output,
+  }));
+  saveRecipeUi(saved.id, effectiveUi);
+  return { saved, ui: effectiveUi, derivedUi: explicitUi === undefined };
+}
+
 async function handleRecipeSave(req, res) {
   if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
   const body = (await readBody(req)) ?? {};
@@ -2136,7 +2190,8 @@ async function handleRecipeSave(req, res) {
     sendJson(res, 200, saveRecipeUi(id, ui));
     return;
   }
-  const saved = saveRecipe({
+  // 与工具同一条实现：body.workflowId 也在这里断言，不再是「HTTP 传了也不理」。
+  const { saved } = saveRecipeCore({
     kind: body.kind,
     name: body.name,
     label: body.label,
@@ -2144,8 +2199,9 @@ async function handleRecipeSave(req, res) {
     bind: body.bind,
     params: body.params,
     output: body.output,
+    ui,
+    workflowId: body.workflowId,
   });
-  if (ui) saveRecipeUi(saved.id, ui);
   sendJson(res, 200, { saved: true, id: saved.id, kind: saved.kind, name: saved.name });
 }
 
@@ -3787,25 +3843,15 @@ export function toolSet() {
             throw new ComfyError('配方的结构签名 ' + gotSig + ' 与工作流 ' + wantedWf + ' 的 ' + wantSig + ' 不一致', 400);
           }
         }
-        // ui 先规范化再做任何写入：和 HTTP 路由同一条规矩，坏 ui 不该留下半份配方。
-        const ui = args.ui === undefined || args.ui === null ? undefined : normalizeUi(args.ui);
-        const saved = saveRecipe({
-          kind: args.kind,
-          name: args.name,
-          label: args.label,
-          workflow: args.workflow,
-          bind: args.bind ?? {},
-          params: args.params,
-          output: args.output,
-        });
-        // 没显式给 ui 就按配方内容推导一份落盘：否则这份配方在创作台里没有表单定义，
-        // 用户从画布存出来的配方永远只能用工作流模式。显式给了 ui 就不覆盖（尊重调用方）。
-        const effectiveUi = ui ?? normalizeUi(deriveUi({ kind: args.kind, name: args.name, workflow: args.workflow, bind: args.bind ?? {}, params: args.params, output: args.output }));
-        saveRecipeUi(saved.id, effectiveUi);
+        // 校验与写盘全在 saveRecipeCore：这个工具与 HTTP /recipe/save 是同一套 CRUD。
+        const { saved, ui, derivedUi } = saveRecipeCore(args);
         return {
           status: 'saved',
+          id: saved.id,
+          name: saved.name,
+          path: saved.path,
           message: `已保存配方 ${saved.name}（id=${saved.id}）到 ${saved.path}`
-            + (ui ? `，ui 共 ${effectiveUi.fields.length} 个字段` : `，已按配方自动推导 ui（${effectiveUi.fields.length} 个字段）`),
+            + (derivedUi ? `，已按配方自动推导 ui（${ui.fields.length} 个字段）` : `，ui 共 ${ui.fields.length} 个字段`),
         };
       },
     }),
@@ -4100,7 +4146,46 @@ export function apply(ctx) {
   // connection 是可选服务：cordis 的 inject 是全有或全无，把 connection 写进依赖数组会让
   // 没有它的宿主连回退注册都不执行（scripts/host-smoke.mjs 的 [2b] 专门测这个场景），
   // 所以这里只硬依赖 webServer，connection 用同一个 owner 探测。
-  ctx.inject(['webServer'], (owner) => registerHttp(owner, owner.get('connection')));
+  ctx.inject(['webServer'], (owner) => {
+    // connection 是可选服务：cordis 的 inject 全有或全无，写进依赖数组会让没有它的宿主
+    // 连回退注册都不执行（host-smoke 的 [2b] 专测这个场景），所以仍然只硬依赖 webServer。
+    //
+    // 但它**晚于** webServer 就绪：启动瞬间 owner.get('connection') 是 undefined（cordis 的
+    // get 默认 strict，提供者 fiber 未 active 时返回 undefined），一站到底就会永久落到
+    // webServer exact 回退分支。所以给一个短窗口重探：探到 fetch 注册表就优先用它，超时才回退。
+    const probeBudgetMs = Number.isFinite(Number(process.env.CFS_CONNECTION_PROBE_MS)) && Number(process.env.CFS_CONNECTION_PROBE_MS) >= 0
+      ? Number(process.env.CFS_CONNECTION_PROBE_MS)
+      : 3000;
+    const probeStepMs = 50;
+    let settled = false;
+    let timer;
+    const settle = (connection) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      registerHttp(owner, connection);
+    };
+    const probe = (elapsed) => {
+      if (settled) return;
+      // 插件被卸载/宿主已撤掉 webServer：停止探测，别对着死 owner 注册。
+      if (owner.get('webServer') === undefined) {
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        return;
+      }
+      const connection = owner.get('connection');
+      if (connection !== undefined && connection.fetch !== undefined && typeof connection.fetch.register === 'function') {
+        settle(connection);
+        return;
+      }
+      if (elapsed >= probeBudgetMs) {
+        settle(connection);
+        return;
+      }
+      timer = setTimeout(() => probe(elapsed + probeStepMs), probeStepMs);
+    };
+    probe(0);
+  });
 
   // 面板票据注入：与 /api 路由同一条 webServer 通道，页面加载时就能拿到。
   injectTicket(ctx);

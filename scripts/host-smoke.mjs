@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 
 // 隔离到临时 DSH_HOME：/output 用例绝不写进真实的 ~/.dsh/comfy-studio/outputs。
@@ -19,6 +19,9 @@ const SANDBOX = join(tmpdir(), `dsh-host-smoke-${process.pid}`);
 // 覆盖之前先记下真实 home：创作台路由要拿真配方库当基准（只读复制进沙箱）。
 const REAL_HOME = process.env.DSH_HOME ?? join(homedir(), '.dsh');
 process.env.DSH_HOME = SANDBOX;
+// 这个桩宿主的 connection 是同步可用的：探测窗口设 0，让「有 connection」与「没有 connection」
+// 两种情况都立刻定型，用例不必等 3 秒。真实宿主用默认的 3000ms 等它晚到的 connection。
+process.env.CFS_CONNECTION_PROBE_MS = '0';
 console.log('临时 DSH_HOME：' + SANDBOX);
 // resolveConnection 没有 config.json 会抛「路径没配置」；沙箱里给一份最小配置，
 // 端口由各用例自己的 COMFY_STUDIO_BASE 钉住，这里不会被真的连上。
@@ -404,19 +407,33 @@ await check('单条 connection 注册失败不连坐：其余 32 个 path 仍注
 });
 
 await check('协议不支持 connection 时也退回 webServer', () => {
-  const fb = { routes: [], connection: [], tools: [], skills: [] };
-  const ctx = makeContext({ ...fb });
-  ctx.get('connection').fetch = undefined;
-  apply(ctx);
-  assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 35);
+  const prev = process.env.CFS_CONNECTION_PROBE_MS;
+  // 探测窗口设 0：这条测的是「探不到就立刻回退」，不是「等 3 秒再回退」。
+  process.env.CFS_CONNECTION_PROBE_MS = '0';
+  try {
+    const fb = { routes: [], connection: [], tools: [], skills: [] };
+    const ctx = makeContext({ ...fb });
+    ctx.get('connection').fetch = undefined;
+    apply(ctx);
+    // 回退分支按 path 合并后注册 33 个 path：35 条路由里 queue / library 各把 GET+POST 合成一条。
+    assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 33);
+  } finally {
+    if (prev === undefined) delete process.env.CFS_CONNECTION_PROBE_MS; else process.env.CFS_CONNECTION_PROBE_MS = prev;
+  }
 });
 
 await check('connection 缺席时回退：35 条仍注册到 webServer', () => {
+  const prev = process.env.CFS_CONNECTION_PROBE_MS;
+  process.env.CFS_CONNECTION_PROBE_MS = '0';
   const fb = { routes: [], connection: [], tools: [], skills: [] };
-  apply(makeContext({ ...fb, withConnection: false }));
+  try {
+    apply(makeContext({ ...fb, withConnection: false }));
+  } finally {
+    if (prev === undefined) delete process.env.CFS_CONNECTION_PROBE_MS; else process.env.CFS_CONNECTION_PROBE_MS = prev;
+  }
   assert.equal(fb.connection.length, 0, '没有 connection 服务时不该往它上面注册');
   const api = fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/'));
-  assert.equal(api.length, 35, '回退路径注册了 ' + api.length + ' 条');
+  assert.equal(api.length, 33, '回退路径注册了 ' + api.length + ' 个 path（35 条路由合并掉 queue/library 的重复方法）');
   for (const route of api) {
     assert.equal(route.kind, 'exact', route.path);
     assert.equal(typeof route.handler, 'function', route.path);
@@ -1245,7 +1262,8 @@ await check('comfy_recipe_run 成功后写 <stateDir>/outputs/.meta/<taskId>.jso
     assert.equal(meta.kind, 'image');
     assert.deepEqual(meta.params, { width: 640, height: 384 }, '侧车记的应是这次实际发送的 params');
     assert.deepEqual(meta.files, [result.files[0], result.files[1]], 'files 应是绝对路径 + 播放地址');
-    assert.equal(meta.files[0], join(STATE_DIR, 'outputs', 'images', TOOL_TASK_ID + '.png'));
+    // 单收集者之后产物统一走 v2 命名（<taskId>__s<node>-<index>），不再是裸 taskId。
+    assert.equal(basename(meta.files[0]), TOOL_TASK_ID + '__s2-0.png');
     assert.equal(Number.isNaN(Date.parse(meta.startedAt)), false, 'startedAt 应是 ISO 时间：' + meta.startedAt);
     assert.equal(Number.isFinite(meta.elapsed), true, 'elapsed 应是数字：' + meta.elapsed);
     assert.equal(result.metaError, undefined, '成功写侧车时不该有 metaError');
@@ -1266,7 +1284,7 @@ await check('comfy_recipe_run 成功后写 <stateDir>/outputs/.meta/<taskId>.jso
     assert.ok(['queued', 'running', 'done'].includes(toolRun.status), '状态：' + toolRun.status);
   } finally {
     await new Promise((resolve) => fake.server.close(resolve));
-    rmSync(join(STATE_DIR, 'outputs', 'images', TOOL_TASK_ID + '.png'), { force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(join(STATE_DIR, 'outputs', 'images', TOOL_TASK_ID + '__s2-0.png'), { force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -1288,7 +1306,7 @@ await check('侧车目录不可写时工具仍成功，只附 metaError（非致
   } finally {
     await new Promise((resolve) => fake.server.close(resolve));
     rmSync(toolMetaDir, { force: true, maxRetries: 5, retryDelay: 50 });
-    rmSync(join(STATE_DIR, 'outputs', 'images', TOOL_TASK_ID + '.png'), { force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(join(STATE_DIR, 'outputs', 'images', TOOL_TASK_ID + '__s2-0.png'), { force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

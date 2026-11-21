@@ -235,7 +235,7 @@ export async function submitTracked(input = {}, hooks = {}) {
     // 非阻塞提交 ≠ 不收集：后台把这条任务等完、落盘、写侧车，调用方立刻拿回 promptId。
     // done 同时交出去：需要「等它收完」的调用方（配方运行）直接 await 它，不要再收一遍。
     // 没有保存类节点的图不会产出任何东西：起一条 6 小时的后台等待纯属浪费。
-    const done = planned.length === 0
+    const done = plan.length === 0
       ? Promise.resolve({ status: 'done', outputs: [] })
       : backgroundCollect({ client, stateDir, promptId: id, wait, source, origin });
     return {
@@ -267,7 +267,7 @@ export async function submitTracked(input = {}, hooks = {}) {
   if (result === undefined || result === null || result.status === 'timeout') {
     // 等不到 ≠ 不收集：任务还在队列里跑。长视频（H3 一条 5-10 分钟）永远等不满 wait_seconds，
     // 不转后台就必然丢产物——图库空、/output 404，只剩一个 prompt_id。
-    const done = planned.length === 0
+    const done = plan.length === 0
       ? Promise.resolve({ status: 'done', outputs: [] })
       : backgroundCollect({ client, stateDir, promptId: id, wait, source, origin });
     return { promptId: id, requestId, status: 'queued', planned: planned.length, outputs: [], timeout: true, done };
