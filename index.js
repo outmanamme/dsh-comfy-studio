@@ -3621,7 +3621,8 @@ export function toolSet() {
           tags: Array.isArray(args.tags) ? args.tags : [],
           workflow: args.workflow,
         });
-        return { status: 'saved', message: `已保存 ${entry.name}（id=${entry.id}）到 ${entry.path}` };
+        // id / path 必须回给调用方：从 message 里正则捞 id 是踩过坑的（取错就删错同签名条目）。
+        return { status: 'saved', id: entry.id, name: entry.name, path: entry.path, message: `已保存 ${entry.name}（id=${entry.id}）到 ${entry.path}` };
       },
     }),
     tool({
