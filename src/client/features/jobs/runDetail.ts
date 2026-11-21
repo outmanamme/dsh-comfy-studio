@@ -79,7 +79,15 @@ export function runDetailSections(input: any, view: any) {
         title: '把这张图载入画布：在画布上看它跑到哪个节点、产出了什么',
         onClick: () => onLoadCanvas(record),
       }, '载入画布')
-      : null,
+      // 被旧版本瘦身过的记录（workflowSlim）：图已经被清成 {}，载入画布无从做起。
+      // 以前这里是静默 null → 用户只看到「没有选项」，不知道是数据没了还是按钮坏了。
+      // 现在明确说清原因，且不提供点了会失败的入口。
+      : record.workflowSlim === true
+        ? h('span', {
+          key: 'slim', className: 'cfs-tag',
+          title: '这条记录的节点图在旧版本中已被精简（只剩节点表），无法载入画布；新任务不会再出现这种情况',
+        }, '图已精简 · 无法载入画布')
+        : null,
     h('button', {
       key: 'del', type: 'button', className: 'cfs-btn',
       style: {marginLeft: 'auto', opacity: options.busy === true ? 0.5 : 1},

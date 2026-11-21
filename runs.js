@@ -518,17 +518,17 @@ export function pruneRuns(stateDir, options = {}) {
     [...(options?.protectedIds ?? [])].map((id) => safeId(id)).filter((id) => id !== ''),
   );
   const records = readAll(stateDir);
-  let slimmed = 0;
-  for (const record of records) {
-    if (!protectedIds.has(record.promptId) || record.workflowSlim === true) continue;
-    const { workflow, ...rest } = record;
-    try {
-      writeRun(stateDir, { ...rest, workflow: {}, workflowSlim: true, updatedAt: new Date().toISOString() });
-      slimmed += 1;
-    } catch {
-      /* 瘦身失败不影响剪枝本身 */
-    }
-  }
+  /**
+   * 这里**不再**对受保护的记录做 workflowSlim（历史设计：丢掉几十 KB 的 workflow 省磁盘）。
+   *
+   * 为什么撤销：workflow 是「载入画布」唯一的输入。一旦被清成 {}，
+   * 面板里那条记录就只剩节点表，载入画布按钮直接消失 —— 用户实测撞到的就是这个
+   * （任务点不进画布、看不到任何入口）。省下的几十 MB 远不值这个功能。
+   *
+   * 兼容：slimmed 仍是返回结构的一部分（调用方与脚本都读它），恒为 0。
+   * 已经瘦身的历史记录由 GET /run 从 SQLite 的 run_payloads 回填。
+   */
+  const slimmed = 0;
   const candidates = records.filter((record) => !protectedIds.has(record.promptId));
   if (candidates.length <= keep) return { removed: 0, kept: records.length, slimmed };
   candidates.sort((left, right) => stampOf(right) - stampOf(left));

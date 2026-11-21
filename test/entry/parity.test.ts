@@ -146,7 +146,7 @@ test('output：空 id 的 400 错误体逐字节一致（含 checked 目录清�
   assert.match(String((JSON.parse(koa.body) as Record<string, unknown>).error), /id 不合法/);
 });
 
-test('405：未声明方法的文案与旧实现逐字一致（32 条 path 全覆盖）', { timeout: 20_000 }, async () => {
+test('405：未声明方法的文案与旧实现逐字一致（33 条 path 全覆盖）', { timeout: 20_000 }, async () => {
   const { legacy, handlers } = await setup();
   // 旧实现的文案 = '只支持 ' + 该 path 已声明方法的 join(' / ')（顺序按 ROUTES 出现顺序）。
   const legacyAllowed = new Map<string, string[]>();
@@ -156,7 +156,7 @@ test('405：未声明方法的文案与旧实现逐字一致（32 条 path 全�
     if (!list.includes(row[0])) list.push(row[0]);
     legacyAllowed.set(path, list);
   }
-  assert.equal(handlers.length, 32);
+  assert.equal(handlers.length, 33);
   for (const handler of handlers) {
     const expected = '只支持 ' + (legacyAllowed.get(handler.path) ?? []).join(' / ');
     const missing = ['DELETE', 'PUT', 'PATCH'].find((method) => !handler.methods.includes(method));

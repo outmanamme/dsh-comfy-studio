@@ -1,7 +1,8 @@
 /**
  * 装配层（src/server/entry.ts）的行为测试。
  *
- * 结构类断言用真实的 index.js ROUTES（34 条 / 32 path 是当前 ROUTES 的硬数字，M5-SSE 把 monitor/stream 加进来之前是 33 / 31）；
+ * 结构类断言用真实的 index.js ROUTES（35 条 / 33 path 是当前 ROUTES 的硬数字：M5-SSE 加 monitor/stream 得 34/32，
+ * 本轮加 runs/prune 得 35/33）；
  * 行为类断言用测试内自造路由，避免真实 handler 把测试拖进 ComfyUI / 磁盘状态。
  * 只有「公开路由 200」一条故意走真 status handler —— 它证明真 handler 能穿过 Koa 装配。
  */
@@ -47,10 +48,10 @@ function fetchAt(routes: readonly RouteRow[], options: Record<string, unknown> =
   };
 }
 
-test('真实 ROUTES 的 34 条按 path 合并成 32 条，顺序与旧 groupRoutesByPath 一致', async () => {
+test('真实 ROUTES 的 35 条按 path 合并成 33 条，顺序与旧 groupRoutesByPath 一致', async () => {
   const legacy = await loadLegacy();
   const rows = legacy.ROUTES as RouteRow[];
-  assert.equal(rows.length, 34, 'index.js 的 ROUTES 应当是 34 条');
+  assert.equal(rows.length, 35, 'index.js 的 ROUTES 应当是 35 条');
 
   // 独立算一遍旧实现的期望值：按 ROUTES 顺序首次出现建 Map，methods 按出现顺序。
   const expected = new Map<string, string[]>();
@@ -61,10 +62,10 @@ test('真实 ROUTES 的 34 条按 path 合并成 32 条，顺序与旧 groupRout
     if (!methods.includes(method)) methods.push(method);
     expected.set(path, methods);
   }
-  assert.equal(expected.size, 32, '分组后应当是 32 个 distinct path');
+  assert.equal(expected.size, 33, '分组后应当是 33 个 distinct path');
 
   const handlers = createKoaFetchHandlers({ routes: rows });
-  assert.equal(handlers.length, 32);
+  assert.equal(handlers.length, 33);
   assert.deepEqual(handlers.map((item) => item.path), [...expected.keys()], 'path 顺序必须与旧实现一致');
   for (const handler of handlers) {
     assert.deepEqual(handler.methods, expected.get(handler.path), handler.path + ' 的 methods 必须与旧实现同序');

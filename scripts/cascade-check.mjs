@@ -192,8 +192,11 @@ await check('剪枝：有产物的记录只瘦身不删（I8）', async () => {
   assert.equal(existsSync(join(stateDir, 'runs', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json')), true, '有产物的那条必须在');
   assert.equal(existsSync(join(stateDir, 'runs', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.json')), false, '最老的无产物记录该被删');
   const kept = JSON.parse(readFileSync(join(stateDir, 'runs', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json'), 'utf8'));
-  assert.equal(kept.workflowSlim, true, '被保护的记录要瘦身');
-  assert.deepEqual(kept.workflow, {}, 'workflow 要收掉');
+  // 设计已改：受保护的记录**不再**瘦身 workflow（workflowSlim 撤销）。
+  // 因为 workflow 是「载入画布」的唯一输入，清成 {} 会让那条记录再也进不了画布。
+  assert.notEqual(kept.workflowSlim, true, '被保护的记录不再瘦身');
+  assert.deepEqual(kept.workflow, { 1: { class_type: 'SaveImage' } }, 'workflow 必须原样保留（载入画布要用）');
+  assert.equal(result.slimmed, 0, 'slimmed 恒为 0（保留字段只为兼容调用方）');
 });
 await check('删 run 也清 v1 侧车登记的 files（配方通道的旧命名产物）', async () => {
   const stateDir = join(ROOT, 'legacy-' + Math.random().toString(36).slice(2));

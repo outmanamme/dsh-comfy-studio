@@ -78,7 +78,7 @@ function routeOf(collected: Collected, path: string) {
   return route;
 }
 
-test('默认开关（未设 CFS_USE_KOA）：仍是 32 条 dispatch 路由 + registry 工具', { skip }, async () => {
+test('默认开关（未设 CFS_USE_KOA）：仍是 33 条 dispatch 路由 + registry 工具', { skip }, async () => {
   delete process.env.CFS_USE_KOA;
   const collected: Collected = { connection: [], tools: [], web: [], skills: [] };
   const { ctx, dispose } = makeContext(collected);
@@ -90,7 +90,7 @@ test('默认开关（未设 CFS_USE_KOA）：仍是 32 条 dispatch 路由 + reg
     assert.equal(diag.tools, 'registry', 'dist 就绪时工具 schema 必须来自 registry');
     assert.equal(diag.registryAvailable, true);
 
-    assert.equal(collected.connection.length, 32, '32 个 distinct path');
+    assert.equal(collected.connection.length, 33, '33 个 distinct path');
     assert.equal(collected.tools.length, 16, '16 个工具');
     for (const route of collected.connection) assert.equal(route.requestBody, 'buffered');
 
@@ -124,7 +124,7 @@ test('CFS_USE_KOA=1：装配真的切到 Koa，行为与旧 dispatch 逐条一�
     // 关键断言：不是「设了开关但回退」，是真走了 Koa
     assert.equal(diag.http, 'koa', 'CFS_USE_KOA=1 时必须走 Koa 装配');
 
-    assert.equal(collected.connection.length, 32);
+    assert.equal(collected.connection.length, 33);
     assert.equal(collected.tools.length, 16);
 
     const ticket = await routeOf(collected, '/api/comfy-studio/ticket').fetch(

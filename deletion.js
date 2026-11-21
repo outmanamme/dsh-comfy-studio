@@ -68,9 +68,14 @@ export function mediaOf(stateDir, promptId) {
     }
   }
   // v2 侧车登记的 file（命名可能被手工改过，按登记走）。
+  //
+  // **必须 existsSync**：侧车会先于媒体残留（图库删了媒体、侧车没删干净），
+  // 不查存在性就会把「一个已经不在磁盘上的路径」算成产物 —— 于是 deleteOutputs 的
+  // 「产物归零 → 删运行记录」永远判不成立，表现为「图库删干净了、任务记录还在」。
+  // 实测就是这么复现的：记录在、媒体 0 个、.meta 里还剩 1 份侧车。
   for (const meta of listOutputs(stateDir, id)) {
     const file = typeof meta.file === 'string' ? meta.file : '';
-    if (file !== '' && MEDIA_RE.test(file) && insideOutputs(stateDir, file) && !out.includes(file)) out.push(file);
+    if (file !== '' && MEDIA_RE.test(file) && insideOutputs(stateDir, file) && existsSync(file) && !out.includes(file)) out.push(file);
   }
   // v1 侧车（<promptId>.json）把产物清单放在 files 数组里：配方通道的老记录全靠它。
   const legacyMeta = readOutputMeta(stateDir, id);
@@ -78,7 +83,8 @@ export function mediaOf(stateDir, promptId) {
     for (const file of legacyMeta.files) {
       if (typeof file !== 'string' || file === '') continue;
       // 老记录里混着 URL 与外部路径：只收 outputs 内的媒体文件，其余一概不进待删清单。
-      if (!MEDIA_RE.test(file) || !insideOutputs(stateDir, file)) continue;
+      // existsSync 同 v2：登记的路径可能早就被删了，那不算「还有产物」。
+      if (!MEDIA_RE.test(file) || !insideOutputs(stateDir, file) || !existsSync(file)) continue;
       if (!out.includes(file)) out.push(file);
     }
   }
@@ -309,7 +315,7 @@ export async function deleteOutputs(input = {}) {
     }
     result.deleted.push(file);
   }
-  // 批末统一结算
+  // 批末统一结算（本次删到的 promptId）
   for (const promptId of touched) {
     if (mediaOf(stateDir, promptId).length > 0) continue;
     const run = readRunSafe(stateDir, promptId);
@@ -322,6 +328,16 @@ export async function deleteOutputs(input = {}) {
     const dropped = await deleteRun({ stateDir, promptId, trigger, trashDays, cancel: input.cancel });
     if (dropped.runDeleted) result.runsDropped.push(promptId);
   }
+  // 批末全量清扫：本次删到的 promptId 只是一小撮。
+  //
+  // 用户的心智是「我把图库清空了，任务列表也该空」，但图库只显示一页（60 条），
+  // 他删的是看得见的那些；剩下「产物早就没了、记录还挂着」的历史记录，永远等不到 touched。
+  // 所以每次删图库顺带对一次账 —— 判据严格（见 sweepOrphanRuns），不会误伤从没产出过的失败记录。
+  try {
+    const swept = await sweepOrphanRuns({ stateDir, trigger, trashDays, cancel: input.cancel, skip: touched });
+    for (const id of swept) if (!result.runsDropped.includes(id)) result.runsDropped.push(id);
+  } catch { /* 清扫失败不影响本次删除的结果 */ }
+
   writeLedger(stateDir, {
     at: new Date().toISOString(),
     trigger,
@@ -330,4 +346,48 @@ export async function deleteOutputs(input = {}) {
     runsDropped: result.runsDropped,
   });
   return result;
+}
+
+/**
+ * 清扫「产物已归零、记录还挂着」的运行记录。
+ *
+ * 两条判据同时成立才动：
+ *   ① 记录里**曾经有**产物（outputs 或 outputSlots 非空）—— 从没产出过的失败记录不在范围；
+ *   ② 现在 mediaOf() 一个文件都没有（mediaOf 已改成只认磁盘上真实存在的文件）。
+ * open 状态的记录不删，按既有约定标 orphaned 等终态。
+ *
+ * 逐条失败不连累其余；返回真正删掉的 promptId 列表。
+ */
+async function sweepOrphanRuns({ stateDir, trigger, trashDays, cancel, skip }) {
+  const skipped = skip instanceof Set ? skip : new Set();
+  let names;
+  try { names = readdirSync(join(stateDir, 'runs')); } catch { return []; }
+  const dropped = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const promptId = name.slice(0, -'.json'.length);
+    if (skipped.has(promptId) || !SAFE_PROMPT_ID.test(promptId)) continue;
+    const run = readRunSafe(stateDir, promptId);
+    if (run === undefined) continue;
+    const hadOutputs = (run.outputs !== null && typeof run.outputs === 'object' && !Array.isArray(run.outputs)
+        && Object.keys(run.outputs).length > 0)
+      || (Array.isArray(run.outputSlots) && run.outputSlots.length > 0);
+    if (!hadOutputs) continue;
+    if (mediaOf(stateDir, promptId).length > 0) continue;
+    if (isOpenStatus(run.status)) {
+      try { updateRun(stateDir, promptId, { status: 'orphaned' }); } catch { /* 尽力而为 */ }
+      continue;
+    }
+    try {
+      const result = await deleteRun({ stateDir, promptId, trigger, trashDays, cancel });
+      if (result.runDeleted) dropped.push(promptId);
+    } catch { /* 单条失败跳过 */ }
+  }
+  return dropped;
+}
+
+/** 供路由直接调用：手动清理一次孤儿记录（任务列表的「清理无产物的记录」）。 */
+export async function pruneOrphanRuns({ stateDir, trashDays = 7, cancel } = {}) {
+  const ids = await sweepOrphanRuns({ stateDir, trigger: 'ui:runs-prune', trashDays, cancel, skip: new Set() });
+  return { dropped: ids, count: ids.length };
 }

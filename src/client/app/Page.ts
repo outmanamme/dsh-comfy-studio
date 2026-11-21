@@ -1982,12 +1982,28 @@ export function Page() {
   const jobsNodes = runs.length === 0 && !runsLegacy
     ? [h('div', {key: 'rempty', className: 'cfs-empty'}, '没有任务记录')]
     : [
+      // 「清理无产物的记录」：把图库删空之后，任务列表里那些点开没产物的历史记录一键收敛。
+      // 走服务端 runs/prune（判据：曾经有产物 + 现在一个文件都没有），不做前端过滤。
       h('div', {key: 'rbar', style: {width: '100%', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap'}},
         h('input', {key: 'rq', className: 'cfs-search cfs-gsearch', value: jobQuery,
           placeholder: '搜索运行（配方 / promptId / 日期）…',
           onChange: (event: any) => { setJobQuery(event.target.value); setRunPageIndex(1); }}),
         h('span', {key: 'rcount', className: 'cfs-tag'},
-          (jobQuery.trim() === '' ? '共 ' : '匹配 ') + runMatched + ' 条')),
+          (jobQuery.trim() === '' ? '共 ' : '匹配 ') + runMatched + ' 条'),
+        // 一键收敛：图库删空之后，任务列表里那些「点开没产物」的历史记录不再能靠手动逐条删。
+        // 判据在服务端（曾经有产物 + 现在一个文件都没有），前端不做任何过滤。
+        h('button', {key: 'rprune', type: 'button', className: 'cfs-btn',
+          title: '清理「产物已经没了、记录还挂着」的历史记录；从没产出过的失败记录不动，还在跑的只标 orphaned',
+          onClick: async () => {
+            try {
+              const data: any = await api('POST', 'runs/prune');
+              const n = Number(data && data.droppedCount !== undefined ? data.droppedCount : 0);
+              notify(n > 0 ? '已清理 ' + n + ' 条无产物的记录' : '没有可清理的记录：剩下那些要么还有产物，要么从没产出过');
+              await loadRuns();
+            } catch (error: any) {
+              notify(String(error && error.message ? error.message : error), 'err');
+            }
+          }}, '清理无产物记录')),
       // 旧接口兜底时明说一句：这批记录本来就没有工作流与输出。
       runsLegacy
         ? h('div', {key: 'rlegacy', className: 'cfs-empty',

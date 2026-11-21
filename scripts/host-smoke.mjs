@@ -229,7 +229,8 @@ await check('apply 不抛错', () => {
 console.log('\n[2] 路由（connection.fetch exact Fetch 注册）');
 
 /**
- * 34 条路由的声明表（与 index.js 的 ROUTES 一一对应；M5-SSE 新增 GET monitor/stream 后 33 -> 34）。
+ * 35 条路由的声明表（与 index.js 的 ROUTES 一一对应；M5-SSE 加 monitor/stream 得 34，
+ * 本轮加 runs/prune 得 35）。
  * host-smoke 显式写死这张表：断言的是「注册出来的东西」而不是「代码里的常量」，
  * 否则 ROUTES 写错时测试会跟着一起错。
  */
@@ -267,13 +268,14 @@ const EXPECTED_ROUTES = [
   ['GET', 'runs'],
   ['GET', 'run'],
   ['POST', 'runs/delete'],
+  ['POST', 'runs/prune'],
   ['GET', 'ticket'],
 ];
-await check('connection.fetch 注册了 34 条路由', () => {
-  // 34 条 ROUTES 声明按 path 合并：queue 与 library 各带 GET+POST，所以落在 32 个 path 上。
+await check('connection.fetch 注册了 35 条路由', () => {
+  // 35 条 ROUTES 声明按 path 合并：queue 与 library 各带 GET+POST，所以落在 33 个 path 上。
   const paths = new Set(collected.connectionRoutes.map((r) => r.path));
   assert.equal(collected.connectionRoutes.length, paths.size, '同一 path 不应重复注册');
-  assert.equal(paths.size, 32,
+  assert.equal(paths.size, 33,
     '实际 ' + paths.size + ' 个 path：' + [...paths].join(', '));
 });
 await check('路径、方法集逐条对齐 ROUTES 声明', () => {
@@ -390,13 +392,13 @@ await check('probe 注册在 webServer 的 /__comfy-probe，且只回三键', as
   const response = makeResponse();
   await probe.handler({ method: 'GET', url: '/__comfy-probe', headers: { 'sec-fetch-site': 'same-origin' } }, response);
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(JSON.parse(response.body), { ok: true, plugin: 'dsh-comfy-studio', routes: 34 });
+  assert.deepEqual(JSON.parse(response.body), { ok: true, plugin: 'dsh-comfy-studio', routes: 35 });
 });
 
-await check('单条 connection 注册失败不连坐：其余 31 个 path 仍注册', () => {
+await check('单条 connection 注册失败不连坐：其余 32 个 path 仍注册', () => {
   const fb = { routes: [], connection: [], tools: [], skills: [] };
   apply(makeContext({ ...fb, failConnectionPath: '/api/comfy-studio/status' }));
-  assert.equal(fb.connection.length, 31, '应注册 31 个 path（32 减去被刻意打断的那一条），实际 ' + fb.connection.length);
+  assert.equal(fb.connection.length, 32, '应注册 32 个 path（33 减去被刻意打断的那一条），实际 ' + fb.connection.length);
   assert.ok(!fb.connection.some((route) => route.path === '/api/comfy-studio/status'), '失败的那条不该在列表里');
   assert.ok(fb.routes.some((route) => route.path === '/__comfy-probe'), '探针不能被连坐');
 });
@@ -406,15 +408,15 @@ await check('协议不支持 connection 时也退回 webServer', () => {
   const ctx = makeContext({ ...fb });
   ctx.get('connection').fetch = undefined;
   apply(ctx);
-  assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 34);
+  assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 35);
 });
 
-await check('connection 缺席时回退：34 条仍注册到 webServer', () => {
+await check('connection 缺席时回退：35 条仍注册到 webServer', () => {
   const fb = { routes: [], connection: [], tools: [], skills: [] };
   apply(makeContext({ ...fb, withConnection: false }));
   assert.equal(fb.connection.length, 0, '没有 connection 服务时不该往它上面注册');
   const api = fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/'));
-  assert.equal(api.length, 34, '回退路径注册了 ' + api.length + ' 条');
+  assert.equal(api.length, 35, '回退路径注册了 ' + api.length + ' 条');
   for (const route of api) {
     assert.equal(route.kind, 'exact', route.path);
     assert.equal(typeof route.handler, 'function', route.path);

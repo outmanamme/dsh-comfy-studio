@@ -55,7 +55,7 @@ import { deleteOneRecipe, deleteWorkflowWithRecipes } from './studio-deletion.js
 import { GALLERY_MAX_LIMIT, deleteGalleryItem, deleteGalleryItems, isGalleryMedia, isInsideGallery, linkCounts, queryGallery, scanGallery, writeMeta } from './gallery.js';
 import { recoverWorkflow } from './recover.js';
 import { submitTracked } from './submit.js';
-import { deleteOutputs, deleteRun } from './deletion.js';
+import { deleteOutputs, deleteRun, pruneOrphanRuns } from './deletion.js';
 import { promptIdsWithOutputs } from './outputs.js';
 import { createMonitor, monitorReply } from './monitor.js';
 import { isTerminalStatus, listRuns, listStaleRuns, markLost, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
@@ -2736,6 +2736,23 @@ async function handleRuns(req, res) {
   }));
 }
 
+/**
+ * POST runs/prune —— 清掉「产物已归零、记录还挂着」的运行记录。
+ *
+ * 为什么需要它：用户把图库清空之后，任务列表里还挂着一堆点开没产物的记录。
+ * 删图库时（deleteOutputs 批末）已经会自动扫一次；这条路由给的是**手动入口**，
+ * 不用为了触发清扫而随便删一张图。
+ *
+ * 判据与自动清扫完全同源（deletion.js 的 sweepOrphanRuns）：曾经有产物 + 现在一个文件都没有；
+ * 从没产出过的失败记录不动；open 状态只标 orphaned。
+ */
+async function handleRunsPrune(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const result = await pruneOrphanRuns({ stateDir: STATE_DIR, trashDays: trashDaysOf(), cancel: cancelRun });
+  clearGalleryCache();
+  sendJson(res, 200, { ok: true, dropped: result.dropped, droppedCount: result.count });
+}
+
 /** GET run?id= —— 完整记录（含 workflow 与每个节点的产物），未知 id 一律 404。 */
 async function handleRun(req, res) {
   const id = optionalQuery(params(req), 'id');
@@ -2784,6 +2801,7 @@ export const ROUTES = [
   ['GET', 'runs', handleRuns],
   ['GET', 'run', handleRun],
   ['POST', 'runs/delete', handleRunDelete],
+  ['POST', 'runs/prune', handleRunsPrune],
   ['GET', 'ticket', handleTicket],
 ];
 
