@@ -1148,19 +1148,21 @@ export async function pollHistory(client, promptId, options = {}) {
  */
 export async function queuePosition(client, promptId) {
   const id = String(promptId ?? '');
-  if (id === '' || client === undefined || client === null) return { state: 'unknown', ahead: 0 };
+  if (id === '' || client === undefined || client === null) return { state: 'unknown', ahead: 0, running: 0 };
   let queue;
   try {
     queue = await client.queue();
   } catch {
-    return { state: 'unknown', ahead: 0 };
+    return { state: 'unknown', ahead: 0, running: 0 };
   }
   const running = Array.isArray(queue?.queue_running) ? queue.queue_running : [];
   const pending = Array.isArray(queue?.queue_pending) ? queue.queue_pending : [];
-  if (running.some((entry) => Array.isArray(entry) && entry[1] === id)) return { state: 'running', ahead: 0 };
+  // running 数要交出去：判「我在队首但别人正在跑」需要它，光有 ahead 分不出「队列空」与「别人占着 GPU」。
+  const runningCount = running.length;
+  if (running.some((entry) => Array.isArray(entry) && entry[1] === id)) return { state: 'running', ahead: 0, running: runningCount };
   const at = pending.findIndex((entry) => Array.isArray(entry) && entry[1] === id);
-  if (at >= 0) return { state: 'pending', ahead: at };
-  return { state: 'unknown', ahead: 0 };
+  if (at >= 0) return { state: 'pending', ahead: at, running: runningCount };
+  return { state: 'unknown', ahead: 0, running: runningCount };
 }
 
 /** Wait until a prompt leaves the queue and a history entry exists. */

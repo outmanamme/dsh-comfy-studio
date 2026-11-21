@@ -826,7 +826,9 @@ export async function runRecipe(input = {}, hooks = {}) {
   // H3 一条 8 分钟，排在第五位就是 40 分钟后才轮到 —— 立刻交回 taskId 与队位，
   // 由调用方决定是继续等、先干别的，还是用 comfy_monitor 追。
   const spot = await queuePosition(client, taskId);
-  if (spot.state === 'pending' && spot.ahead > 0) {
+  // 「我还没开始跑」有两种情形：前面还有 pending（ahead>0），或队列里别人正占着 GPU（running>0、排在第 0 位）。
+  // 两者都该立刻交回队位；只有「队列空 + 我在队首」要照常等——那时候等的是自己马上开跑。
+  if (spot.state === 'pending' && (spot.ahead > 0 || spot.running > 0)) {
     return {
       taskId,
       pending: true,

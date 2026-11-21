@@ -201,7 +201,7 @@ export async function submitTracked(input = {}, hooks = {}) {
   if (input.returnPendingWhenAhead === true && typeof hooks.queuePosition === 'function') {
     try {
       const spot = await hooks.queuePosition(client, id);
-      if (spot !== null && typeof spot === 'object' && spot.state === 'pending' && spot.ahead > 0) {
+      if (spot !== null && typeof spot === 'object' && spot.state === 'pending' && (spot.ahead > 0 || spot.running > 0)) {
         return {
           promptId: id,
           requestId,

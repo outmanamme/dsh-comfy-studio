@@ -28,11 +28,11 @@ const QUEUE_WITH_THREE = {
 };
 
 // 1) queuePosition：在跑 / 排队第几 / 查不到
-assert.deepEqual(await queuePosition({ queue: async () => QUEUE_WITH_THREE }, 'other-running'), { state: 'running', ahead: 0 });
-assert.deepEqual(await queuePosition({ queue: async () => QUEUE_WITH_THREE }, 'target'), { state: 'pending', ahead: 2 });
-assert.deepEqual(await queuePosition({ queue: async () => QUEUE_WITH_THREE }, 'ghost'), { state: 'unknown', ahead: 0 });
-assert.deepEqual(await queuePosition({ queue: async () => { throw new Error('boom'); } }, 'target'), { state: 'unknown', ahead: 0 });
-assert.deepEqual(await queuePosition(undefined, 'target'), { state: 'unknown', ahead: 0 });
+assert.deepEqual(await queuePosition({ queue: async () => QUEUE_WITH_THREE }, 'other-running'), { state: 'running', ahead: 0, running: 1 });
+assert.deepEqual(await queuePosition({ queue: async () => QUEUE_WITH_THREE }, 'target'), { state: 'pending', ahead: 2, running: 1 });
+assert.deepEqual(await queuePosition({ queue: async () => QUEUE_WITH_THREE }, 'ghost'), { state: 'unknown', ahead: 0, running: 1 });
+assert.deepEqual(await queuePosition({ queue: async () => { throw new Error('boom'); } }, 'target'), { state: 'unknown', ahead: 0, running: 0 });
+assert.deepEqual(await queuePosition(undefined, 'target'), { state: 'unknown', ahead: 0, running: 0 });
 
 const RECIPE = {
   id: 'queue-wait-test',
@@ -75,7 +75,23 @@ assert.equal(pendingRun.queuedAhead, 2, '应告诉调用方前面还有几个');
 assert.equal(pendingRun.queuePosition, 3, '队列位置是 1-based');
 assert.equal(pendingRun.taskId, 'target');
 
-// 3) 排在队首：照常等待（这次等待是有意义的）
+// 2b) 我在队首，但队列里有别人正在跑：任务还没开始，立刻交回队位
+const QUEUE_TARGET_IS_HEAD = { queue_running: [[0, 'other-running', {}, {}]], queue_pending: [[1, 'target', {}, {}]] };
+waitCalls = 0;
+const headRun = await runRecipe(
+  { recipe: RECIPE, wait_seconds: 600 },
+  {
+    client: fakeClient(QUEUE_TARGET_IS_HEAD),
+    returnPending: true,
+    waitForPrompt: async () => { waitCalls += 1; return { status: 'timeout' }; },
+  },
+);
+assert.equal(waitCalls, 0, '队首但有人正在跑时不该进入等待');
+assert.equal(headRun.pending, true);
+assert.equal(headRun.queuedAhead, 0);
+assert.equal(headRun.queuePosition, 1);
+
+// 3) 队列空、我在队首：照常等待（马上就会开跑，这次等待是有意义的）
 const atFront = { queue_running: [], queue_pending: [[1, 'target', {}, {}]] };
 waitCalls = 0;
 const frontRun = await runRecipe(
