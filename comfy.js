@@ -6,9 +6,9 @@
  * layout) are pure functions on the API-format graph, which lets the selfcheck
  * script exercise them without a running ComfyUI server.
  */
-import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -18,6 +18,65 @@ export const DATA_HOME = process.env.DSH_HOME || join(homedir(), '.dsh');
 export const STATE_DIR = join(DATA_HOME, 'comfy-studio');
 /** Saved workflows (one JSON file per workflow). */
 export const LIBRARY_DIR = join(STATE_DIR, 'workflows');
+
+/**
+ * 这个插件对 ComfyUI 说的「我是谁」：提交与监控**共用同一个 client_id**。
+ *
+ * ComfyUI 的 executing / progress 是按提交时的 client_id 单播的（execution.py）。
+ * 以前每次提交都随机一个新 id，监控只能追最后一次提交 —— 连续排 5 条时，正在跑的
+ * 那条（client_id=A）跟监控（E）对不上，事件全被丢掉：面板没有节点高亮、没有步数，
+ * 队列越长越明显。固定一个身份之后，不管队列里跑的是哪一条、进程重启几次，
+ * 只要 WS 连着就能收到它的节点与步数。
+ *
+ * 带上 pid 是为了跨进程隔离：两个 DSH 实例如果共用同一个 client_id，ComfyUI 的
+ * sockets 表会互相覆盖，后连上的那个把事件抢走、另一个永远收不到。
+ */
+export const STUDIO_CLIENT_ID = 'dsh-comfy-studio-' + String(process.pid);
+
+/**
+ * 宿主 token：8188 守卫（custom_nodes/dsh_guard 的 x-dsh-comfy-token）与网关回调
+ * （internal/run-claim 的 x-dsh-host-token）共用的唯一凭据。
+ *
+ * 首次调用生成 24 字节随机串并落 <STATE_DIR>/host.token（0600）。缓存进内存：
+ * 不给每个请求都读一次盘；进程重启后从文件读回同一个值，已启动的 ComfyUI 不用跟着重启。
+ */
+let hostTokenCache;
+export function hostToken() {
+  if (typeof hostTokenCache === 'string' && hostTokenCache !== '') return hostTokenCache;
+  const file = join(STATE_DIR, 'host.token');
+  try {
+    const text = readFileSync(file, 'utf8').trim();
+    if (text !== '') {
+      hostTokenCache = text;
+      return text;
+    }
+  } catch { /* 还没生成过 */ }
+  const token = randomBytes(24).toString('base64url');
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    // wx 抢占：两个进程同时首次生成时，只有一个能创建，另一个读回它的值。
+    // 以前各自 writeFileSync 会互相覆盖 —— 先写者的内存 token 立刻失效，守卫对它全 403。
+    const fd = openSync(file, 'wx', 0o600);
+    try {
+      writeFileSync(fd, token + String.fromCharCode(10));
+    } finally {
+      closeSync(fd);
+    }
+    hostTokenCache = token;
+    return token;
+  } catch {
+    try {
+      const existing = readFileSync(file, 'utf8').trim();
+      if (existing !== '') {
+        try { chmodSync(file, 0o600); } catch { /* 权限收紧失败不影响使用 */ }
+        hostTokenCache = existing;
+        return existing;
+      }
+    } catch { /* 读不到就退回下面这份内存值 */ }
+  }
+  hostTokenCache = token;
+  return token;
+}
 
 export class ComfyError extends Error {
   constructor(message, status) {
@@ -147,6 +206,65 @@ export function mediaKind(filename) {
 const WIDGET_KINDS = new Set(['int', 'float', 'string', 'boolean', 'combo']);
 
 /**
+ * 「值是 JSON 文本」的输入白名单。
+ *
+ * 有些节点把整份结构塞进一个 STRING 输入（builder 的 regions_data、ideogram 的
+ * caption_json…）。它们在 object_info 里就是 STRING，前端只能给文本框，于是用户要
+ * 在一行里手写或校对整份 JSON —— 长度一截、层级全靠脑补。这里按「节点类名 + 输入名」
+ * 把它们标出来，compactObjectInfo 打 jsonText，面板改成级联树编辑、回写序列化回字符串。
+ *
+ * 字段：
+ *   rootKind  树根是对象还是数组（默认 object）
+ *   seed      值为空时先摆出来的骨架（只有用户动手才会写回去，不主动改节点值）
+ *   arrayItem 往数组里加子节点时的模板（默认 ''）；每个新元素都克隆一份，不共享引用
+ */
+export const JSON_TEXT_INPUTS = [
+  {
+    classType: 'Krea2RegionalBuilder',
+    input: 'regions_data',
+    rootKind: 'object',
+    seed: { regions: [] },
+    arrayItem: {
+      shape: 'rect', x: 0.1, y: 0.1, w: 0.3, h: 0.3,
+      rtype: 'obj', text: '', loras: [],
+    },
+  },
+  { classType: 'Krea2RegionsFromIdeogram', input: 'caption_json', rootKind: 'object' },
+];
+
+/**
+ * 名字兜底档：这些输入名一看就是整份 JSON。命中时按 'auto' 处理 ——
+ * 只有当前值真能解析成对象/数组才上树；空值或普通文本保持文本框，不劫持。
+ * 这样新装的节点不用改代码也能吃到树，同时又不会把「以 { 开头的普通提示词」抢走。
+ */
+const JSON_TEXT_NAME_HINTS = [
+  'regions_data', 'region_data', 'builder_state', 'state_data', 'caption_json',
+  'config_json', 'json_data', 'params_json', 'kv_data',
+];
+
+/**
+ * 查一条输入该不该按 JSON 文本编辑。
+ * 返回 {mode, seed?, arrayItem?, matched} 或 undefined。
+ * mode: 'object' | 'array'（精确白名单，空值也给树）/ 'auto'（名字兜底，能解析才接管）
+ */
+export function jsonTextRule(classType, inputName) {
+  const owner = String(classType ?? '');
+  const name = String(inputName ?? '');
+  for (const rule of JSON_TEXT_INPUTS) {
+    if (rule.classType === owner && rule.input === name) {
+      return {
+        mode: rule.rootKind === 'array' ? 'array' : 'object',
+        seed: rule.seed,
+        arrayItem: rule.arrayItem,
+        matched: 'exact',
+      };
+    }
+  }
+  if (JSON_TEXT_NAME_HINTS.includes(name)) return {mode: 'auto', matched: 'name'};
+  return undefined;
+}
+
+/**
  * Collapse ComfyUI's positional input spec into a flat, JSON-safe object.
  * `['INT', {default: 5, min: 1, max: 10}]` → `{type:'INT', kind:'int', default:5, ...}`,
  * `[['a','b'], {}]` → `{type:'COMBO', kind:'combo', options:['a','b']}`.
@@ -218,7 +336,16 @@ export function compactObjectInfo(raw) {
     const optional = def.input?.optional ?? {};
     const make = (map) => {
       const out = {};
-      for (const [key, spec] of Object.entries(map ?? {})) out[key] = compactTypeSpec(spec);
+      for (const [key, spec] of Object.entries(map ?? {})) {
+        out[key] = compactTypeSpec(spec);
+        // 只给 STRING 输入打标：同名的 INT/COMBO 不该被当成 JSON 文本。
+        if (out[key].kind !== 'string') continue;
+        const rule = jsonTextRule(name, key);
+        if (!rule) continue;
+        out[key].jsonText = rule.mode;
+        if (rule.seed !== undefined) out[key].jsonSeed = rule.seed;
+        if (rule.arrayItem !== undefined) out[key].jsonArrayItem = rule.arrayItem;
+      }
       return out;
     };
     const outputs = Array.isArray(def.output) ? def.output.map((t) => (Array.isArray(t) ? 'COMBO' : String(t))) : def.output ? [String(def.output)] : [];
@@ -768,9 +895,11 @@ export function requireBase(base) {
 
 export function makeClient(base, apiKey) {
   const root = String(base).replace(/\/+$/, '');
+  // 每个请求都带宿主 token：8188 的 dsh_guard 中间件只认它。没有它，守卫一生效
+  // 连 DSH 自己的提交都会被 403 —— 这不是可选项，是启动顺序里的硬依赖。
   const headers = () => {
-    const out = {};
-    if (apiKey !== undefined) out.authorization = `Bearer ${apiKey}`;
+    const out = { 'x-dsh-comfy-token': hostToken() };
+    if (apiKey !== undefined) out.authorization = 'Bearer ' + apiKey;
     return out;
   };
   const raw = async (path, init = {}) => {
@@ -861,9 +990,11 @@ export function makeClient(base, apiKey) {
     async submit(workflow, options = {}) {
       // 提交用的 clientId 必须留给监控：ComfyUI 的 executing / progress 只发给提交者
       // 那个 client（execution.py 按 server.client_id 单播），换了 id 就一条事件都收不到。
+      // 默认值固定成 STUDIO_CLIENT_ID：随机 id 会让「后提交的任务」顶掉监控身份，
+      // 前面正在跑的那条于是既没有高亮也没有步数。
       const clientId = typeof options.clientId === 'string' && options.clientId !== ''
         ? options.clientId
-        : randomUUID();
+        : STUDIO_CLIENT_ID;
       const payload = { prompt: workflow, client_id: clientId };
       if (options.promptId !== undefined) payload.prompt_id = options.promptId;
       if (options.front === true) payload.front = true;
@@ -1003,6 +1134,33 @@ export async function pollHistory(client, promptId, options = {}) {
       if (intervalMs > 0) await new Promise((resolve) => setTimeout(resolve, intervalMs));
     }
   }
+}
+
+/**
+ * 这条任务在队列里排第几：{ state: 'running' | 'pending' | 'unknown', ahead }。
+ *
+ * ahead 只对 pending 有意义 —— 它在 queue_pending 里的下标，就等于「前面还有几个任务」。
+ * 长队列时这是「该不该等」的唯一依据：H3 一条 8 分钟，排在第五位的任务要等 40 分钟，
+ * 任何 wait_seconds 在这时候都只是把调用方挂在那儿。
+ *
+ * 读不到队列一律返回 unknown（调用方据此退回原来的等待行为），绝不因为一次 500 就
+ * 把「已经提交的任务」说成失败。
+ */
+export async function queuePosition(client, promptId) {
+  const id = String(promptId ?? '');
+  if (id === '' || client === undefined || client === null) return { state: 'unknown', ahead: 0 };
+  let queue;
+  try {
+    queue = await client.queue();
+  } catch {
+    return { state: 'unknown', ahead: 0 };
+  }
+  const running = Array.isArray(queue?.queue_running) ? queue.queue_running : [];
+  const pending = Array.isArray(queue?.queue_pending) ? queue.queue_pending : [];
+  if (running.some((entry) => Array.isArray(entry) && entry[1] === id)) return { state: 'running', ahead: 0 };
+  const at = pending.findIndex((entry) => Array.isArray(entry) && entry[1] === id);
+  if (at >= 0) return { state: 'pending', ahead: at };
+  return { state: 'unknown', ahead: 0 };
 }
 
 /** Wait until a prompt leaves the queue and a history entry exists. */
@@ -1546,7 +1704,14 @@ export function spawnStudio(config) {
   // stdout+stderr 追加到 <stateDir>/logs/comfy.log：进程照样 detached + windowsHide，
   // 父进程只是多握一个追加句柄（dispose 时由 closeStudioLog 关掉）。
   const logFd = studioLogFd();
-  const child = spawn(python, args, { cwd: dir, detached: true, stdio: ['ignore', logFd, logFd], windowsHide: true });
+  // env 带上 token：dsh_guard 优先读 env，这样即便 <stateDir>/host.token 被删也不会失效。
+  const child = spawn(python, args, {
+    cwd: dir,
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+    windowsHide: true,
+    env: { ...process.env, DSH_COMFY_TOKEN: hostToken() },
+  });
   child.unref();
   const record = {
     pid: child.pid,
@@ -1660,6 +1825,70 @@ export async function startService(config, { waitMs = 120_000 } = {}) {
     ? `显存只剩 ${gpu.freeMiB}MiB，视频模型需要 10GB 以上；先 POST http://127.0.0.1:${Number(config?.gatewayPort ?? 19488)}/v1/qwen/free 卸载已载模型再重试。`
     : '手动在 ComfyUI 目录运行 python main.py 看报错，并核对 ~/.dsh/comfy-studio/config.json 里的 python 与 studioDir。';
   return { ok: false, via: 'none', attempts, gpu, instances: others, message: 'ComfyUI 启动失败：' + attempts.join('；'), hint };
+}
+
+/** 网关（19488）是否已在监听。判据与 instances() 同一把尺子（netstat 解析）。 */
+export function gatewayOnline(config) {
+  return portOwners(Number(config?.gatewayPort ?? 19488)).length > 0;
+}
+
+/** 拉起常驻网关（qwen_gateway.py）：无控制台窗口、归属独立进程，不随 DSH 重启消失。 */
+export function spawnGateway(config) {
+  const root = gatewayRoot(config);
+  const script = join(root, 'qwen_gateway.py');
+  if (!existsSync(script)) {
+    throw new ComfyError('网关脚本不存在：' + script + '（在 ~/.dsh/comfy-studio/config.json 写 {"gatewayRoot":"D:/AI/h3-video/gateway"}）');
+  }
+  // 与 start-unified-gateway.ps1 同一个解释器偏好：先 venv 的 pythonw（不会弹黑窗），
+  // 没有才退到配置里的 pythonw；都没有就报错，绝不用 python.exe 拉出一个控制台窗口。
+  const wanted = [
+    join(root, '..', 'venv', 'Scripts', 'pythonw.exe'),
+    config?.gatewayPython,
+    process.env.COMFY_GATEWAY_PYTHON,
+  ].filter((value) => typeof value === 'string' && value !== '');
+  const pythonw = wanted.find((value) => existsSync(value));
+  if (pythonw === undefined) {
+    throw new ComfyError('找不到 pythonw：在 ~/.dsh/comfy-studio/config.json 写 {"gatewayPython":"D:/AI/h3-video/venv/Scripts/pythonw.exe"}');
+  }
+  const child = spawn(pythonw, [script], { cwd: root, detached: true, stdio: 'ignore', windowsHide: true });
+  child.unref();
+  return { pid: child.pid, pythonw, script, root, port: Number(config?.gatewayPort ?? 19488) };
+}
+
+/**
+ * 面板上点「启动网关」：已在监听就复用，否则拉起来并轮询到 19488 开始监听。
+ * 为什么必须有这个入口：网关自己没有 UI，计划任务只在登录时跑一次；网关一死，
+ * ensureViaGateway() 会静默回退到直启（那条路 detached 启动会被 console-close 打死），
+ * 面板上的「网关 ○」此前只是个死标签，用户点它没有任何反应。
+ */
+export async function startGateway(config, { timeoutMs = 40_000, intervalMs = 500 } = {}) {
+  const port = Number(config?.gatewayPort ?? 19488);
+  const running = portOwners(port);
+  if (running.length > 0) {
+    return { ok: true, already: true, port, pids: running, waitedMs: 0, message: '网关已在 ' + port + ' 监听（PID ' + running.join('、') + '），无需重复启动。' };
+  }
+  const launched = spawnGateway(config);
+  const started = Date.now();
+  for (;;) {
+    const pids = portOwners(launched.port);
+    if (pids.length > 0) {
+      const seconds = Math.round((Date.now() - started) / 1000);
+      return {
+        ok: true, already: false, port: launched.port, pid: launched.pid, pids,
+        pythonw: launched.pythonw, waitedMs: Date.now() - started,
+        message: '网关已启动（启动器 PID ' + launched.pid + '，监听 PID ' + pids.join('、') + '），' + seconds + ' 秒后开始监听 ' + launched.port + '。',
+      };
+    }
+    if (Date.now() - started >= timeoutMs) {
+      const errLog = join(launched.root, 'gateway.err.log');
+      return {
+        ok: false, port: launched.port, pid: launched.pid, waitedMs: Date.now() - started,
+        message: '网关进程已拉起（PID ' + launched.pid + '），但 ' + Math.round(timeoutMs / 1000) + ' 秒内没有监听 ' + launched.port + '；看 ' + errLog + '。',
+        hint: errLog,
+      };
+    }
+    await new Promise((done) => setTimeout(done, intervalMs));
+  }
 }
 
 /** Keep a rolling record of submitted jobs so the panel can list them. */

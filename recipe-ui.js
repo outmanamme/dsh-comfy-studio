@@ -10,11 +10,18 @@
  * 定位：ui 只是「这份配方该怎么显示」的旁注，不参与跑图。跑图仍走 bind，
  * 所以这里既不读也不改配方里的 workflow / bind / params。
  */
-import { ComfyError } from './comfy.js';
+import { ComfyError, jsonTextRule } from './comfy.js';
 import { QWEN_IMAGE_MODES, QWEN_SPEC } from './recipe-qwen.js';
+import { checkJsonValue, jsonKind, parseJsonText } from './json-tree.js';
 
-/** 控件类型集合（text 与 textarea 分开，共 9 个 token）。 */
-export const FIELD_TYPES = ['textarea', 'text', 'int', 'float', 'bool', 'select', 'seed', 'loras', 'images'];
+/**
+ * 控件类型集合（text 与 textarea 分开，共 10 个 token）。
+ *
+ * json 是「结构化值」的那一格：原来对象/数组参数被推成 text，表单里只能手写
+ * JSON 字符串，写错要到提交才炸。现在统一交给级联树编辑器（client.js 的 JsonTree），
+ * 服务端只看值是不是合法 JSON（validateAgainstUi → checkJsonValue）。
+ */
+export const FIELD_TYPES = ['textarea', 'text', 'int', 'float', 'bool', 'select', 'seed', 'loras', 'images', 'json'];
 
 /** 已知参数的中文标签；不认识的键直接用键名当标签。 */
 const LABELS = {
@@ -31,6 +38,9 @@ const LABELS = {
   duration_seconds: '时长',
   loras: 'LoRA',
   source_shas: '参考图',
+  regions_data: '区域数据',
+  caption_json: '字幕 JSON',
+  import_json: '导入 JSON',
 };
 
 /**
@@ -183,10 +193,29 @@ function knownSpec(key, recipe, objectInfo, provider) {
  */
 function fallbackSpec(raw, bound) {
   const sample = raw === undefined ? bound : raw;
+  if (Array.isArray(sample)) return { type: 'json', rootKind: 'array' };
+  if (sample !== null && typeof sample === 'object') return { type: 'json', rootKind: 'object' };
   if (typeof sample === 'number') return { type: 'float' };
   if (typeof sample === 'boolean') return { type: 'bool' };
   if (isNumericString(sample)) return { type: 'float' };
   return { type: 'text' };
+}
+
+/**
+ * bind 指向「JSON 文本」输入时，字段也得是 json（值是字符串，编辑走树、回写序列化）。
+ * bind 形如 "12.regions_data"：从 workflow[12].class_type 反查节点类名，
+ * 再问 comfy.js 的白名单。这样配方表单与画布节点看到的是同一套规则。
+ */
+function jsonTextSpecFor(recipe, target) {
+  if (typeof target !== 'string') return undefined;
+  const text = target.trim();
+  const dot = text.indexOf('.');
+  if (dot <= 0) return undefined;
+  const classType = recipe?.workflow?.[text.slice(0, dot)]?.class_type;
+  if (typeof classType !== 'string') return undefined;
+  const rule = jsonTextRule(classType, text.slice(dot + 1));
+  if (!rule) return undefined;
+  return {type: 'json', jsonText: rule.mode, rootKind: rule.mode === 'array' ? 'array' : 'object'};
 }
 
 /**
@@ -198,6 +227,16 @@ function deriveDefault(key, field, raw, hasValue, target, recipe) {
   // 种子一律从「随机」起步：留着配方原值会让每次生成都一模一样，
   // 而 Task 7 的 seed 控件就靠 -1 表示随机。原值仍在配方 params 里，没被动过。
   if (field.type === 'seed') return { value: -1 };
+
+  // json 字段：params 里是什么就给什么（不改造用户数据），没有就看 bind 指向的节点值。
+  if (field.type === 'json') {
+    if (hasValue) return { value: raw };
+    const boundJson = boundValue(recipe, target);
+    if (boundJson !== undefined && boundJson !== null && typeof boundJson === 'object') {
+      return { value: boundJson };
+    }
+    return { value: field.rootKind === 'array' ? [] : {} };
+  }
 
   if (hasValue) {
     if (field.type === 'int' || field.type === 'float') {
@@ -245,7 +284,9 @@ function deriveField(key, params, bind, recipe, objectInfo, provider) {
   const hasValue = Object.hasOwn(params, key);
   const raw = params[key];
   const target = bind[key];
-  const spec = knownSpec(key, recipe, objectInfo, provider) ?? fallbackSpec(raw, boundValue(recipe, target));
+  const spec = knownSpec(key, recipe, objectInfo, provider)
+    ?? jsonTextSpecFor(recipe, target)
+    ?? fallbackSpec(raw, boundValue(recipe, target));
 
   const field = { key, label: LABELS[key] ?? key, type: spec.type };
   if (spec.rows !== undefined) field.rows = spec.rows;
@@ -254,6 +295,9 @@ function deriveField(key, params, bind, recipe, objectInfo, provider) {
   if (spec.max !== undefined) field.max = spec.max;
   if (spec.step !== undefined) field.step = spec.step;
   if (spec.options !== undefined) field.options = spec.options;
+  if (spec.rootKind !== undefined) field.rootKind = spec.rootKind;
+  if (spec.maxDepth !== undefined) field.maxDepth = spec.maxDepth;
+  if (spec.jsonText !== undefined) field.jsonText = spec.jsonText;
 
   const { value, coerced } = deriveDefault(key, field, raw, hasValue, target, recipe);
   if (value !== undefined) field.default = value;
@@ -308,6 +352,12 @@ function normalizeField(raw, index, seen) {
     if (raw.required) field.required = true;
   }
 
+  if (type === 'json') {
+    for (const name of ['min', 'max', 'step']) {
+      if (raw[name] !== undefined) throw new ComfyError(`字段「${key}」的 type 是 json，不该带 ${name}`, 400);
+    }
+  }
+
   for (const name of ['min', 'max', 'step']) {
     if (raw[name] === undefined) continue;
     const numeric = toNumber(raw[name]);
@@ -332,6 +382,32 @@ function normalizeField(raw, index, seen) {
     });
   } else if (raw.options !== undefined) {
     throw new ComfyError(`字段「${key}」的 type 是 ${type}，不该带 options`, 400);
+  }
+
+  // json 字段：rootKind 决定树根是对象还是数组（默认 object，前端也这么兜）；
+  // maxDepth 是给「防手滑粘贴一坨巨大结构」留的闸门。
+  if (type === 'json') {
+    // rootKind 是约束（校验按它判根类型），不是显示提示，所以缺省也要写出来；
+    // 省略会让 validateAgainstUi 拿到 undefined，等于悄悄放宽成「随便什么值」。
+    const rootKind = raw.rootKind === undefined ? 'object' : String(raw.rootKind).trim();
+    if (!['object', 'array', 'any'].includes(rootKind)) {
+      throw new ComfyError(`字段「${key}」的 rootKind 只能是 object / array / any，收到 ${describe(raw.rootKind)}`, 400);
+    }
+    field.rootKind = rootKind;
+    if (raw.jsonText !== undefined) {
+      const jsonText = String(raw.jsonText).trim();
+      if (!['object', 'array', 'auto'].includes(jsonText)) {
+        throw new ComfyError(`字段「${key}」的 jsonText 只能是 object / array / auto，收到 ${describe(raw.jsonText)}`, 400);
+      }
+      field.jsonText = jsonText;
+    }
+    if (raw.maxDepth !== undefined) {
+      const maxDepth = toPositiveInt(raw.maxDepth, `字段「${key}」的 maxDepth`);
+      if (maxDepth > 32) throw new ComfyError(`字段「${key}」的 maxDepth 最大 32，收到 ${maxDepth}`, 400);
+      field.maxDepth = maxDepth;
+    }
+  } else if (raw.rootKind !== undefined || raw.maxDepth !== undefined || raw.jsonText !== undefined) {
+    throw new ComfyError(`字段「${key}」的 type 是 ${type}，不该带 rootKind / maxDepth / jsonText`, 400);
   }
 
   if ((type === 'loras' || type === 'images') && field.max === undefined) {
@@ -446,6 +522,31 @@ export function validateAgainstUi(ui, params) {
       case 'text':
         if (typeof value !== 'string') errors.push(`「${field.label}」必须是文本，收到 ${describe(value)}`);
         break;
+      case 'json': {
+        // 树编辑器保证结构干净，但配方文件是手改得出来的：值里塞了 undefined、
+        // 函数、NaN 或者自己套自己（循环引用）都在这里拦，错误带键路径。
+        // jsonText 字段（regions_data 这类）提交形状是字符串，先解析再校验结构。
+        let parsed = value;
+        if (field.jsonText !== undefined) {
+          if (typeof value !== 'string') {
+            errors.push(`「${field.label}」必须是 JSON 文本（字符串），收到 ${describe(value)}`);
+            break;
+          }
+          if (value.trim() === '') break;
+          const result = parseJsonText(value);
+          if (!result.ok) {
+            errors.push(`「${field.label}」：${result.error}`);
+            break;
+          }
+          parsed = result.value;
+        }
+        const verdict = checkJsonValue(parsed, {
+          rootKind: field.rootKind === undefined ? 'object' : field.rootKind,
+          maxDepth: field.maxDepth,
+        });
+        for (const message of verdict.errors) errors.push(`「${field.label}」：${message}`);
+        break;
+      }
       default:
         break;
     }

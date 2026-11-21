@@ -1,0 +1,100 @@
+/* Task 15：运行记录列表行 / 状态徽标 / 运行详情 / 输出预览遮罩（颜色全部走令牌，无裸 hex） */
+.cfs-run{display:flex;flex-wrap:wrap;align-items:center;gap:3px 7px;width:100%;max-width:100%;text-align:left;
+  background:var(--cfs-surface-2);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  padding:4px 8px;font:inherit;font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);cursor:pointer;line-height:1.5}
+.cfs-run:hover{background:var(--cfs-btn-hover);color:var(--cfs-text)}
+.cfs-run.on{border-color:var(--cfs-accent-strong);background:var(--cfs-tab-on-bg)}
+.cfs-run:focus-visible{outline:2px solid var(--cfs-accent-strong);outline-offset:1px}
+.cfs-run .when{flex:none;color:var(--cfs-text-dim);font-variant-numeric:tabular-nums}
+.cfs-run .pid{flex:none;color:var(--cfs-accent-strong);font-family:var(--cfs-font-mono)}
+.cfs-run .what{flex:1 1 100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfs-badge{flex:none;padding:0 5px;border-radius:var(--cfs-r);border:1px solid var(--cfs-border-strong);
+  font-size:var(--cfs-fs-1);line-height:14px;white-space:nowrap}
+.cfs-badge.ok{color:var(--cfs-ok);border-color:var(--cfs-ok)}
+.cfs-badge.danger{color:var(--cfs-danger);border-color:var(--cfs-danger)}
+.cfs-badge.warn{color:var(--cfs-warn);border-color:var(--cfs-warn)}
+.cfs-badge.dim{color:var(--cfs-text-dim);border-color:var(--cfs-border)}
+.cfs-detail{width:100%;max-width:100%;display:flex;flex-direction:column;gap:6px;
+  border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
+  background:var(--cfs-surface-2);padding:7px 9px}
+.cfs-dhead{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;font-size:var(--cfs-fs-1);color:var(--cfs-text-soft)}
+.cfs-dhead b{color:var(--cfs-accent-strong);font-weight:600}
+.cfs-dsec{display:flex;flex-direction:column;gap:3px;min-width:0}
+.cfs-dsec>h4{margin:0;font-size:var(--cfs-fs-1);letter-spacing:.08em;text-transform:uppercase;
+  color:var(--cfs-text-dim);font-weight:600}
+.cfs-dsec .cfs-empty{padding:0;text-align:left}
+.cfs-kv{display:grid;grid-template-columns:minmax(60px,auto) 1fr;gap:2px 8px;margin:0;font-size:var(--cfs-fs-1)}
+.cfs-kv dt{color:var(--cfs-text-dim);overflow-wrap:anywhere}
+.cfs-kv dd{margin:0;color:var(--cfs-text-soft);overflow-wrap:anywhere}
+.cfs-wfbox{max-height:132px;overflow:auto;border:1px solid var(--cfs-border);
+  border-radius:var(--cfs-r);background:var(--cfs-well)}
+.cfs-wftable{table-layout:fixed;width:100%;border-collapse:collapse;font-size:var(--cfs-fs-1)}
+.cfs-wftable th{position:sticky;top:0;background:var(--cfs-tab-on-bg);color:var(--cfs-text-dim);
+  font-weight:600;text-align:left;padding:2px 6px;border-bottom:1px solid var(--cfs-border)}
+.cfs-wftable td{padding:2px 6px;border-bottom:1px solid var(--cfs-border);
+  color:var(--cfs-text-soft);vertical-align:top}
+.cfs-wftable th.c1{width:52px}
+.cfs-wftable th.c2{width:38%}
+.cfs-wftable td.id{color:var(--cfs-accent-strong);font-family:var(--cfs-font-mono);overflow-wrap:anywhere}
+.cfs-wftable td.sum{word-break:break-all}
+/* ---- 运行详情：只读缩略节点图 ---- */
+.cfs-gview{position:relative;overflow:auto;border:1px solid var(--cfs-border);
+  border-radius:var(--cfs-r);background:var(--cfs-well);width:100%}
+.cfs-gfit{position:relative;margin:0 auto}
+.cfs-gworld{position:absolute;left:0;top:0;transform-origin:top left}
+.cfs-glinks{position:absolute;left:0;top:0;overflow:visible}
+.cfs-gnode{position:absolute;box-sizing:border-box;border:1px solid var(--cfs-border-strong);
+  border-radius:var(--cfs-r);background:var(--cfs-surface);padding:2px 5px;overflow:hidden;
+  display:flex;flex-direction:column;gap:1px;font-size:8px;line-height:1.35;color:var(--cfs-text-soft)}
+.cfs-ghead{font-size:var(--cfs-fs-1);font-weight:600;color:var(--cfs-accent-strong);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cfs-gline{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--cfs-text-faint)}
+.cfs-gscale{position:absolute;right:4px;bottom:3px;font-size:8px;color:var(--cfs-text-faint);
+  background:var(--cfs-well);padding:0 3px;border-radius:var(--cfs-r);pointer-events:none}
+.cfs-dswitch{display:inline-flex;gap:4px;margin-left:auto}
+.cfs-btn.on{background:var(--cfs-tab-on-bg);border-color:var(--cfs-accent-strong);color:var(--cfs-accent)}
+.cfs-dsec h4{display:flex;align-items:center;gap:8px;width:100%}
+.cfs-chip{display:inline-block;margin-right:4px;padding:0 4px;border-radius:var(--cfs-r);
+  background:var(--cfs-tab-on-bg);color:var(--cfs-ok);font-size:var(--cfs-fs-1);line-height:13px}
+.cfs-outgrid{display:flex;flex-wrap:wrap;gap:6px}
+.cfs-outnode{display:flex;flex-direction:column;gap:3px;min-width:0;border:1px solid var(--cfs-border);
+  border-radius:var(--cfs-r);padding:3px 5px;background:var(--cfs-well)}
+.cfs-outnode>span{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint)}
+.cfs-outimg{max-width:min(240px,100%);max-height:180px;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);display:block;cursor:zoom-in;background:var(--cfs-well)}
+.cfs-outvid{width:min(420px,100%);height:auto;min-width:240px;border-radius:var(--cfs-r);background:var(--cfs-bg-deep)}
+.cfs-outempty{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint)}
+.cfs-callout{width:100%;max-width:100%;border:1px solid var(--cfs-danger);border-radius:var(--cfs-r);
+  background:var(--cfs-well);color:var(--cfs-danger);padding:5px 8px;font-size:var(--cfs-fs-1);line-height:1.6;
+  overflow-wrap:anywhere}
+.cfs-callout b{color:var(--cfs-danger);font-weight:600}
+.cfs-overlay{position:fixed;left:0;top:0;right:0;bottom:0;z-index:40;background:rgba(0,0,0,.72);
+  display:flex;align-items:center;justify-content:center;padding:16px}
+.cfs-overlay img{max-width:90vw;max-height:84vh;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-bg)}
+.cfs-overlay .cfs-pvid{max-width:90vw;max-height:84vh;border-radius:var(--cfs-r);
+  background:var(--cfs-scrim);border:1px solid var(--cfs-border-strong)}
+/* 图库预览：容器给足宽度，原生 controls 才有得排（86px 格子里进度条会占掉大半）。 */
+.cfs-gvmask{align-items:flex-end;justify-content:center;padding:10px 10px 8vh}
+.cfs-gvbox{display:flex;flex-direction:column;gap:6px;width:min(94vw,1500px);
+  /* 默认落在视口中下部：离底 8vh 留给 DSH 自己的输入区，高度上限跟着收。 */
+  max-height:calc(100vh - 8vh - 20px);
+  background:var(--cfs-surface);border:1px solid var(--cfs-border-strong);
+  border-radius:var(--cfs-r);padding:8px 10px;min-height:0}
+.cfs-gvhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none;
+  font-size:var(--cfs-fs-2);color:var(--cfs-text-soft)}
+.cfs-gvhead.cfs-gvdrag{cursor:grab;touch-action:none;user-select:none}
+.cfs-gvhead.cfs-gvdrag:active{cursor:grabbing}
+.cfs-gvhead b{color:var(--cfs-accent-strong);font-weight:600}
+.cfs-gvbody{display:flex;gap:10px;min-height:0;align-items:flex-start;flex:1}
+.cfs-gvimg{flex:1;min-width:0;max-width:100%;max-height:80vh;object-fit:contain;display:block;
+  border-radius:var(--cfs-r);background:var(--cfs-bg)}
+.cfs-gvvid{flex:1;min-width:0;width:100%;aspect-ratio:16/9;max-height:80vh;display:block;
+  background:var(--cfs-scrim);border-radius:var(--cfs-r)}
+.cfs-gvparams{width:300px;flex:none;max-height:80vh;overflow:auto;margin:0;padding:6px 8px;
+  background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);white-space:pre-wrap}
+@media (max-width: 900px){
+  .cfs-gvbody{flex-direction:column}
+  .cfs-gvparams{width:100%;max-height:18vh}
+}

@@ -1,17 +1,18 @@
 {
   "name": "dsh-comfy-studio",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "ComfyUI workflow studio for DSH — draggable node graph editor with every widget type, workflow library, queue and result preview, plus the comfy-workflow skill for shot breakdown and graph assembly.",
   "license": "MIT",
   "exports": {
     ".": "./index.js",
-    "./client": "./client.js",
+    "./client": "./dist/client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "dist",
     "client.js",
     "comfy.js",
     "monitor.js",
@@ -20,14 +21,32 @@
     "recipe-h3.js",
     "recipe-qwen.js",
     "recipe-ui.js",
+    "json-tree.js",
     "gallery.js",
+    "recover.js",
+    "outputs.js",
+    "submit.js",
+    "deletion.js",
+    "studio-deletion.js",
     "cordis.patch.yml",
     "skills",
     "workflows",
+    "scripts/client-parity.mjs",
     "scripts/client-smoke.mjs",
     "scripts/connect-check.mjs",
     "scripts/free-check.mjs",
     "scripts/gallery-check.mjs",
+    "scripts/gallery-batch-check.mjs",
+    "scripts/recover-check.mjs",
+    "scripts/link-check.mjs",
+    "scripts/outputs-check.mjs",
+    "scripts/submit-tracked-check.mjs",
+    "scripts/cascade-check.mjs",
+    "scripts/workflow-delete-check.mjs",
+    "scripts/auth-check.mjs",
+    "scripts/host-token-check.mjs",
+    "scripts/migrate-links.mjs",
+    "scripts/migrate-check.mjs",
     "scripts/h3-recipe-check.mjs",
     "scripts/host-smoke.mjs",
     "scripts/instance-check.mjs",
@@ -38,11 +57,15 @@
     "scripts/selfcheck.mjs",
     "scripts/template-check.mjs",
     "scripts/ui-check.mjs",
+    "scripts/json-tree-check.mjs",
+    "scripts/json-tree-ui-check.mjs",
+    "scripts/json-schema-check.mjs",
     "scripts/start-check.mjs",
     "scripts/swap-driver.mjs",
     "scripts/fixtures/qwen-graph-expected.json",
     "scripts/fixtures/h3-shipped",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {
@@ -60,5 +83,21 @@
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.2-rc.1"
+  },
+  "devDependencies": {
+    "@koa/router": "^15.7.1",
+    "@types/node": "^24.19.2",
+    "esbuild": "^0.28.2",
+    "koa": "^3.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "build:watch": "node build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test",
+    "db:migrate": "node scripts/db-migrate.mjs"
   }
 }

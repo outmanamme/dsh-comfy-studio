@@ -1,0 +1,155 @@
+.cfs{
+  /* ===================== design tokens · Archive Instrument =====================
+     三层结构：L1 primitive（唯一出现 oklch 的地方）→ L2 semantic（暗/亮在此分叉）
+     → L3 component（只引用 L2）。组件里不许写裸色值、裸 px 字号、裸圆角。 */
+
+  /* ---- L1 primitive · ink：冷墨蓝中性阶（暗色主题的中性骨架） ---- */
+  --cfs-ink-990: oklch(0.140 0.009 250);
+  --cfs-ink-970: oklch(0.152 0.010 250);
+  --cfs-ink-955: oklch(0.166 0.010 250);
+  --cfs-ink-940: oklch(0.187 0.011 250);
+  --cfs-ink-925: oklch(0.213 0.012 250);
+  --cfs-ink-905: oklch(0.232 0.012 250);
+  --cfs-ink-880: oklch(0.268 0.013 250);
+  --cfs-ink-800: oklch(0.492 0.016 250);
+  --cfs-ink-700: oklch(0.560 0.014 250);
+  --cfs-ink-600: oklch(0.598 0.014 250);
+  --cfs-ink-400: oklch(0.760 0.011 250);
+  --cfs-ink-100: oklch(0.930 0.006 250);
+
+  /* ---- L1 primitive · paper：暖纸阶（亮色主题的中性骨架） ---- */
+  --cfs-paper-0:   oklch(0.992 0.002 90);
+  --cfs-paper-20:  oklch(0.972 0.004 90);
+  --cfs-paper-40:  oklch(0.955 0.005 88);
+  --cfs-paper-60:  oklch(0.962 0.004 90);
+  --cfs-paper-100: oklch(0.930 0.005 88);
+  --cfs-paper-200: oklch(0.880 0.006 88);
+  --cfs-paper-300: oklch(0.700 0.010 86);
+  --cfs-paper-500: oklch(0.525 0.012 250);
+  --cfs-paper-600: oklch(0.520 0.012 250);
+  --cfs-paper-700: oklch(0.380 0.012 250);
+  --cfs-paper-900: oklch(0.215 0.012 250);
+
+  /* ---- L1 primitive · amber：唯一强调色 ---- */
+  --cfs-amber-300: oklch(0.878 0.115 78);
+  --cfs-amber-400: oklch(0.812 0.128 74);
+  --cfs-amber-500: oklch(0.700 0.125 70);
+  --cfs-amber-600: oklch(0.555 0.140 62);
+  --cfs-amber-700: oklch(0.478 0.135 58);
+  --cfs-amber-50:  oklch(0.968 0.022 82);
+  --cfs-amber-950: oklch(0.238 0.045 68);
+  --cfs-amber-ink: oklch(0.190 0.030 70);
+
+  /* ---- L1 primitive · 语义色（成功绿降级为状态色，不参与文字强调） ---- */
+  --cfs-green-400: oklch(0.760 0.105 165);
+  --cfs-green-600: oklch(0.512 0.105 165);
+  --cfs-red-50:    oklch(0.958 0.024 26);
+  --cfs-red-300:   oklch(0.795 0.110 26);
+  --cfs-red-500:   oklch(0.620 0.150 25);
+  --cfs-red-600:   oklch(0.530 0.180 27);
+  --cfs-red-950:   oklch(0.248 0.055 24);
+  --cfs-warn-300:  oklch(0.858 0.093 72);
+  --cfs-warn-400:  oklch(0.800 0.115 70);
+  --cfs-warn-600:  oklch(0.556 0.130 60);
+  --cfs-warn-50:   oklch(0.966 0.030 75);
+  --cfs-warn-950:  oklch(0.256 0.045 60);
+
+  /* ---- L2 semantic · 暗色（默认） ---- */
+  --cfs-bg: var(--cfs-ink-970);
+  --cfs-bg-deep: var(--cfs-ink-990);
+  --cfs-surface: var(--cfs-ink-940);
+  --cfs-surface-2: var(--cfs-ink-925);
+  --cfs-well: var(--cfs-ink-955);
+  --cfs-hover-bg: var(--cfs-ink-905);
+  --cfs-border: var(--cfs-ink-880);
+  --cfs-border-strong: var(--cfs-ink-800);
+  --cfs-text: var(--cfs-ink-100);
+  --cfs-text-soft: var(--cfs-ink-400);
+  --cfs-text-dim: var(--cfs-ink-600);
+  --cfs-text-faint: var(--cfs-ink-700);
+  --cfs-accent: var(--cfs-amber-400);
+  --cfs-accent-strong: var(--cfs-amber-300);
+  --cfs-accent-dim: var(--cfs-amber-500);
+  --cfs-accent-text: var(--cfs-amber-300);
+  --cfs-accent-wash: var(--cfs-amber-950);
+  --cfs-accent-ink: var(--cfs-amber-ink);
+  --cfs-ok: var(--cfs-green-400);
+  --cfs-danger: var(--cfs-red-500);
+  --cfs-danger-text: var(--cfs-red-300);
+  --cfs-danger-wash: var(--cfs-red-950);
+  --cfs-warn: var(--cfs-warn-400);
+  --cfs-warn-text: var(--cfs-warn-300);
+  --cfs-warn-wash: var(--cfs-warn-950);
+  --cfs-focus: var(--cfs-amber-500);
+  --cfs-grid: oklch(0.245 0.013 250 / 0.55);
+  --cfs-scrim: oklch(0.080 0.006 250 / 0.82);
+  --cfs-shadow-1: 0 2px 8px oklch(0 0 0 / 0.38);
+  --cfs-shadow-2: 0 10px 28px oklch(0 0 0 / 0.48);
+
+  /* 媒体浮层：图片/视频上的文字永远压在深色遮罩上，因此不随主题翻转 */
+  --cfs-media-bg: oklch(0.140 0.009 250 / 0.86);
+  --cfs-on-media: oklch(0.945 0.006 250);
+  --cfs-link-pending: var(--cfs-amber-300);
+
+  /* ---- L3 component（只引用 L2；color-mix 让两套主题自动跟随） ---- */
+  --cfs-btn-bg: color-mix(in oklab, var(--cfs-surface-2) 88%, var(--cfs-text) 12%);
+  --cfs-btn-hover: color-mix(in oklab, var(--cfs-surface-2) 74%, var(--cfs-text) 26%);
+  --cfs-field-bg: var(--cfs-well);
+  --cfs-tab-on-bg: var(--cfs-accent-wash);
+
+  /* ---- 尺度：字号 5 档 / 间距 4 栅格 / 圆角 1 档（数据区 0） ---- */
+  --cfs-font-ui: "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI Variable Text", system-ui, sans-serif;
+  --cfs-font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", serif;
+  --cfs-font-mono: "JetBrainsMono NF", "Cascadia Mono", Consolas, "Noto Sans SC", monospace;
+  --cfs-fs-1: 10px; --cfs-lh-1: 13px;
+  --cfs-fs-2: 11px;
+  --cfs-fs-3: 12px; --cfs-lh-3: 17px;
+  --cfs-fs-4: 15px;
+  --cfs-space-1: 4px; --cfs-space-2: 8px; --cfs-space-3: 12px;
+  --cfs-space-4: 16px; --cfs-space-5: 24px; --cfs-space-6: 32px;
+  --cfs-r: 2px; --cfs-r-flat: 0;
+  /* 行高只保留两级显式档位：lh-1 用于 10px 数据面，lh-3 是根节点正文；其余组件按需自带行高 */
+  /* 旧名保留为别名，历史引用自动归一 */
+  --cfs-radius-1: var(--cfs-r); --cfs-radius-2: var(--cfs-r); --cfs-radius-3: var(--cfs-r);
+  --cfs-motion: 120ms cubic-bezier(0.2, 0, 0, 1);
+
+  position:relative;height:100%;min-height:0;display:flex;flex-direction:column;
+  background:var(--cfs-bg);color:var(--cfs-text);
+  font-family:var(--cfs-font-ui);font-size:var(--cfs-fs-3);line-height:var(--cfs-lh-3);
+  font-variant-numeric:tabular-nums;color-scheme:dark;overflow:hidden}
+
+/* ---- L2 semantic · 亮色主题：只覆盖语义层，L3 自动跟随 ---- */
+.cfs[data-theme="light"]{
+  color-scheme:light;
+  --cfs-bg: var(--cfs-paper-20);
+  --cfs-bg-deep: var(--cfs-paper-100);
+  --cfs-surface: var(--cfs-paper-0);
+  --cfs-surface-2: var(--cfs-paper-40);
+  --cfs-well: var(--cfs-paper-60);
+  --cfs-hover-bg: var(--cfs-paper-100);
+  --cfs-border: var(--cfs-paper-200);
+  --cfs-border-strong: var(--cfs-paper-300);
+  --cfs-text: var(--cfs-paper-900);
+  --cfs-text-soft: var(--cfs-paper-700);
+  --cfs-text-dim: var(--cfs-paper-600);
+  --cfs-text-faint: var(--cfs-paper-500);
+  --cfs-accent: var(--cfs-amber-600);
+  --cfs-accent-strong: var(--cfs-amber-700);
+  --cfs-accent-dim: var(--cfs-amber-500);
+  --cfs-accent-text: var(--cfs-amber-700);
+  --cfs-accent-wash: var(--cfs-amber-50);
+  --cfs-accent-ink: oklch(1 0 0);
+  --cfs-ok: var(--cfs-green-600);
+  --cfs-danger: var(--cfs-red-600);
+  --cfs-danger-text: var(--cfs-red-600);
+  --cfs-danger-wash: var(--cfs-red-50);
+  --cfs-warn: var(--cfs-warn-600);
+  --cfs-warn-text: var(--cfs-warn-600);
+  --cfs-warn-wash: var(--cfs-warn-50);
+  --cfs-focus: var(--cfs-amber-600);
+  --cfs-grid: oklch(0.850 0.008 88 / 0.9);
+  --cfs-scrim: oklch(0.200 0.010 250 / 0.42);
+  --cfs-link-pending: var(--cfs-amber-700);
+  --cfs-shadow-1: 0 2px 8px oklch(0.30 0.010 250 / 0.10);
+  --cfs-shadow-2: 0 10px 24px oklch(0.30 0.010 250 / 0.16);
+}

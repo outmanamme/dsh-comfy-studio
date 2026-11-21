@@ -1,0 +1,29 @@
+/* 配方类型筛选：一份清单，图像/视频只是过滤条件 */
+.cfs-kfilter{display:flex;gap:4px;padding:0 7px 5px;flex-wrap:wrap;flex:none}
+/* 配方的渲染器切换：同一条数据，两种呈现 */
+.cfs-rview{display:flex;align-items:center;gap:5px;padding:4px 9px;flex:none;
+  border-bottom:1px solid var(--cfs-surface-2);flex-wrap:wrap}
+.cfs-rgraph{display:flex;flex-direction:column;gap:5px;width:100%}
+/* 工作流 → 配方 两级 */
+.cfs-wgroup{width:100%;display:flex;flex-direction:column;gap:3px;padding:4px 6px;
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);background:var(--cfs-surface-2)}
+.cfs-whead{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cfs-wtitle{color:var(--cfs-accent-strong);font-weight:600;font-size:var(--cfs-fs-2)}
+.cfs-wchild{margin-left:14px;width:calc(100% - 14px)}
+.cfs-qhint{flex:1 1 240px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--cfs-text-faint)}
+.cfs-qrow{width:100%;display:flex;flex-direction:column;gap:4px;padding:6px 9px;
+  background:var(--cfs-surface-2);border:1px solid var(--cfs-border);border-radius:var(--cfs-r)}
+.cfs-qrow.running{border-color:var(--cfs-border-strong);background:var(--cfs-surface-2)}
+.cfs-qline1{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.cfs-qnum{color:var(--cfs-text-faint);font-variant-numeric:tabular-nums}
+.cfs-qname{color:var(--cfs-accent-strong);font-weight:600;max-width:40%;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.cfs-qname.dim{color:var(--cfs-text-faint);font-weight:400}
+.cfs-qbits{color:var(--cfs-text-dim);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfs-qline2{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cfs-qbar{flex:1 1 200px;min-width:120px;height:5px;border-radius:var(--cfs-r);background:var(--cfs-surface-2);overflow:hidden}
+.cfs-qbar i{display:block;height:100%;background:var(--cfs-accent);transition:width .35s linear}
+.cfs-qbar.idle i{width:100%;background:repeating-linear-gradient(90deg,var(--cfs-border-strong) 0 6px,var(--cfs-border) 6px 12px)}
+.cfs-qprog{color:var(--cfs-accent-strong);font-variant-numeric:tabular-nums;font-weight:600}
+.cfs-qtext{color:var(--cfs-text-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfs-qfoot{display:flex;gap:12px;flex-wrap:wrap}

@@ -1,0 +1,4 @@
+/* 队列：每条任务一块，进度跟着自己那条走（不再挂在顶栏） */
+.cfs-qhead{display:flex;align-items:center;gap:8px;width:100%;flex-wrap:wrap;padding:0 2px 4px}
+.cfs-qgroup{width:100%;font-size:var(--cfs-fs-1);letter-spacing:.08em;text-transform:uppercase;
+  color:var(--cfs-text-faint);padding:4px 2px 1px}

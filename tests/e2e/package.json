@@ -1,0 +1,8 @@
+{
+  "name": "cfs-e2e",
+  "private": true,
+  "version": "1.0.0",
+  "description": "dsh-comfy-studio Web 面板的端到端回归测试",
+  "scripts": { "test": "node run-e2e.mjs . 9345" },
+  "devDependencies": { "react": "18.3.1", "react-dom": "18.3.1" }
+}

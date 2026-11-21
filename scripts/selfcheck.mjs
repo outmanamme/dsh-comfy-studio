@@ -175,6 +175,43 @@ check('连接型输入不是 widget', () => {
 });
 
 console.log('\n[2] object_info 精简');
+
+// JSON 文本白名单：面板靠这个标记把 regions_data 这类 STRING 输入改成树编辑。
+check('JSON 文本白名单：命中节点打 jsonText，其它 STRING 不打标', () => {
+  const nodes = compactObjectInfo({
+    Krea2RegionalBuilder: {
+      input: {
+        required: {
+          width: ['INT', {default: 1024, min: 64, max: 16384, step: 16}],
+          base_prompt: ['STRING', {default: '', multiline: true}],
+          regions_data: ['STRING', {default: '', multiline: false}],
+        },
+        optional: { import_json: ['STRING', {forceInput: true}] },
+      },
+      output: ['KREA2_REGIONS', 'CONDITIONING'],
+      output_name: ['regions', 'base_conditioning'],
+      category: 'conditioning/krea2_regional',
+    },
+  });
+  const inputs = nodes.Krea2RegionalBuilder.input.required;
+  assert.equal(inputs.regions_data.kind, 'string');
+  assert.equal(inputs.regions_data.jsonText, 'object');
+  assert.deepEqual(inputs.regions_data.jsonSeed, {regions: []});
+  assert.equal(inputs.regions_data.jsonArrayItem.shape, 'rect');
+  assert.equal(inputs.base_prompt.jsonText, undefined, '普通 STRING 被误标');
+  assert.equal(inputs.width.jsonText, undefined, 'INT 被误标');
+});
+
+check('JSON 文本白名单：只给 string 输入打标（同名 INT 不算）', () => {
+  const nodes = compactObjectInfo({
+    WeirdNode: {
+      input: {required: {config_json: ['INT', {default: 0, min: 0, max: 10}]}},
+      output: [], output_name: [], category: 'x',
+    },
+  });
+  assert.equal(nodes.WeirdNode.input.required.config_json.kind, 'int');
+  assert.equal(nodes.WeirdNode.input.required.config_json.jsonText, undefined);
+});
 check('保留输出与槽位名', () => {
   assert.deepEqual(NODES.CheckpointLoaderSimple.output, ['MODEL', 'CLIP', 'VAE']);
   assert.equal(NODES.CheckpointLoaderSimple.outputNode, false);

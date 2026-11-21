@@ -20,14 +20,15 @@ whenToUse: 用户要求用 ComfyUI 出图/出视频、拆分多镜头、把手�
 | `comfy_run` | 提交并等待，返回产物本地路径与预览链接 |
 | `comfy_monitor` | 实时快照；带 `prompt_id` 则查该任务的最终状态与产物 |
 | `comfy_cancel` | 取消单个任务或清空等待队列 |
-| `comfy_workflow_save` / `_list` / `_delete` | 工作流库存取；`_list` 同时列模板（含 H3 自带的 5 个工作流），传 `id` 直接取节点图 |
-| `comfy_recipe_list` / `_save` / `_run` | 配方（= 工作流 + 预置参数）的列 / 存 / 跑 |
+| `comfy_workflow_save` / `_list` / `_delete` | 工作流库存取；`_list` 同时列模板（含 H3 自带的 5 个工作流），传 `id` 直接取节点图。`_delete` 默认连挂在上面的配方一起删，传 `recipes:"keep"` 只删本体 |
+| `comfy_recipe_list` / `_save` / `_run` / `_delete` | 配方（= 工作流 + 预置参数）的列 / 存 / 跑 / 删单份 |
 
 ## 0.1 工作流与配方是两级，不是两种东西
 
 - **工作流 = 节点图本体**（API 格式的节点 + 连线）。参数要手填，改图也改它。
 - **配方 = 某个工作流 + 预置参数**（`bid` 参数映射 + `ui` 表单 + 默认 `params`）。它**不复制节点图**：`baseSig` 就是背后工作流的结构签名，渲染时才排在那个工作流下一级。
-- 因此：同一个工作流可以挂几十份配方（不同尺寸 / 步数 / LoRA / 姿势）；配方不能脱离工作流存在；删工作流不会连坐删配方（配方仍能跑，只是失去归属）。
+- 因此：同一个工作流可以挂几十份配方（不同尺寸 / 步数 / LoRA / 姿势）；配方不能脱离工作流存在。
+- 删除口径：`comfy_workflow_delete` 默认连坐删除挂在该签名下的全部配方（本体没了，配方只剩孤儿）；要留配方就传 `recipes:"keep"`。只存在于配方里的图（`comfy_workflow_list` 里 source=`recipe-base`，id 形如 `wf-<签名>`）没有独立 .json，删它就是删那组配方。删单份配方用 `comfy_recipe_delete`。都被删的只有工作流 / 配方文件，已生成的媒体不动。
 - 选工具的判据：**要改图 → `comfy_run`（提交本体）**；**要按预置参数出一张/一段 → `comfy_recipe_run`**；**要看有哪些图/参数 → `comfy_workflow_list`（传 id 取图）/ `comfy_recipe_list`**。
 
 面板侧（人在 DSH 界面里操作）：左侧节点库可搜索并拖入画布，中间画布拖节点、拉端口连线、滚轮缩放、左键拖动平移，右侧改全部参数，顶部运行/中断/队列/导入导出/模板/存库。面板里存的工作流与 `comfy_workflow_*` 是同一份库（`~/.dsh/comfy-studio/workflows`）。

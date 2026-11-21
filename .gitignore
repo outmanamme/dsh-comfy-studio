@@ -13,3 +13,16 @@ snapshots/
 node_modules/
 *.tmp
 *.log
+
+# 构建产物：dist/*.js **要提交** —— index.js 运行时会动态 import dist/server.js
+# （工具注册表 / Koa 装配 / 存储层都在里面），宿主加载的 client 也指到 dist/client.js。
+# 只忽略 sourcemap：那是调试辅助，2.2MB 不值得进历史。
+dist/*.map
+
+# SQLite 运行时库（数据在 ~/.dsh/comfy-studio，不进源码树）
+*.db
+*.db-wal
+*.db-shm
+
+# 本地产物（基线副本、临时落点）
+artifacts/

@@ -1,0 +1,333 @@
+/**
+ * 级联删除（Task 4）：产物与任务记录的引用完整性。
+ *
+ * 两条规则：删任务记录 → 它名下所有产物一起走；删图库条目 → 该任务产物归零则记录跟着走。
+ * 三条硬要求：
+ *   1) 批量删除必须「批末统一结算」——边删边判空会让后半批变成无主删除；
+ *   2) open 状态（排队/运行中）不能硬删，先 cancel；cancel 失败就挂 deleting 等终态；
+ *   3) 两阶段：先写 tombstone（清单），再动文件——进程中途死掉，重启能续。
+ */
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, extname, join, resolve, sep } from 'node:path';
+import { parseOutputId } from './gallery.js';
+import { dropOutputs, listOutputs, readOutputMeta } from './outputs.js';
+import { isOpenStatus, updateRun } from './runs.js';
+
+/** 媒体扩展名白名单：删除接口绝不拿任意文件名当可删对象。 */
+const MEDIA_RE = /\.(png|jpe?g|webp|mp4|webm)$/i;
+/**
+ * promptId 白名单：只允许 uuid 与十六进制那几种形状。
+ * 这一条是安全闸，不是风格要求——实测 '../../secret' 会被 join 拼到 runs 之外，
+ * 于是删除接口就变成"删任意 .json"的入口。不合规一律拒绝，不做"清洗后当成别人"。
+ */
+const SAFE_PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** deleting 也算「还在动」：已经排进删除流程的记录不该被重复删一遍。 */
+const BUSY = new Set(['queued', 'pending', 'waiting', 'running', 'executing', 'deleting']);
+
+function runFileOf(stateDir, promptId) {
+  return join(stateDir, 'runs', promptId + '.json');
+}
+
+function readRunSafe(stateDir, promptId) {
+  try {
+    const value = JSON.parse(readFileSync(runFileOf(stateDir, promptId), 'utf8'));
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 路径白名单：只认 outputs 目录里的文件。
+ *
+ * 这是删除链的最后一道闸。实测踩过：老侧车的 files 数组里存的是
+ * "output?id=xxx" 这种 URL（不是路径），照抄进待删清单就会变成"删不掉的一堆垃圾"；
+ * 更糟的情况是侧车被手改成外部路径 —— 那一下就是删用户别的文件。
+ */
+function insideOutputs(stateDir, file) {
+  const root = resolve(join(stateDir, 'outputs'));
+  const target = resolve(file);
+  return target === root || target.startsWith(root + sep);
+}
+
+/** 磁盘上属于该 promptId 的媒体：名字前缀 + 侧车登记双路求并集（改名过的手工文件也能被收走）。 */
+export function mediaOf(stateDir, promptId) {
+  const id = String(promptId ?? '').trim();
+  if (id === '') return [];
+  const out = [];
+  for (const sub of ['images', 'videos']) {
+    let names;
+    try { names = readdirSync(join(stateDir, 'outputs', sub)); } catch { continue; }
+    for (const name of names) {
+      if (!MEDIA_RE.test(name)) continue;
+      const stem = name.slice(0, name.length - extname(name).length);
+      // 三种归属写法都算：v2（<promptId>__s…）、旧配方命名（<promptId>.<ext>）、旧中间产物（<promptId>.mid）。
+      const owned = name.startsWith(id + '__') || stem === id || stem.startsWith(id + '.mid');
+      if (!owned) continue;
+      out.push(join(stateDir, 'outputs', sub, name));
+    }
+  }
+  // v2 侧车登记的 file（命名可能被手工改过，按登记走）。
+  for (const meta of listOutputs(stateDir, id)) {
+    const file = typeof meta.file === 'string' ? meta.file : '';
+    if (file !== '' && MEDIA_RE.test(file) && insideOutputs(stateDir, file) && !out.includes(file)) out.push(file);
+  }
+  // v1 侧车（<promptId>.json）把产物清单放在 files 数组里：配方通道的老记录全靠它。
+  const legacyMeta = readOutputMeta(stateDir, id);
+  if (legacyMeta !== undefined && Array.isArray(legacyMeta.files)) {
+    for (const file of legacyMeta.files) {
+      if (typeof file !== 'string' || file === '') continue;
+      // 老记录里混着 URL 与外部路径：只收 outputs 内的媒体文件，其余一概不进待删清单。
+      if (!MEDIA_RE.test(file) || !insideOutputs(stateDir, file)) continue;
+      if (!out.includes(file)) out.push(file);
+    }
+  }
+  return out;
+}
+
+/** 回收站目标：outputs/.trash/<yyyy-MM-dd>/<name>；同名已存在就加序号，绝不覆盖。 */
+function trashTarget(stateDir, file) {
+  const day = new Date().toISOString().slice(0, 10);
+  const dir = join(stateDir, 'outputs', '.trash', day);
+  mkdirSync(dir, { recursive: true });
+  const name = basename(file);
+  let target = join(dir, name);
+  let n = 1;
+  while (existsSync(target)) {
+    target = join(dir, name.replace(/(\.[^.]+)$/, '-' + n + '$1'));
+    n += 1;
+  }
+  return target;
+}
+
+/** 删一个媒体：trashDays > 0 走回收站（跨盘 rename 失败就复制后删），否则硬删。 */
+function removeMedia(stateDir, file, trashDays) {
+  if (typeof file !== 'string' || file === '' || !existsSync(file)) return false;
+  if (Number(trashDays) > 0) {
+    const target = trashTarget(stateDir, file);
+    try {
+      renameSync(file, target);
+      return true;
+    } catch {
+      try {
+        copyFileSync(file, target);
+        unlinkSync(file);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+  try {
+    unlinkSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 删 jobs 面板里的那条记录（jobs.json 是数组，找不到就什么都不做）。 */
+function removeJob(stateDir, promptId) {
+  const file = join(stateDir, 'jobs.json');
+  let list;
+  try { list = JSON.parse(readFileSync(file, 'utf8')); } catch { return; }
+  if (!Array.isArray(list)) return;
+  const next = list.filter((item) => !(item !== null && typeof item === 'object' && item.promptId === promptId));
+  if (next.length === list.length) return;
+  try { writeFileSync(file, JSON.stringify(next), 'utf8'); } catch { /* 面板列表是旁路 */ }
+}
+
+/** 删除审计：append-only，一次动作一行。 */
+function writeLedger(stateDir, entry) {
+  const dir = join(stateDir, 'outputs', '.ledger');
+  try {
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, 'deletions.jsonl'), JSON.stringify(entry) + String.fromCharCode(10), 'utf8');
+  } catch { /* 审计写不进去不影响删除本身 */ }
+}
+
+/**
+ * 删一条任务记录：它名下的全部产物（媒体 + 侧车）一起删，然后删记录与面板条目。
+ *
+ * @param {{stateDir: string, promptId: string, trigger?: string, trashDays?: number,
+ *   cancel?: (promptId: string) => Promise<unknown>}} input
+ */
+export async function deleteRun(input = {}) {
+  const stateDir = String(input.stateDir ?? '');
+  const id = String(input.promptId ?? '').trim();
+  const trigger = typeof input.trigger === 'string' && input.trigger !== '' ? input.trigger : 'ui:run';
+  const trashDays = Number.isFinite(input.trashDays) ? input.trashDays : 7;
+  const result = { promptId: id, deletedOutputs: [], media: [], runDeleted: false, pending: false, errors: [] };
+  if (id === '' || stateDir === '') {
+    result.errors.push('缺少 promptId 或 stateDir');
+    return result;
+  }
+  if (!SAFE_PROMPT_ID.test(id)) {
+    result.errors.push('promptId 不合法（只允许字母数字与 _ -，最长 64）：' + id);
+    return result;
+  }
+  const run = readRunSafe(stateDir, id);
+  if (run === undefined) return result; // 幂等：已经不在了就是成功
+
+  // open 状态先取消：删一个还在跑的任务，不然它会把产物继续写回来。
+  if (BUSY.has(String(run.status ?? '').toLowerCase()) && run.status !== 'deleting' && typeof input.cancel === 'function') {
+    try {
+      await input.cancel(id);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      try { updateRun(stateDir, id, { status: 'deleting', deleteError: message }); } catch { /* 写不进去也不硬删 */ }
+      result.pending = true;
+      result.errors.push('取消失败，已挂起等待终态：' + message);
+      return result;
+    }
+  }
+
+  const files = mediaOf(stateDir, id);
+  const slots = listOutputs(stateDir, id).map((meta) => meta.id);
+  // 阶段 1：tombstone（清单先落盘，进程中途死掉也有据可续）
+  const tombDir = join(stateDir, 'runs', '.tombstone');
+  const tomb = join(tombDir, id + '.json');
+  try {
+    mkdirSync(tombDir, { recursive: true });
+    writeFileSync(tomb, JSON.stringify({ promptId: id, files, slots, at: new Date().toISOString() }, null, 2), 'utf8');
+  } catch { /* tombstone 只是加速恢复，写不进去照删 */ }
+
+  // 阶段 2：动文件
+  let bytes = 0;
+  for (const file of files) {
+    let size = 0;
+    try { size = statSync(file).size; } catch { size = 0; }
+    if (removeMedia(stateDir, file, trashDays)) {
+      result.media.push(file);
+      bytes += size;
+    } else {
+      result.errors.push('删不掉：' + file);
+    }
+  }
+  const dropped = dropOutputs(stateDir, id, slots);
+  result.deletedOutputs = dropped.removed;
+  removeJob(stateDir, id);
+  try {
+    unlinkSync(runFileOf(stateDir, id));
+    result.runDeleted = true;
+  } catch {
+    result.errors.push('运行记录删除失败：' + runFileOf(stateDir, id));
+  }
+  try { unlinkSync(tomb); } catch { /* 已清 */ }
+  writeLedger(stateDir, {
+    at: new Date().toISOString(),
+    trigger,
+    promptId: id,
+    outputs: result.deletedOutputs,
+    media: result.media.length,
+    bytes,
+  });
+  return result;
+}
+
+/**
+ * 重放 tombstone：进程在删除中途死掉留下的清单，启动时在这里收尾。
+ * 幂等：文件已经不在就跳过；tombstone 本身收尾后删掉，不留垃圾。
+ * @returns {number} 成功收尾的条数
+ */
+export async function replayTombstones({ stateDir, trashDays = 7 } = {}) {
+  const dir = join(String(stateDir ?? ''), 'runs', '.tombstone');
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  let done = 0;
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const tomb = join(dir, name);
+    let plan;
+    try {
+      plan = JSON.parse(readFileSync(tomb, 'utf8'));
+    } catch {
+      try { unlinkSync(tomb); } catch { /* 坏清单直接丢 */ }
+      continue;
+    }
+    const promptId = String(plan !== null && typeof plan === 'object' && plan.promptId !== undefined && plan.promptId !== null
+      ? plan.promptId
+      : name.slice(0, -5));
+    if (!SAFE_PROMPT_ID.test(promptId)) {
+      try { unlinkSync(tomb); } catch { /* 非法名单不执行 */ }
+      continue;
+    }
+    const files = Array.isArray(plan.files)
+      ? plan.files.filter((file) => typeof file === 'string' && MEDIA_RE.test(file) && insideOutputs(stateDir, file))
+      : [];
+    for (const file of files) removeMedia(stateDir, file, trashDays);
+    const slots = Array.isArray(plan.slots) ? plan.slots.filter((slot) => typeof slot === 'string') : [];
+    if (slots.length > 0) dropOutputs(stateDir, promptId, slots);
+    try {
+      unlinkSync(tomb);
+      done += 1;
+    } catch { /* 下次再来 */ }
+  }
+  return done;
+}
+
+/**
+ * 删一批图库条目。批内只删条目本身；**全部处理完之后**再按 promptId 统一结算
+ * 「产物归零 → 删记录」。边删边判空会让同一批里的后半段找不到自己的任务记录。
+ */
+export async function deleteOutputs(input = {}) {
+  const stateDir = String(input.stateDir ?? '');
+  const trigger = typeof input.trigger === 'string' && input.trigger !== '' ? input.trigger : 'ui:output';
+  const trashDays = Number.isFinite(input.trashDays) ? input.trashDays : 7;
+  const items = Array.isArray(input.items) ? input.items : [];
+  const result = { deleted: [], failed: [], runsDropped: [], metaDeleted: 0, errors: [] };
+  if (stateDir === '') {
+    result.errors.push('缺少 stateDir');
+    return result;
+  }
+  const touched = new Set();
+  for (const raw of items) {
+    const entry = raw !== null && typeof raw === 'object' ? raw : {};
+    const file = String(entry.file ?? '').trim();
+    if (file === '') {
+      result.failed.push({ file: '', error: '缺少 file（产物绝对路径）' });
+      continue;
+    }
+    const stem = basename(file).replace(/\.[^.]+$/, '');
+    const parsed = parseOutputId(stem);
+    if (!removeMedia(stateDir, file, trashDays)) {
+      result.failed.push({ file, error: '文件不存在或删不掉' });
+      continue;
+    }
+    if (parsed !== undefined) {
+      const dropped = dropOutputs(stateDir, parsed.promptId, [stem]);
+      result.metaDeleted += dropped.removed.length;
+      touched.add(parsed.promptId);
+    } else if (SAFE_PROMPT_ID.test(stem)) {
+      // v1 命名（<promptId>.<ext>，配方通道的老产物）：文件名本身就是 promptId，
+      // 归零判定也要算上它们，否则"删完产物记录还在"这个坑对配方产物永远不收敛。
+      touched.add(stem);
+    }
+    result.deleted.push(file);
+  }
+  // 批末统一结算
+  for (const promptId of touched) {
+    if (mediaOf(stateDir, promptId).length > 0) continue;
+    const run = readRunSafe(stateDir, promptId);
+    if (run === undefined) continue;
+    if (isOpenStatus(run.status)) {
+      // 任务还在跑：不在这里取消（删图不是删任务），标 orphaned，终态后由对账清理。
+      try { updateRun(stateDir, promptId, { status: 'orphaned' }); } catch { /* 尽力而为 */ }
+      continue;
+    }
+    const dropped = await deleteRun({ stateDir, promptId, trigger, trashDays, cancel: input.cancel });
+    if (dropped.runDeleted) result.runsDropped.push(promptId);
+  }
+  writeLedger(stateDir, {
+    at: new Date().toISOString(),
+    trigger,
+    promptId: null,
+    batch: result.deleted.length,
+    runsDropped: result.runsDropped,
+  });
+  return result;
+}

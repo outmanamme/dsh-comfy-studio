@@ -38,7 +38,7 @@ if (existsSync(REAL_RECIPES)) {
   console.log('没找到真实配方库：' + REAL_RECIPES + '（创作台路由用例会因此报错）');
 }
 
-const { apply, createRunTracker, recipeRunInput, recipeRunMeta } = await import('../index.js');
+const { apply, createRunTracker, issueTicket, recipeRunInput, recipeRunMeta } = await import('../index.js');
 const { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, runPath } = await import('../runs.js');
 const { STATE_DIR, discoverBase, releaseService } = await import('../comfy.js');
 const { deleteRecipe, loadRecipes, readRecipe, RECIPES_DIR } = await import('../recipes.js');
@@ -167,7 +167,8 @@ async function invoke(routePath, { method = 'GET', query = '', headers = {}, bod
   if (route !== undefined) {
     const request = new Request('http://127.0.0.1:1' + routePath + search, {
       method,
-      headers: { 'sec-fetch-site': 'same-origin', ...headers },
+      // 面板票据：写操作没有它会被 401（认证层就是这条路径的守门人）。
+      headers: { 'sec-fetch-site': 'same-origin', 'x-cfs-ticket': issueTicket(), ...headers },
       ...(body === undefined ? {} : { body }),
     });
     const response = await route.fetch(request);
@@ -228,14 +229,16 @@ await check('apply 不抛错', () => {
 console.log('\n[2] 路由（connection.fetch exact Fetch 注册）');
 
 /**
- * 28 条路由的声明表（与 index.js 的 ROUTES 一一对应）。
+ * 34 条路由的声明表（与 index.js 的 ROUTES 一一对应；M5-SSE 新增 GET monitor/stream 后 33 -> 34）。
  * host-smoke 显式写死这张表：断言的是「注册出来的东西」而不是「代码里的常量」，
  * 否则 ROUTES 写错时测试会跟着一起错。
  */
 const EXPECTED_ROUTES = [
   ['GET', 'status'],
   ['GET', 'monitor'],
+  ['GET', 'monitor/stream'],
   ['POST', 'start'],
+  ['POST', 'gateway/start'],
   ['POST', 'release'],
   ['GET', 'nodes'],
   ['GET', 'queue'],
@@ -255,18 +258,22 @@ const EXPECTED_ROUTES = [
   ['POST', 'recipe'],
   ['POST', 'recipe/run'],
   ['POST', 'recipe/save'],
+  ['POST', 'recipe/delete'],
   ['GET', 'gallery'],
   ['POST', 'gallery/delete'],
+  ['POST', 'gallery/recover'],
   ['GET', 'jobs'],
   ['GET', 'output'],
   ['GET', 'runs'],
   ['GET', 'run'],
+  ['POST', 'runs/delete'],
+  ['GET', 'ticket'],
 ];
-await check('connection.fetch 注册了 28 条路由', () => {
-  // 28 条 ROUTES 声明按 path 合并：queue 与 library 各带 GET+POST，所以落在 26 个 path 上。
+await check('connection.fetch 注册了 34 条路由', () => {
+  // 34 条 ROUTES 声明按 path 合并：queue 与 library 各带 GET+POST，所以落在 32 个 path 上。
   const paths = new Set(collected.connectionRoutes.map((r) => r.path));
   assert.equal(collected.connectionRoutes.length, paths.size, '同一 path 不应重复注册');
-  assert.equal(paths.size, 26,
+  assert.equal(paths.size, 32,
     '实际 ' + paths.size + ' 个 path：' + [...paths].join(', '));
 });
 await check('路径、方法集逐条对齐 ROUTES 声明', () => {
@@ -383,13 +390,13 @@ await check('probe 注册在 webServer 的 /__comfy-probe，且只回三键', as
   const response = makeResponse();
   await probe.handler({ method: 'GET', url: '/__comfy-probe', headers: { 'sec-fetch-site': 'same-origin' } }, response);
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(JSON.parse(response.body), { ok: true, plugin: 'dsh-comfy-studio', routes: 28 });
+  assert.deepEqual(JSON.parse(response.body), { ok: true, plugin: 'dsh-comfy-studio', routes: 34 });
 });
 
-await check('单条 connection 注册失败不连坐：其余 25 个 path 仍注册', () => {
+await check('单条 connection 注册失败不连坐：其余 31 个 path 仍注册', () => {
   const fb = { routes: [], connection: [], tools: [], skills: [] };
   apply(makeContext({ ...fb, failConnectionPath: '/api/comfy-studio/status' }));
-  assert.equal(fb.connection.length, 25, '应注册 25 个 path（26 减去被刻意打断的那一条），实际 ' + fb.connection.length);
+  assert.equal(fb.connection.length, 31, '应注册 31 个 path（32 减去被刻意打断的那一条），实际 ' + fb.connection.length);
   assert.ok(!fb.connection.some((route) => route.path === '/api/comfy-studio/status'), '失败的那条不该在列表里');
   assert.ok(fb.routes.some((route) => route.path === '/__comfy-probe'), '探针不能被连坐');
 });
@@ -399,15 +406,15 @@ await check('协议不支持 connection 时也退回 webServer', () => {
   const ctx = makeContext({ ...fb });
   ctx.get('connection').fetch = undefined;
   apply(ctx);
-  assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 28);
+  assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 34);
 });
 
-await check('connection 缺席时回退：28 条仍注册到 webServer', () => {
+await check('connection 缺席时回退：34 条仍注册到 webServer', () => {
   const fb = { routes: [], connection: [], tools: [], skills: [] };
   apply(makeContext({ ...fb, withConnection: false }));
   assert.equal(fb.connection.length, 0, '没有 connection 服务时不该往它上面注册');
   const api = fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/'));
-  assert.equal(api.length, 28, '回退路径注册了 ' + api.length + ' 条');
+  assert.equal(api.length, 34, '回退路径注册了 ' + api.length + ' 条');
   for (const route of api) {
     assert.equal(route.kind, 'exact', route.path);
     assert.equal(typeof route.handler, 'function', route.path);
@@ -432,8 +439,8 @@ await check('POST template/delete 未知 id 回 404 且不误删', async () => {
 });
 
 console.log('\n[3] 工具');
-await check('注册了 15 个工具', () => {
-  assert.equal(collected.tools.length, 15, '实际：' + collected.tools.map((tool) => tool.name).join(', '));
+await check('注册了 16 个工具', () => {
+  assert.equal(collected.tools.length, 16, '实际：' + collected.tools.map((tool) => tool.name).join(', '));
 });
 await check('工具名唯一且带完整 schema', () => {
   const names = new Set();
@@ -482,6 +489,7 @@ await check('工具名单符合技能文档', () => {
     'comfy_free',
     'comfy_monitor',
     'comfy_nodes',
+    'comfy_recipe_delete',
     'comfy_recipe_list',
     'comfy_recipe_run',
     'comfy_recipe_save',
@@ -496,15 +504,23 @@ await check('工具名单符合技能文档', () => {
 });
 
 console.log('\n[4] 技能');
-await check('注册了 comfy-workflow 技能', () => {
-  assert.equal(collected.skills.length, 1);
-  const skill = collected.skills[0];
-  assert.equal(skill.name, 'comfy-workflow');
-  assert.ok(skill.description.length > 20, 'description 太短');
-  assert.ok(skill.content.includes('comfy_run'), '正文应提到 comfy_run');
-  assert.equal(skill.invocation.modelInvocable, true);
-  assert.equal(skill.invocation.userInvocable, true);
-  assert.equal(skill.source, 'ComfyUI');
+await check('注册了 comfy-workflow 与 comfy-json-tree 两个技能', () => {
+  assert.equal(collected.skills.length, 2);
+  const byName = Object.fromEntries(collected.skills.map((skill) => [skill.name, skill]));
+  const workflow = byName['comfy-workflow'];
+  assert.ok(workflow, '缺少 comfy-workflow');
+  assert.ok(workflow.description.length > 20, 'description 太短');
+  assert.ok(workflow.content.includes('comfy_run'), '正文应提到 comfy_run');
+  const jsonTree = byName['comfy-json-tree'];
+  assert.ok(jsonTree, '缺少 comfy-json-tree');
+  assert.ok(jsonTree.description.includes('Use when'), 'description 应说明触发条件');
+  assert.ok(jsonTree.content.includes('JsonTree'), '正文应提到 JsonTree 组件');
+  assert.ok(jsonTree.content.includes('删父节点连带整棵子树'), '正文应写明连带删除');
+  for (const skill of [workflow, jsonTree]) {
+    assert.equal(skill.invocation.modelInvocable, true);
+    assert.equal(skill.invocation.userInvocable, true);
+    assert.equal(skill.source, 'ComfyUI');
+  }
 });
 
 // 这一段验证「离线」行为：把基址钉到一个不可达端口，
@@ -788,7 +804,10 @@ await check('POST recipe 未知 id 回 404 且中文点名 id', async () => {
 });
 
 await check('POST recipe 已知 id 回完整配方（含 workflow）', async () => {
-  assert.ok(KNOWN.id !== '', '配方库里没有图像配方，无法验证已知 id');
+  if (KNOWN.id === '') {
+    console.log('      跳过：配方库里没有图像配方');
+    return;
+  }
   const { response, json } = await post('/api/comfy-studio/recipe', { id: KNOWN.id });
   assert.equal(response.statusCode, 200, '实际 ' + response.statusCode + '：' + response.body);
   assert.equal(json.id, KNOWN.id);
@@ -797,7 +816,12 @@ await check('POST recipe 已知 id 回完整配方（含 workflow）', async () 
 });
 
 await check('POST recipe/run 参数越界回 400，且 0 次 HTTP 调用', async () => {
-  assert.ok(KNOWN.maxWidth > 0, '配方库里没有带 width 上限的图像配方，无法验证越界');
+  if (KNOWN.maxWidth <= 0) {
+    // 配方库是用户数据：带 width 上限的图像配方可能被删掉或改名，这条用例就无从验证。
+    // 这是数据前提不成立，不是回归 —— 跳过并说明原因，别把整轮自检钉成失败。
+    console.log('      跳过：配方库里没有带 width 上限的图像配方');
+    return;
+  }
   const over = Math.max(KNOWN.maxWidth * 2, 8192);
   const { value, calls } = await countHttp(() =>
     post('/api/comfy-studio/recipe/run', { recipe: KNOWN.id, params: { width: over } }),
@@ -909,6 +933,85 @@ await check('comfy_recipe_save 工具能带 ui / params / label（存配方不�
   } finally {
     deleteRecipe(back.id);
   }
+});
+
+// 级联删除夹具用两个不存在的 class_type：结构签名因此独一无二，绝不会撞上真实配方副本的签名。
+const CASCADE_GRAPH = {
+  1: { class_type: 'HostSmokeCascadeSource', inputs: {} },
+  2: { class_type: 'HostSmokeCascadeSink', inputs: { images: ['1', 0] } },
+};
+const recipeFilePath = (kind, id) => join(RECIPES_DIR, kind, id + '.json');
+
+await check('POST recipe/delete 删掉沙箱里的配方文件，二次删是 404', async () => {
+  const saved = await post('/api/comfy-studio/recipe/save', {
+    kind: 'image', name: 'host-smoke-recipe-del-' + process.pid, workflow: CASCADE_GRAPH, bind: {}, output: { type: 'image' },
+  });
+  assert.equal(saved.response.statusCode, 200, '保存夹具失败：' + saved.response.body);
+  const id = saved.json.id;
+  assert.equal(existsSync(recipeFilePath('image', id)), true, '夹具没落盘');
+  const { response, json } = await post('/api/comfy-studio/recipe/delete', { id });
+  assert.equal(response.statusCode, 200, '实际 ' + response.statusCode + '：' + response.body);
+  assert.equal(json.ok, true);
+  assert.equal(json.deleted, true);
+  assert.equal(existsSync(recipeFilePath('image', id)), false, '文件应被删掉');
+  const again = await post('/api/comfy-studio/recipe/delete', { id });
+  assert.equal(again.response.statusCode, 404, '再删一次应 404，实际 ' + again.response.statusCode);
+});
+
+await check('工具 comfy_recipe_delete 真能执行（不只是名字在名单里）', async () => {
+  const del = collected.tools.find((tool) => tool.name === 'comfy_recipe_delete');
+  assert.ok(del, '没有注册 comfy_recipe_delete');
+  assert.ok(Object.hasOwn(del.parameters.properties, 'id'), '缺 id 参数');
+  const saved = await post('/api/comfy-studio/recipe/save', {
+    kind: 'video', name: 'host-smoke-tool-del-' + process.pid, workflow: CASCADE_GRAPH, bind: {}, output: { type: 'video' },
+  });
+  assert.equal(saved.response.statusCode, 200, '保存夹具失败：' + saved.response.body);
+  const id = saved.json.id;
+  const result = await del.execute({ id });
+  assert.equal(result.status, 'ok', '工具没说 ok：' + JSON.stringify(result));
+  assert.equal(result.deleted, true);
+  assert.equal(result.kind, 'video');
+  assert.equal(existsSync(recipeFilePath('video', id)), false, '工具没删掉文件');
+  await assert.rejects(() => del.execute({ id }), (error) => error.status === 404, '再删应 404');
+});
+
+await check('POST library/delete 默认把挂在上面的配方一起删掉', async () => {
+  const libId = 'host-smoke-cascade-' + process.pid;
+  const saved = await post('/api/comfy-studio/library', { id: libId, name: '级联夹具', workflow: CASCADE_GRAPH });
+  assert.equal(saved.response.statusCode, 200, '建库条目失败：' + saved.response.body);
+  const first = await post('/api/comfy-studio/recipe/save', {
+    kind: 'image', name: 'host-smoke-cascade-a-' + process.pid, workflow: CASCADE_GRAPH, bind: {}, output: { type: 'image' },
+  });
+  const second = await post('/api/comfy-studio/recipe/save', {
+    kind: 'video', name: 'host-smoke-cascade-b-' + process.pid, workflow: CASCADE_GRAPH, bind: {}, output: { type: 'video' },
+  });
+  assert.equal(first.response.statusCode, 200, '夹具配方 A 没存上：' + first.response.body);
+  assert.equal(second.response.statusCode, 200, '夹具配方 B 没存上：' + second.response.body);
+  const { response, json } = await post('/api/comfy-studio/library/delete', { id: libId, recipes: 'delete' });
+  assert.equal(response.statusCode, 200, '实际 ' + response.statusCode + '：' + response.body);
+  assert.equal(json.workflowDeleted, true);
+  assert.equal(json.partial, false);
+  assert.deepEqual(json.recipes.removed.map((item) => item.id).sort(), [first.json.id, second.json.id].sort(),
+    '配方没跟着删：' + JSON.stringify(json.recipes));
+  assert.equal(existsSync(recipeFilePath('image', first.json.id)), false);
+  assert.equal(existsSync(recipeFilePath('video', second.json.id)), false);
+});
+
+await check("POST library/delete 带 recipes:'keep' 只删本体，配方留在磁盘上", async () => {
+  const libId = 'host-smoke-keep-' + process.pid;
+  const saved = await post('/api/comfy-studio/library', { id: libId, name: '保留夹具', workflow: CASCADE_GRAPH });
+  assert.equal(saved.response.statusCode, 200, '建库条目失败：' + saved.response.body);
+  const kept = await post('/api/comfy-studio/recipe/save', {
+    kind: 'image', name: 'host-smoke-keep-a-' + process.pid, workflow: CASCADE_GRAPH, bind: {}, output: { type: 'image' },
+  });
+  assert.equal(kept.response.statusCode, 200, '夹具配方没存上：' + kept.response.body);
+  const { response, json } = await post('/api/comfy-studio/library/delete', { id: libId, recipes: 'keep' });
+  assert.equal(response.statusCode, 200, '实际 ' + response.statusCode + '：' + response.body);
+  assert.equal(json.workflowDeleted, true);
+  assert.deepEqual(json.recipes.ids, [kept.json.id]);
+  assert.equal(json.recipes.removed.length, 0);
+  assert.equal(existsSync(recipeFilePath('image', kept.json.id)), true, 'keep 时不该删配方');
+  deleteRecipe(kept.json.id); // 收尾：别把夹具留给后面的数量类用例
 });
 
 await check('GET gallery 在空产物目录回 200 与空数组', async () => {
@@ -1369,6 +1472,18 @@ await check('GET runs 列表轻量 + limit/status/source/q 生效', async () => 
   assert.equal(bad.response.statusCode, 400, '非法 limit 应 400：' + bad.response.body);
 });
 
+await check('GET monitor 返回 200 且带 summary（缺 import 时这里会 500）', async () => {
+  // 这条用例是回归钉：曾经 index.js 用了 summarize 却没从 monitor.js 导入，
+  // /monitor 每次 500、前端 live 永远 undefined —— 队列行只剩一句「进行中」，
+  // 画布也没有节点高亮，而 comfy_monitor 工具却一切正常。路由层必须有人真跑一次。
+  const res = await call('/api/comfy-studio/monitor');
+  assert.equal(res.response.statusCode, 200, '实际 ' + res.response.statusCode + '：' + res.response.body);
+  assert.equal(typeof res.json.summary, 'string', 'summary 必须是字符串');
+  assert.ok(['running', 'idle', 'offline', 'unknown'].includes(res.json.status), 'status 取值不合法：' + res.json.status);
+  assert.ok(res.json.current !== undefined && res.json.current !== null, 'current 必须存在');
+  assert.equal(typeof res.json.compact, 'string', 'compact 必须是字符串');
+});
+
 await check('补跑轮询器：连续 3 次传输失败即停表（注入假 client）', async () => {
   const TRACK_PID = 'host-smoke-track-' + process.pid;
   recordSubmit(STATE_DIR, { promptId: TRACK_PID, source: 'canvas', workflow: IMAGE_RUN_GRAPH, clientId: 'c3' });
@@ -1384,7 +1499,11 @@ await check('补跑轮询器：连续 3 次传输失败即停表（注入假 cli
   assert.equal(attempts, 3, '应恰好试 3 次，实际 ' + attempts);
   assert.deepEqual(tracker.active(), [], '失败 3 次后应停表');
   const back = readRun(STATE_DIR, TRACK_PID);
-  assert.equal(back.status, 'running', '放弃后状态留在 running（不编造完成）');
+  // 行为变更（2026-11-19）：abandon 只代表「本进程不再盯这条」，不再改写 status。
+  // 旧断言（queued → running）在长队列里会让 abandon 与周期对账互相拉扯：
+  // 对账按 /queue 改回 queued、60 分钟超时又改回 running，面板长期显示「运行中」
+  // 而任务其实还在排队。判「还在跑」是 /queue 的事，abandon 不该编造。
+  assert.equal(back.status, 'queued', '放弃后保持原状态（既不编造 running，也不编造完成）');
   tracker.stopAll();
 });
 

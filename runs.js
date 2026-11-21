@@ -18,6 +18,28 @@ const RUNS_DIR = 'runs';
 const PROMPT_CHARS = 80;
 const VALUE_CHARS = 64;
 
+/**
+ * 终态：这些状态不会再自己变了。
+ *
+ * lost 是这里新增的一档，含义明确 —— 它**不是失败**，是「这条任务已经不存在了」：
+ * ComfyUI 重启（内存里的队列与 /history 一起清空）、面板清空队列、或另一个客户端
+ * delete 掉之后，落盘的 queued/running 记录没有任何事件会再来改它，于是永远显示
+ * 「排队 / 运行中」。对账（index.js 的 reconcileRuns）会把这些记录判成 lost。
+ */
+export const TERMINAL_STATUSES = Object.freeze(['done', 'error', 'cancelled', 'canceled', 'lost']);
+
+/** 未落终态的状态：重启后要靠这些记录去 /queue 与 /history 对账。 */
+// deleting 也算开放态：删除中途失败挂起的记录必须被对账扫到，否则它会永远停在 deleting（既非终态也没人管）。
+export const OPEN_STATUSES = Object.freeze(['queued', 'pending', 'waiting', 'running', 'executing', 'deleting']);
+
+export function isTerminalStatus(status) {
+  return TERMINAL_STATUSES.includes(String(status ?? '').trim().toLowerCase());
+}
+
+export function isOpenStatus(status) {
+  return OPEN_STATUSES.includes(String(status ?? '').trim().toLowerCase());
+}
+
 /** promptId 只用 [A-Za-z0-9_-]，与 comfy.js 里 taskId 的清洗口径一致。 */
 function safeId(promptId) {
   return String(promptId ?? '').replace(/[^A-Za-z0-9_-]/g, '');
@@ -195,6 +217,12 @@ export function recordSubmit(stateDir, input = {}) {
     promptId,
     at,
     source,
+    // 溯源三件套（认证层写入）：这条记录是谁触发的、对应哪次请求、签的是哪张票。
+    requestId: typeof input.requestId === 'string' && input.requestId !== '' ? input.requestId : null,
+    origin: input.origin === 'ui' || input.origin === 'gateway' || input.origin === 'tool' ? input.origin : 'tool',
+    ticketRef: typeof input.ticketRef === 'string' && input.ticketRef !== '' ? input.ticketRef : null,
+    // 产物槽位清单（与产物侧车互为镜像）：提交那一刻就写好，完成时逐槽改成 ready。
+    outputSlots: Array.isArray(input.outputSlots) ? input.outputSlots : [],
     kind: input.kind === 'image' || input.kind === 'video' ? input.kind : deriveKind(input.workflow),
     recipe,
     params,
@@ -306,12 +334,19 @@ export function recordHistory(stateDir, promptId, historyEntry) {
       };
     }
     const status = statusOf(entry);
+    // 终态保护：已经 done/error 的记录不能被一条「还在跑」的历史降级回 running。
+    // 现在所有调用方都经过 client.history() 归一，实际走不到这里；这是防未来改坏。
+    if (existing !== undefined && isTerminalStatus(existing.status) && !isTerminalStatus(status)) {
+      return existing;
+    }
     const outputs = outputsOf(entry);
     const patch = {
       status,
       outputs,
       executed: executedOf(entry, outputs),
       error: status === 'error' ? errorOf(entry) : null,
+      // 拿到真实历史就说明「已失效」那次判断不成立：清掉那条理由，别让详情里两句话打架。
+      lostReason: null,
     };
     if (status === 'done' || status === 'error') {
       const alreadyTerminal = existing !== undefined && (existing.status === 'done' || existing.status === 'error');
@@ -336,6 +371,67 @@ export function recordHistory(stateDir, promptId, historyEntry) {
     // 需求里写死的：合并历史永不抛。
     return undefined;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * 对账：把「队列里没有、历史里也没有」的记录判成 lost
+ *
+ * 这一档存在的原因：记录是落盘的，ComfyUI 的队列与 /history 都在内存里。
+ * 实例一重启（或面板点了「清空队列」），两边的对应关系就断了 —— 面板上那一条
+ * 永远显示「排队」，点进去没有产物、没有错误、也不会再动，用户只能一条条手动
+ * 忽略。对账把这条缺口补上：判死，写清原因，保留工作流与已有产物。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 判一条记录已经不存在了：队列里没有它，/history 里也没有它的条目。
+ *
+ * 幂等：已经是终态（含 done/error/lost）的记录原样返回 —— 一把把 done 打成 lost
+ * 的「修同步」比不同步更糟。
+ */
+export function markLost(stateDir, promptId, options = {}) {
+  const id = safeId(promptId);
+  if (id === '') return undefined;
+  const current = readRun(stateDir, id);
+  if (current === undefined) return undefined;
+  if (isTerminalStatus(current.status)) return current;
+  const at = new Date().toISOString();
+  const reason = String(options.reason ?? 'ComfyUI 的队列与历史里都没有这条任务').slice(0, 300);
+  const startMs = Date.parse(current.startedAt ?? current.at);
+  const endMs = Date.parse(at);
+  const waitedSec = Number.isFinite(startMs) && Number.isFinite(endMs)
+    ? Number(Math.max(0, (endMs - startMs) / 1000).toFixed(1))
+    : null;
+  const patch = {
+    status: 'lost',
+    lostReason: reason,
+    // error 字段让详情弹窗能直接说清原因（UI 只在 status=error 时读它，多写一份不算噪声）。
+    error: { message: reason, nodeId: null, nodeType: null },
+    finishedAt: at,
+    // 不写 durationSec：这个数不是「执行耗时」，是「从提交到判定失效过了多久」。
+    // 面板把 durationSec 当执行耗时显示，写进去就变成「耗时 45 小时」这种假数字。
+    durationSec: null,
+    lostAfterSec: waitedSec,
+  };
+  try {
+    writeRun(stateDir, { ...current, ...patch, updatedAt: at });
+  } catch {
+    return undefined;
+  }
+  return { ...current, ...patch, updatedAt: at };
+}
+
+/**
+ * 还没落终态的记录（queued / running），按提交时间从新到旧。
+ * 只看显式写了开放状态的记录：缺 status 的老记录无从判断，不能凭空判死。
+ */
+export function listStaleRuns(stateDir, options = {}) {
+  const limitRaw = Number(options?.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 0;
+  const records = readAll(stateDir).filter((record) => isOpenStatus(record.status));
+  // 老的先判：maxChecks 有上限，若按新到旧排，长队列期间新记录会把窗口占满，
+  // 那批最老的假排队要等新任务全收敛才轮得到。
+  records.sort((left, right) => stampOf(left) - stampOf(right));
+  return limit > 0 ? records.slice(0, limit) : records;
 }
 
 /* ------------------------------------------------------------------ *
@@ -405,14 +501,38 @@ export function listRuns(stateDir, options = {}) {
   return { items: records.slice(0, limit).map(light), total: records.length };
 }
 
-/** 只留 at 最新的 keep 条；返回删了多少、留了多少。 */
+/**
+ * 剪枝：只留 at 最新的 keep 条。
+ *
+ * 引用保护（I8）：protectedIds 里的记录**不参与 keep 计数、也不删**，只做 workflowSlim
+ * （丢掉几十 KB 的工作流，保留 nodes / status / outputSlots 清单）。原因很实际：
+ * 记录被剪掉之后，图库里它名下的产物就永远变成孤儿——正是这次要修的病根之一。
+ *
+ * @param {{keep?: number, protectedIds?: Iterable<string>}} options
+ * @returns {{removed: number, kept: number, slimmed: number}}
+ */
 export function pruneRuns(stateDir, options = {}) {
   const keepRaw = Number(options?.keep);
   const keep = Number.isFinite(keepRaw) && keepRaw >= 0 ? Math.floor(keepRaw) : 500;
+  const protectedIds = new Set(
+    [...(options?.protectedIds ?? [])].map((id) => safeId(id)).filter((id) => id !== ''),
+  );
   const records = readAll(stateDir);
-  if (records.length <= keep) return { removed: 0, kept: records.length };
-  records.sort((left, right) => stampOf(right) - stampOf(left));
-  const doomed = records.slice(keep);
+  let slimmed = 0;
+  for (const record of records) {
+    if (!protectedIds.has(record.promptId) || record.workflowSlim === true) continue;
+    const { workflow, ...rest } = record;
+    try {
+      writeRun(stateDir, { ...rest, workflow: {}, workflowSlim: true, updatedAt: new Date().toISOString() });
+      slimmed += 1;
+    } catch {
+      /* 瘦身失败不影响剪枝本身 */
+    }
+  }
+  const candidates = records.filter((record) => !protectedIds.has(record.promptId));
+  if (candidates.length <= keep) return { removed: 0, kept: records.length, slimmed };
+  candidates.sort((left, right) => stampOf(right) - stampOf(left));
+  const doomed = candidates.slice(keep);
   let removed = 0;
   for (const record of doomed) {
     try {
@@ -422,5 +542,5 @@ export function pruneRuns(stateDir, options = {}) {
       /* 已经不在就别较劲 */
     }
   }
-  return { removed, kept: records.length - removed };
+  return { removed, kept: records.length - removed, slimmed };
 }

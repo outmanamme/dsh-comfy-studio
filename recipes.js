@@ -21,6 +21,7 @@ import {
   makeClient,
   mediaKind,
   normalizeWorkflow,
+  queuePosition,
   rememberJob,
   requireBase,
   stripEditorFields,
@@ -29,6 +30,7 @@ import {
   writeJson,
 } from './comfy.js';
 import { deriveUi, normalizeUi, validateAgainstUi } from './recipe-ui.js';
+import { submitTracked } from './submit.js';
 
 /** 配方库根目录。 */
 export const RECIPES_DIR = join(STATE_DIR, 'recipes');
@@ -510,6 +512,45 @@ export function deleteRecipe(id) {
   throw new ComfyError(`找不到配方 ${id}`, 404);
 }
 
+/**
+ * 按工作流结构签名列出挂在上面的配方（不含 workflow，列表用）。
+ * 级联删除工作流前要先知道会删掉什么：这个清单既做确认提示，也做结果回执。
+ * @returns {Array<{id: string, kind: string, name: string, label: string}>}
+ */
+export function recipeIdsBySignature(signature) {
+  const wanted = typeof signature === 'string' ? signature.trim() : '';
+  if (wanted === '') return [];
+  return loadRecipes({ slim: true })
+    .filter((item) => item.workflowSig === wanted)
+    .map((item) => ({ id: item.id, kind: item.kind, name: item.name, label: item.label }));
+}
+
+/**
+ * 删除某个签名下的全部配方：工作流本体被删时，挂在它上面的配方就地一起清掉。
+ * 单份删除失败（权限、文件被占）不中断整批——失败项随结果返回，由调用方决定报错口径，
+ * 否则一份坏文件就能把整组配方永远留在磁盘上。
+ *
+ * @param {string} signature 工作流结构签名
+ * @param {(id: string) => object} [removeRecipe] 测试钩子：默认 deleteRecipe。
+ *   「删一半失败」在真实文件系统上造不出来（只读属性与 ACL 都挡不住 Node 的 unlink），
+ *   调用方要验证失败回执时从这里注入；与 runRecipe 第二参数是同一套约定。
+ * @returns {{signature: string, ids: string[], removed: Array<object>, failed: Array<{id: string, message: string}>}}
+ */
+export function deleteRecipesBySignature(signature, removeRecipe = deleteRecipe) {
+  const wanted = typeof signature === 'string' ? signature.trim() : '';
+  const hits = recipeIdsBySignature(wanted);
+  const removed = [];
+  const failed = [];
+  for (const hit of hits) {
+    try {
+      removed.push({ ...removeRecipe(hit.id), name: hit.name, label: hit.label });
+    } catch (error) {
+      failed.push({ id: hit.id, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { signature: wanted, ids: hits.map((hit) => hit.id), removed, failed };
+}
+
 /** 配方 id → 配方对象；传对象就原样用（顺手补齐 kind/output）。 */
 function resolveRecipe(input) {
   if (input && typeof input === 'object') {
@@ -760,15 +801,41 @@ export async function runRecipe(input = {}, hooks = {}) {
     throw new ComfyError(`配方 ${recipe.id} 的工作流校验失败：${report.errors.slice(0, 6).join('；')}`, 400);
   }
 
-  const queued = await client.submit(prepared, {});
-  const taskId = queued.promptId.replace(/[^A-Za-z0-9_-]/g, '');
-  rememberJob({
-    promptId: taskId,
-    number: queued.number,
-    at: new Date().toISOString(),
-    workflowName: `recipe:${recipe.name ?? recipe.id}`,
-    nodeCount: Object.keys(prepared).length,
+  // 配方提交同样走唯一入口：记录与 planned 占位在入队之前就落盘（以前是提交完只写一条 job）。
+  // 产物落盘仍由本函数负责（v1 命名），见设计文档 §12.4 的已知偏差。
+  const submitted = await submitTracked({
+    workflow: prepared,
+    origin: hooks.origin === 'ui' ? 'ui' : 'tool',
+    source: 'recipe',
+    recipe: recipe.id,
+    params: input !== null && typeof input === 'object' ? input : {},
+    waitSeconds: 0,
+  }, {
+    client,
+    stateDir: typeof hooks.stateDir === 'string' && hooks.stateDir !== '' ? hooks.stateDir : STATE_DIR,
+    onBeforeSubmit: (run) => rememberJob({
+      promptId: run.promptId,
+      at: run.at,
+      workflowName: `recipe:${recipe.name ?? recipe.id}`,
+      nodeCount: Object.keys(prepared).length,
+    }),
   });
+  const taskId = submitted.promptId.replace(/[^A-Za-z0-9_-]/g, '');
+
+  // 长队列的守门人：这条配方排在别人后面时，等下去只是把调用方挂住。
+  // H3 一条 8 分钟，排在第五位就是 40 分钟后才轮到 —— 立刻交回 taskId 与队位，
+  // 由调用方决定是继续等、先干别的，还是用 comfy_monitor 追。
+  const spot = await queuePosition(client, taskId);
+  if (spot.state === 'pending' && spot.ahead > 0) {
+    return {
+      taskId,
+      pending: true,
+      queuedAhead: spot.ahead,
+      queuePosition: spot.ahead + 1,
+      timeoutMs,
+      submittedAt: new Date().toISOString(),
+    };
+  }
 
   const result = await wait(client, taskId, { timeoutMs });
   if (result.status === 'timeout') {

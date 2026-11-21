@@ -1,0 +1,50 @@
+/* ===================== 档案层 · Archive Instrument 视觉细化 ===================== */
+.cfs{counter-reset:cfs-fig}
+
+/* 1. 焦点环：单色，只用琥珀，不使用浏览器默认蓝 */
+.cfs :focus-visible{outline:2px solid var(--cfs-focus);outline-offset:1px}
+
+/* 2. 过渡：只给颜色与边框，不给尺寸，避免布局抖动 */
+.cfs button,.cfs .cfs-tab,.cfs .cfs-item,.cfs .cfs-gitem,.cfs .cfs-jtrow,.cfs .cfs-drawer{transition:background var(--cfs-motion),border-color var(--cfs-motion),color var(--cfs-motion)}
+
+/* 3. 方角细滚动条 */
+.cfs ::-webkit-scrollbar{width:9px;height:9px}
+.cfs ::-webkit-scrollbar-track{background:transparent}
+.cfs ::-webkit-scrollbar-thumb{background:var(--cfs-border-strong);border:2px solid transparent;background-clip:content-box}
+.cfs ::-webkit-scrollbar-thumb:hover{background:var(--cfs-text-faint);border:2px solid transparent;background-clip:content-box}
+.cfs ::-webkit-scrollbar-corner{background:transparent}
+
+/* 4b. 行高接入：10px 一级文字用 lh-1，避免继承 17px 变稀 */
+.cfs-iname,.cfs-oname,.cfs-badge,.cfs-jtkey,.cfs-jtval,.cfs-jttype,.cfs-jtidx,.cfs-gsz,.cfs-gtag,.cfs-qbits{line-height:var(--cfs-lh-1)}
+
+/* 4. 数据面等宽：数值 / ID / 参数 / 日志一律 mono + 等宽数字 */
+.cfs-bignum,.cfs-kv dd,.cfs-qnum,.cfs-qprog,.cfs-qbits,.cfs-gsz,.cfs-jtkey,.cfs-jtval,.cfs-jttype,.cfs-jtidx,.cfs-hint,.cfs-mini,.cfs-gn{font-family:var(--cfs-font-mono);font-variant-numeric:tabular-nums}
+
+/* 5. 区块标题：衬线族 + 档案编号（衬线只出现在标题与 ≥15px 数字） */
+.cfs-dsec>h4,.cfs-gbhead,.cfs-qhead,.cfs-wtitle{font-family:var(--cfs-font-serif);letter-spacing:0.01em}
+.cfs-detail{counter-reset:cfs-fig}
+.cfs-dsec>h4{counter-increment:cfs-fig}
+.cfs-dsec>h4::before{content:counter(cfs-fig,decimal-leading-zero);font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);margin-right:6px;letter-spacing:0;font-weight:400}
+
+/* 6. 图纸网格：只铺在画布背板，24px 栅格 */
+.cfs-canvas{background-image:linear-gradient(var(--cfs-grid) 1px,transparent 1px),linear-gradient(90deg,var(--cfs-grid) 1px,transparent 1px);background-size:24px 24px,24px 24px;background-position:center}
+
+/* 7. 强调色收敛：主操作 / 运行中 / 选中 三处之外一律不用琥珀 */
+.cfs-btn.p{background:var(--cfs-accent);color:var(--cfs-accent-ink);border:1px solid var(--cfs-accent)}
+.cfs-btn.p:hover:not(:disabled){background:var(--cfs-accent-strong);border-color:var(--cfs-accent-strong)}
+.cfs-item.on{box-shadow:inset 2px 0 0 var(--cfs-accent)}
+
+/* 8. 亮色主题细则：看图区保持暗底（图片/视频色准优先于主题一致性） */
+.cfs[data-theme="light"] .cfs-gvvid,.cfs[data-theme="light"] .cfs-gvimg,
+.cfs[data-theme="light"] .cfs-outvid,.cfs[data-theme="light"] .cfs-pvid,
+.cfs[data-theme="light"] .cfs-nout img,.cfs[data-theme="light"] .cfs-nout video{background:var(--cfs-ink-990)}
+.cfs[data-theme="light"] .cfs-toast,.cfs[data-theme="light"] .cfs-drawer,.cfs[data-theme="light"] .cfs-gpanel{box-shadow:var(--cfs-shadow-2)}
+
+/* 8b. 边界补强：数据容器在亮色下也要有可见分界 */
+.cfs-jt,.cfs-wfbox,.cfs-gview,.cfs-wftable{border-radius:var(--cfs-r-flat)}
+.cfs-jt,.cfs-gitem,.cfs-lorabox{border-color:var(--cfs-border-strong)}
+.cfs[data-theme="light"] .cfs-head,.cfs[data-theme="light"] .cfs-bottom{background:var(--cfs-surface-2)}
+
+/* 9. 顶栏主题开关 */
+.cfs-theme{font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);letter-spacing:0.06em;padding:2px 8px}
+

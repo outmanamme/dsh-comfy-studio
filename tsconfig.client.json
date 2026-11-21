@@ -1,0 +1,32 @@
+{
+  // 客户端独立配置：与根 tsconfig.json（src/server，带 node types）互不干扰。
+  // 为什么不复用根配置：server 侧要 @types/node，client 侧必须没有 node 类型
+  //（否则 process/Buffer 这类写法会静默通过，到了浏览器才炸）。
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    // DOM 是客户端唯一的运行环境；DOM.Iterable 让 querySelectorAll 等可以直接 for-of。
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "exactOptionalPropertyTypes": false,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    // jsx 定为 "react" + jsxFactory h，而不是 "react-jsx"：
+    //   react-jsx 会自动 import 'react/jsx-runtime'，那是与宿主 require('react') 并列的第二条解析路径，
+    //   打包器很容易把两份 React 都内联进来 → Invalid hook call（M4-PLAN §6 R6）。
+    //   "react" 生成的是 h('div', …)，而 h 来自 shared/react.ts 的宿主转发，全链路只有一份实例。
+    //   Fragment 同理由使用方显式引入，缺了就让 tsc 立刻报错，而不是运行期悄悄换实例。
+    "jsx": "react",
+    "jsxFactory": "h",
+    "jsxFragmentFactory": "Fragment",
+    // 空 types：client 侧不许出现 node 全局（这是与根配置最重要的差别）。
+    "types": []
+  },
+  "include": ["src/client/**/*.ts", "src/client/**/*.tsx"],
+  "exclude": ["node_modules", "dist"]
+}

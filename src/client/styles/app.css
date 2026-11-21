@@ -1,0 +1,59 @@
+.cfs *{box-sizing:border-box}
+.cfs-top{display:flex;align-items:center;gap:6px;padding:7px 10px;background:var(--cfs-surface);border-bottom:1px solid var(--cfs-border);flex:none;flex-wrap:wrap}
+.cfs-dot{width:8px;height:8px;border-radius:50%;background:var(--cfs-danger);flex:none}
+.cfs-dot.on{background:var(--cfs-ok);box-shadow:0 0 8px var(--cfs-ok)}
+.cfs-inst{display:inline-flex;align-items:center;gap:4px}
+.cfs-tag.off{opacity:.42}
+.cfs-name{background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);color:var(--cfs-text);font:inherit;
+  font-weight:600;padding:4px 7px;width:190px}
+.cfs-btn{background:var(--cfs-btn-bg);border:1px solid var(--cfs-border-strong);color:var(--cfs-text-soft);border-radius:var(--cfs-r);padding:4px 9px;
+  font:inherit;font-size:var(--cfs-fs-2);cursor:pointer;white-space:nowrap}
+.cfs-btn:hover{background:var(--cfs-btn-hover);border-color:var(--cfs-border-strong);color:var(--cfs-accent-strong)}
+.cfs-btn.p{background:var(--cfs-accent-strong);border-color:var(--cfs-accent-strong);color:var(--cfs-accent-ink);font-weight:700}
+.cfs-btn.p:hover{background:var(--cfs-accent-strong)}
+.cfs-btn.d{color:var(--cfs-danger-text);border-color:var(--cfs-danger)}
+.cfs-btn[disabled]{opacity:.45;cursor:default}
+.cfs-sp{flex:1}
+.cfs-tag{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);font-variant-numeric:tabular-nums}
+/* 网关离线时这一格是按钮：点它拉起常驻网关（19488），点不动就等于没有自救入口。 */
+.cfs-tag.cfs-gwgo{cursor:pointer;color:var(--cfs-danger);border:1px solid var(--cfs-danger);border-radius:var(--cfs-r);
+  padding:1px 7px;background:transparent;font-family:inherit}
+.cfs-tag.cfs-gwgo:hover:not(:disabled){background:var(--cfs-border-strong);color:var(--cfs-text)}
+.cfs-tag.cfs-gwgo:disabled{opacity:.55;cursor:default}
+/* 顶栏实时进度：只在有任务在跑时出现，空闲时整块不渲染（不动原布局） */
+.cfs-live{display:inline-flex;align-items:center;gap:5px;flex:none;background:none;border:none;
+  padding:2px 5px;border-radius:var(--cfs-r);cursor:pointer;font:inherit}
+.cfs-live:hover{background:var(--cfs-btn-hover)}
+.cfs-live .cfs-tag{color:var(--cfs-accent-strong)}
+.cfs-main{flex:1;display:flex;min-height:0}
+.cfs-left{width:228px;flex:none;border-right:1px solid var(--cfs-border);background:var(--cfs-surface-2);display:flex;flex-direction:column;min-height:0}
+.cfs-right{width:290px;flex:none;border-left:1px solid var(--cfs-border);background:var(--cfs-surface-2);display:flex;flex-direction:column;min-height:0}
+.cfs-h{display:flex;align-items:center;gap:6px;padding:7px 9px;font-size:var(--cfs-fs-1);letter-spacing:.09em;
+  text-transform:uppercase;color:var(--cfs-text-dim);border-bottom:1px solid var(--cfs-surface-2);flex:none}
+.cfs-scroll{overflow:auto;flex:1;min-height:0}
+.cfs-search{margin:7px;padding:5px 7px;background:var(--cfs-field-bg);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  color:var(--cfs-text);font:inherit;font-size:var(--cfs-fs-2)}
+.cfs-cat{padding:3px 9px;font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);background:var(--cfs-well);position:sticky;top:0;z-index:1}
+.cfs-item{padding:4px 9px;cursor:grab;display:flex;justify-content:space-between;gap:6px;
+  border-left:2px solid transparent;font-size:var(--cfs-fs-2)}
+.cfs-item:hover{background:var(--cfs-surface-2);border-left-color:var(--cfs-accent-strong)}
+.cfs-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfs-item i{color:var(--cfs-text-faint);font-style:normal;font-size:var(--cfs-fs-1);flex:none}
+.cfs-canvas{flex:1;position:relative;overflow:hidden;background-color:var(--cfs-bg-deep);
+  background-image:radial-gradient(circle,var(--cfs-grid) 1px,transparent 1px);cursor:grab}
+.cfs-canvas.panning{cursor:grabbing}
+.cfs-world{position:absolute;left:0;top:0;transform-origin:0 0}
+.cfs-marquee{position:absolute;border:1px solid var(--cfs-accent-strong);background:color-mix(in oklab, var(--cfs-accent) 12%, transparent);pointer-events:none;border-radius:var(--cfs-r)}
+.cfs-links{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+.cfs-node{position:absolute;background:var(--cfs-surface);border:1px solid var(--cfs-border);border-radius:var(--cfs-r-flat);
+  box-shadow:var(--cfs-shadow-1);user-select:none}
+.cfs-node.sel{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong),var(--cfs-shadow-2)}
+.cfs-node.miss{border-color:var(--cfs-warn)}
+.cfs-input{flex:1;min-width:0;background:var(--cfs-well);border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
+  color:var(--cfs-text);font:inherit;font-size:var(--cfs-fs-1);padding:2px 5px}
+.cfs-input:focus{outline:1px solid var(--cfs-focus);border-color:var(--cfs-focus)}
+.cfs-textarea{height:58px;resize:none;line-height:1.35;font-family:var(--cfs-font-mono)}
+.cfs-mini{background:var(--cfs-btn-bg);border:1px solid var(--cfs-border);color:var(--cfs-text-soft);border-radius:var(--cfs-r);
+  width:20px;height:19px;font-size:var(--cfs-fs-1);cursor:pointer;padding:0;flex:none}
+.cfs-mini:hover{background:var(--cfs-btn-hover);color:var(--cfs-text)}
+.cfs-field{display:flex;flex-direction:column;gap:3px}

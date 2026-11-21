@@ -1,0 +1,138 @@
+/* 网格用 auto-fill：无论面板多宽都排成整齐的正方格，不再靠 flex-wrap 挤成一条 */
+.cfs-ggrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:8px;width:100%}
+/* 格子是 <button>：键盘可聚焦、Enter/Space 打开（不是 div+onClick）。
+   content-visibility 让屏外格子跳过绘制，几百条时滚动不掉帧；
+   contain-intrinsic-size 提供占位高度，滚动条不会来回跳。 */
+.cfs-gitem{position:relative;cursor:pointer;border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
+  overflow:hidden;background:var(--cfs-well);line-height:1.2;aspect-ratio:1;
+  content-visibility:auto;contain-intrinsic-size:auto 148px;
+  transition:border-color .12s ease,transform .12s ease,box-shadow .12s ease}
+.cfs-gitem:hover{border-color:var(--cfs-text-dim);transform:translateY(-1px)}
+.cfs-gitem:active{transform:translateY(0) scale(.988)}
+/* 整格的打开动作是一个铺满的 <button>：焦点环画在格子边框上，视觉与整格一致。 */
+.cfs-gopen{display:block;width:100%;height:100%;padding:0;margin:0;border:0;background:transparent;
+  color:inherit;font:inherit;line-height:0;text-align:left;cursor:pointer;appearance:none}
+.cfs-gopen:focus-visible{outline:none}
+.cfs-gitem:focus-within{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong)}
+.cfs-gitem.on{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong)}
+.cfs-gthumb{width:100%;height:100%;object-fit:cover;display:block;background:var(--cfs-well)}
+.cfs-drawer{width:100%;display:flex;align-items:center;gap:6px;text-align:left;background:var(--cfs-surface-2);
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);padding:5px 9px;color:var(--cfs-text-soft);font:inherit;
+  font-size:var(--cfs-fs-2);cursor:pointer}
+.cfs-drawer:hover{background:var(--cfs-hover-bg);color:var(--cfs-accent-text)}
+.cfs-gsearch{margin:0;width:196px;flex:none}
+.cfs-gtools{width:100%;display:flex;flex-direction:column;gap:6px}
+.cfs-grow{display:flex;gap:6px;align-items:center;flex-wrap:wrap;width:100%}
+.cfs-gtaglbl{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);letter-spacing:.4px;margin-left:2px}
+/* 主行：类型分段控件（一个整体，不散成一堆按钮） */
+.cfs-gseg{display:inline-flex;flex:none;border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  overflow:hidden;background:var(--cfs-well)}
+.cfs-gseg button{border:none;background:transparent;color:var(--cfs-text-soft);font:inherit;
+  font-size:var(--cfs-fs-1);padding:3px 10px;cursor:pointer;line-height:16px}
+.cfs-gseg button + button{border-left:1px solid var(--cfs-border)}
+.cfs-gseg button:hover{background:var(--cfs-surface-2);color:var(--cfs-text)}
+.cfs-gseg button.on{background:var(--cfs-accent-strong);color:var(--cfs-accent-ink);font-weight:600}
+/* 低频筛选抽屉：只在点开时出现，带一层底色与主行分开 */
+.cfs-gfilters{width:100%;display:flex;gap:6px;align-items:center;flex-wrap:wrap;
+  padding:6px 8px;background:var(--cfs-surface-2);border:1px solid var(--cfs-border);
+  border-radius:var(--cfs-r)}
+.cfs-gsep{width:1px;height:16px;background:var(--cfs-border);flex:none;margin:0 2px}
+.cfs-gn{margin-left:4px;font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);font-variant-numeric:tabular-nums}
+.cfs-btn:disabled{opacity:.38;cursor:not-allowed}
+.cfs-gemptyhint{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);margin-top:2px}
+.cfs-select{font:inherit;font-size:var(--cfs-fs-1);padding:3px 6px;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border);background:var(--cfs-well);color:var(--cfs-text-soft);cursor:pointer}
+.cfs-select:hover{color:var(--cfs-text)}
+.cfs-gpanel{width:100%;border-top:1px solid var(--cfs-surface-2);padding-top:6px;display:flex;
+  flex-direction:column;gap:6px}
+.cfs-glabelrow{display:flex;align-items:center;gap:8px;width:100%}
+.cfs-glabeltxt{flex:1;min-width:0}
+.cfs-gpv{width:100%;height:150px;object-fit:contain;background:var(--cfs-well);
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);display:block}
+.cfs-params{margin:0;padding:6px 8px;background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);white-space:pre-wrap;
+  max-height:104px;overflow:auto;line-height:1.45}
+/* Task 10：任务记录的缩略图 / 记录块 / 丢失详情的说明；图库里的「画布」角标。 */
+.cfs-jthumb{width:26px;height:26px;flex:none;border-radius:var(--cfs-r);border:1px solid var(--cfs-border-strong);
+  object-fit:cover;background:var(--cfs-well);display:block}
+.cfs-jrec{display:flex;gap:8px;align-items:flex-start;padding:6px 8px;background:var(--cfs-surface-2);
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);line-height:1.7;
+  max-width:100%}
+.cfs-jrec .cfs-jthumb{width:64px;height:64px}
+.cfs-jrec b{color:var(--cfs-accent-strong);font-weight:600}
+.cfs-lost{width:100%;padding:7px 9px;border:1px solid var(--cfs-warn);border-radius:var(--cfs-r);
+  background:var(--cfs-warn-wash);color:var(--cfs-warn);font-size:var(--cfs-fs-1);line-height:1.7}
+.cfs-gitem{position:relative}
+.cfs-gtag{position:absolute;left:3px;top:3px;padding:0 4px;border-radius:var(--cfs-r);
+  background:var(--cfs-media-bg);color:var(--cfs-on-media);font-size:var(--cfs-fs-1);line-height:var(--cfs-lh-1)}
+.cfs-gwrap{width:100%;display:flex;flex-direction:column;gap:6px}
+.cfs-gbucket{display:flex;flex-direction:column;gap:4px}
+.cfs-gbhead{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);letter-spacing:.4px}
+.cfs-gph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
+  position:relative;background:var(--cfs-well);color:var(--cfs-text-dim);font-size:var(--cfs-fs-1);line-height:1.2}
+.cfs-gplay{font-size:var(--cfs-fs-4);color:var(--cfs-accent-strong);line-height:1}
+.cfs-gload{position:absolute;left:0;right:0;bottom:0;border:none;padding:1px 0;font:inherit;
+  font-size:var(--cfs-fs-1);line-height:var(--cfs-lh-1);background:var(--cfs-media-bg);color:var(--cfs-on-media);
+  cursor:pointer}
+.cfs-gdel{position:absolute;right:4px;top:4px;width:20px;height:20px;padding:0;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-media-bg);color:var(--cfs-on-media);
+  font:inherit;font-size:var(--cfs-fs-2);line-height:18px;cursor:pointer;opacity:0;transition:opacity .12s ease,color .12s ease}
+.cfs-gitem:hover .cfs-gdel{opacity:1}
+.cfs-gdel:hover{color:var(--cfs-danger-text);border-color:var(--cfs-danger)}
+.cfs-danger:hover{color:var(--cfs-danger-text);border-color:var(--cfs-danger)}
+.cfs-gsz{position:absolute;right:4px;bottom:4px;padding:0 4px;border-radius:var(--cfs-r);font-size:var(--cfs-fs-1);
+  line-height:var(--cfs-lh-1);background:var(--cfs-media-bg);color:var(--cfs-on-media);
+  opacity:0;transition:opacity .12s ease}
+.cfs-gitem:hover .cfs-gsz{opacity:1}
+.cfs-gmore{align-self:center}
+/* 选择模式：只有点了「全选」才进得来，进来之后格子才长勾选框，
+   且整格点击只改选中、不打开预览（见 GalleryCell 的 selectMode 分支）。 */
+.cfs-gcheck{position:absolute;left:4px;bottom:4px;width:18px;height:18px;padding:0;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-media-bg);color:transparent;
+  font:inherit;font-size:var(--cfs-fs-2);line-height:16px;text-align:center;cursor:pointer;
+  opacity:1;transition:opacity .12s ease}
+.cfs-gcheck:focus-visible{outline:2px solid var(--cfs-accent-strong);outline-offset:1px}
+.cfs-gcheck.on{background:var(--cfs-accent-strong);border-color:var(--cfs-accent-strong);color:var(--cfs-accent-ink)}
+/* 选择模式下整格是「选它」，光标与悬停提示都跟着变 */
+.cfs-gitem.picking .cfs-gopen{cursor:cell}
+.cfs-gitem.picking:hover{border-color:var(--cfs-accent-strong)}
+.cfs-gitem.checked{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong)}
+/* 批量操作条：贴住网格底部，有选中才出现，不占常驻空间 */
+.cfs-gbatch{position:sticky;bottom:6px;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:6px;
+  width:100%;padding:6px 9px;border:1px solid var(--cfs-accent-strong);border-radius:var(--cfs-r);
+  background:var(--cfs-surface-2);font-size:var(--cfs-fs-1);box-shadow:var(--cfs-shadow-2)}
+.cfs-gbatch .cfs-sp{flex:1}
+.cfs-gbatch b{color:var(--cfs-accent-strong);font-variant-numeric:tabular-nums}
+/* 首次加载骨架：先给网格的形状，而不是一行「正在读图库…」 */
+.cfs-gskel{border:1px solid var(--cfs-border);border-radius:var(--cfs-r);aspect-ratio:1;
+  background:linear-gradient(100deg,var(--cfs-well) 30%,var(--cfs-surface-2) 50%,var(--cfs-well) 70%);
+  background-size:220% 100%;animation:cfs-skel 1.15s ease-in-out infinite}
+@keyframes cfs-skel{0%{background-position:120% 0}100%{background-position:-40% 0}}
+/* 刷新时不断行：顶部一条细进度，内容留在原位 */
+.cfs-gbar{position:relative;width:100%;height:2px;border-radius:var(--cfs-r);overflow:hidden;background:var(--cfs-border)}
+.cfs-gbar::after{content:'';position:absolute;inset:0;width:35%;background:var(--cfs-accent-strong);
+  animation:cfs-bar 1.05s ease-in-out infinite}
+@keyframes cfs-bar{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
+/* 搜索框：清除按钮贴在框内，一次点击回到全量 */
+.cfs-gsearchwrap{position:relative;flex:none;display:flex;align-items:center}
+.cfs-gsearchwrap .cfs-gsearch{padding-right:22px}
+.cfs-gclear{position:absolute;right:2px;width:18px;height:18px;padding:0;border:none;border-radius:var(--cfs-r);
+  background:transparent;color:var(--cfs-text-dim);font:inherit;font-size:var(--cfs-fs-3);line-height:1;cursor:pointer}
+.cfs-gclear:hover{color:var(--cfs-text);background:var(--cfs-btn-hover)}
+.cfs-gclear:focus-visible{outline:2px solid var(--cfs-accent-strong);outline-offset:1px}
+/* 无限滚动哨兵：只被观察，不占视觉空间 */
+.cfs-gsentinel{width:100%;height:1px}
+/* 分页条：整条居中（图库与运行记录共用同一套手感） */
+.cfs-pager{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;width:100%;padding:6px 0}
+.cfs-pager .cfs-sp{display:none}
+.cfs-pager .cfs-btn{flex:none}
+.cfs-pager .cfs-tag{display:inline-flex;align-items:center;gap:4px}
+/* 空态里给「移除这一个筛选」的 chip，比一句笼统的「重置筛选」精确 */
+.cfs-gchips{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;margin-top:6px}
+.cfs-toast .cfs-btn{margin-left:8px}
+@media (prefers-reduced-motion: reduce){
+  .cfs-gitem{transition:none}
+  .cfs-gitem:hover{transform:none}
+  .cfs-gskel,.cfs-gbar::after{animation:none}
+}
+

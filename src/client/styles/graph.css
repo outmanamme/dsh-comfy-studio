@@ -1,0 +1,56 @@
+/* 运行中的节点：外框发光 + 顶部进度；完成的节点在下方挂产物缩略图 */
+.cfs-node.running{border-color:var(--cfs-accent-strong);
+  box-shadow:0 0 0 1px var(--cfs-accent-strong),0 0 18px color-mix(in oklab, var(--cfs-accent) 45%, transparent),var(--cfs-shadow-2)}
+.cfs-nrun{position:absolute;left:0;right:0;top:0;height:3px;border-radius:var(--cfs-r) var(--cfs-r) 0 0;
+  background:var(--cfs-surface-2);overflow:hidden;z-index:2}
+.cfs-nrun i{display:block;height:100%;background:var(--cfs-accent-strong);transition:width .35s linear}
+.cfs-nout{position:absolute;right:0;top:calc(100% + 4px);display:flex;gap:4px;flex-wrap:wrap;
+  justify-content:flex-end;max-width:288px;z-index:2}
+.cfs-nout img,.cfs-nout video{width:64px;height:64px;object-fit:cover;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-bg-deep);display:block;
+  box-shadow:0 4px 14px rgba(0,0,0,.65);cursor:zoom-in;transition:transform .12s ease,border-color .12s ease}
+.cfs-nout img:hover,.cfs-nout video:hover{transform:scale(1.25);transform-origin:right top;
+  border-color:var(--cfs-accent-strong);z-index:3}
+/* 槽位级媒体预览：凡是有 IMAGE/VIDEO 输入输出的节点，行内直接看得到图 / 视频首帧。 */
+.cfs-mchip{position:relative;flex:none;width:24px;height:18px;border-radius:var(--cfs-r);overflow:hidden;
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-bg-deep);cursor:zoom-in;
+  transition:border-color .12s ease,transform .12s ease}
+.cfs-mchip img,.cfs-mchip video{width:100%;height:100%;object-fit:cover;display:block}
+.cfs-mchip:hover{border-color:var(--cfs-accent-strong);transform:scale(1.35);z-index:4}
+/* 视频：不给 controls，用一个 ▶ 角标说明「点开才播」。 */
+.cfs-mchip.v::after{content:'▶';position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  font-size:var(--cfs-fs-1);line-height:1;color:var(--cfs-on-media);text-shadow:0 1px 3px rgba(0,0,0,.9);pointer-events:none}
+/* 缩略图没加载出来：留个可点的占位，别让预览入口凭空消失。 */
+.cfs-mchip.off{display:flex;align-items:center;justify-content:center;font-size:var(--cfs-fs-1);
+  color:var(--cfs-text-faint);border-style:dashed;cursor:pointer}
+.cfs-head{height:30px;display:flex;align-items:center;gap:6px;padding:0 8px;background:var(--cfs-surface-2);
+  border-radius:var(--cfs-r) var(--cfs-r) 0 0;cursor:grab;font-size:var(--cfs-fs-2);font-weight:700;letter-spacing:.02em}
+.cfs-head .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfs-head .c{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);font-weight:400;flex:none;max-width:96px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.cfs-head input{background:var(--cfs-well);border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);color:var(--cfs-text);
+  font:inherit;width:100%;padding:1px 4px}
+.cfs-rows{position:relative}
+.cfs-row{display:flex;align-items:center;gap:6px;padding:0 8px;position:relative;min-height:26px}
+.cfs-port{position:absolute;width:10px;height:10px;border-radius:50%;background:var(--cfs-border-strong);
+  border:1px solid var(--cfs-bg-deep);cursor:crosshair;z-index:2}
+.cfs-port:hover{transform:scale(1.35)}
+.cfs-port.in{left:-5px}
+.cfs-port.out{right:-5px}
+.cfs-port.on{box-shadow:0 0 6px color-mix(in oklab, var(--cfs-accent) 70%, transparent)}
+.cfs-iname{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);flex:none;max-width:80px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.cfs-iname.req::after{content:"*";color:var(--cfs-danger-text)}
+.cfs-row .fill{flex:1;min-width:0;display:flex;align-items:center;gap:3px}
+.cfs-linktag{flex:1;display:flex;align-items:center;gap:4px;font-size:var(--cfs-fs-1);color:var(--cfs-accent-strong);
+  background:var(--cfs-accent-wash);border:1px dashed var(--cfs-accent-dim);border-radius:var(--cfs-r);padding:1px 5px;min-width:0}
+.cfs-linktag b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfs-linktag button{margin-left:auto;background:none;border:none;color:var(--cfs-accent-dim);cursor:pointer;
+  font-size:var(--cfs-fs-1);padding:0 1px}
+.cfs-need{flex:1;font-size:var(--cfs-fs-1);color:var(--cfs-warn-text);background:var(--cfs-warn-wash);border:1px solid var(--cfs-warn);
+  border-radius:var(--cfs-r);padding:1px 5px;text-align:center}
+.cfs-oname{flex:1;font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);text-align:right;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.cfs-resize{position:absolute;right:0;bottom:0;width:12px;height:12px;cursor:nwse-resize;
+  background:linear-gradient(135deg,transparent 50%,var(--cfs-border-strong) 50%);border-radius:0 0 var(--cfs-r) 0}
+.cfs-insp{padding:9px;display:flex;flex-direction:column;gap:8px}

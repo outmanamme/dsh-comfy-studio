@@ -1,210 +1,420 @@
 window.__ModuleLoader__.load({id:'dsh-comfy-studio', factory(require) {
-  const {createElement:h,useState,useEffect,useRef,useMemo,Component} = require('react');
+  const {createElement:h,useState,useEffect,useRef,useMemo,useCallback,memo,Component} = require('react');
 
   const ROW = 26, HEADER = 30, PAD = 6, DEF_W = 270, MIN_W = 210;
   // 顶栏实时进度的轮询间隔：3 秒够跟上 tqdm 的刷新，又不会把 8188 读成压力。
   const MONITOR_POLL_MS = 3000;
   const MAX_SEED = 2147483647;
 
+  /* ---- 主题：auto（跟随系统）/ dark / light，偏好存 localStorage ---- */
+  const THEME_KEY = 'cfs.theme';
+  const THEME_ORDER = ['auto', 'dark', 'light'];
+  function readThemePref() {
+    try {
+      const v = window.localStorage.getItem(THEME_KEY);
+      return THEME_ORDER.indexOf(v) >= 0 ? v : 'auto';
+    } catch { return 'auto'; }
+  }
+  function systemTheme() {
+    try {
+      return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    } catch { return 'dark'; }
+  }
+  function useTheme() {
+    const [pref, setPref] = useState(readThemePref);
+    const [sys, setSys] = useState(systemTheme);
+    useEffect(() => {
+      let mq;
+      try { mq = window.matchMedia('(prefers-color-scheme: light)'); } catch { return undefined; }
+      const onChange = () => setSys(systemTheme());
+      if (mq.addEventListener) mq.addEventListener('change', onChange);
+      else if (mq.addListener) mq.addListener(onChange);
+      return () => {
+        if (mq.removeEventListener) mq.removeEventListener('change', onChange);
+        else if (mq.removeListener) mq.removeListener(onChange);
+      };
+    }, []);
+    const cycle = useCallback(() => {
+      // updater 保持纯函数：只算下一个值，写盘放到下面的 effect 里。
+      setPref((cur) => THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length]);
+    }, []);
+    useEffect(() => {
+      try { window.localStorage.setItem(THEME_KEY, pref); } catch { /* 隐私模式：只是记不住 */ }
+    }, [pref]);
+    return [pref, pref === 'auto' ? sys : pref, cycle];
+  }
+
+
   const TYPE_COLOR = {
-    MODEL:'#a78bfa', CLIP:'#f59e0b', VAE:'#ef4444', CLIP_VISION:'#fb923c',
-    CONDITIONING:'#facc15', LATENT:'#f472b6', IMAGE:'#38bdf8', MASK:'#22d3ee',
-    CONTROL_NET:'#c084fc', AUDIO:'#34d399', VIDEO:'#60a5fa', NOISE:'#94a3b8',
-    GUIDER:'#e879f9', SAMPLER:'#fbbf24', SIGMAS:'#a3e635',
+    MODEL:'var(--cfs-type-model)', CLIP:'var(--cfs-type-clip)', VAE:'var(--cfs-type-vae)',
+    CLIP_VISION:'var(--cfs-type-clip-vision)', CONDITIONING:'var(--cfs-type-conditioning)',
+    LATENT:'var(--cfs-type-latent)', IMAGE:'var(--cfs-type-image)', MASK:'var(--cfs-type-mask)',
+    CONTROL_NET:'var(--cfs-type-control-net)', AUDIO:'var(--cfs-type-audio)', VIDEO:'var(--cfs-type-video)',
+    NOISE:'var(--cfs-type-noise)', GUIDER:'var(--cfs-type-guider)', SAMPLER:'var(--cfs-type-sampler)',
+    SIGMAS:'var(--cfs-type-sigmas)',
   };
 
   const css = `
 .cfs{
-  /* ===================== design tokens（作用域 .cfs，不外泄到宿主） ===================== */
+  /* ===================== design tokens · Archive Instrument =====================
+     三层结构：L1 primitive（唯一出现 oklch 的地方）→ L2 semantic（暗/亮在此分叉）
+     → L3 component（只引用 L2）。组件里不许写裸色值、裸 px 字号、裸圆角。 */
 
-  /* ---- 第一层 primitives：原始色值，只有这一层允许出现 oklch() ---- */
-  --cfs-gray-950: oklch(0.164 0.007 178.6);   /* #0b0f0e 面板底色 */
-  --cfs-gray-940: oklch(0.171 0.010 183.9);   /* #0b1110 凹槽 / 字段底 */
-  --cfs-gray-920: oklch(0.189 0.009 184.1);   /* #0f1514 侧栏底 */
-  --cfs-gray-900: oklch(0.198 0.009 184.2);   /* #111716 顶部栏 */
-  --cfs-gray-880: oklch(0.213 0.012 178.1);   /* #131b19 激活标签底 */
-  --cfs-gray-860: oklch(0.235 0.012 178.3);   /* #18201e 按钮底 */
-  --cfs-gray-800: oklch(0.267 0.013 180.2);   /* #1f2826 分隔线 / 边框 */
-  --cfs-gray-790: oklch(0.274 0.016 176.6);   /* #1f2a27 按钮悬停底 */
-  --cfs-gray-750: oklch(0.304 0.019 185.4);   /* #243230 强边框 */
-  --cfs-gray-500: oklch(0.537 0.026 172.1);   /* #5f736c 最弱文字 */
-  --cfs-gray-400: oklch(0.648 0.027 170.5);   /* #7f948c 次级文字 */
-  --cfs-gray-300: oklch(0.792 0.031 169.5);   /* #a9c2b8 面板正文 */
-  --cfs-gray-50:  oklch(0.944 0.012 162.0);   /* #e6efea 主文字 */
-  --cfs-green-400: oklch(0.807 0.113 156.5);  /* #7fd6a2 状态绿 */
-  --cfs-green-300: oklch(0.876 0.086 157.1);  /* #a7e8c0 强调绿 */
-  --cfs-green-200: oklch(0.932 0.056 160.2);  /* #c9f5dc 高亮绿 */
-  --cfs-red-500:   oklch(0.585 0.138 26.0);   /* #c0564f 危险红 */
-  --cfs-amber-400: oklch(0.771 0.103 68.1);   /* #e0a86a 警告橙 */
+  /* ---- L1 primitive · ink：冷墨蓝中性阶（暗色主题的中性骨架） ---- */
+  --cfs-ink-990: oklch(0.140 0.009 250);
+  --cfs-ink-970: oklch(0.152 0.010 250);
+  --cfs-ink-955: oklch(0.166 0.010 250);
+  --cfs-ink-940: oklch(0.187 0.011 250);
+  --cfs-ink-925: oklch(0.213 0.012 250);
+  --cfs-ink-905: oklch(0.232 0.012 250);
+  --cfs-ink-880: oklch(0.268 0.013 250);
+  --cfs-ink-800: oklch(0.492 0.016 250);
+  --cfs-ink-700: oklch(0.560 0.014 250);
+  --cfs-ink-600: oklch(0.598 0.014 250);
+  --cfs-ink-400: oklch(0.760 0.011 250);
+  --cfs-ink-100: oklch(0.930 0.006 250);
 
-  /* ---- 第二层语义别名：只允许 var()，换肤只改这一层 ---- */
-  --cfs-bg: var(--cfs-gray-950);
-  --cfs-surface: var(--cfs-gray-900);
-  --cfs-surface-2: var(--cfs-gray-920);
-  --cfs-well: var(--cfs-gray-940);
-  --cfs-border: var(--cfs-gray-800);
-  --cfs-border-strong: var(--cfs-gray-750);
-  --cfs-text: var(--cfs-gray-50);
-  --cfs-text-soft: var(--cfs-gray-300);
-  --cfs-text-dim: var(--cfs-gray-400);
-  --cfs-text-faint: var(--cfs-gray-500);
-  --cfs-accent: var(--cfs-green-200);
-  --cfs-accent-strong: var(--cfs-green-300);
-  --cfs-accent-dim: var(--cfs-green-400);
-  --cfs-danger: var(--cfs-red-500);
-  --cfs-warn: var(--cfs-amber-400);
+  /* ---- L1 primitive · paper：暖纸阶（亮色主题的中性骨架） ---- */
+  --cfs-paper-0:   oklch(0.992 0.002 90);
+  --cfs-paper-20:  oklch(0.972 0.004 90);
+  --cfs-paper-40:  oklch(0.955 0.005 88);
+  --cfs-paper-60:  oklch(0.962 0.004 90);
+  --cfs-paper-100: oklch(0.930 0.005 88);
+  --cfs-paper-200: oklch(0.880 0.006 88);
+  --cfs-paper-300: oklch(0.700 0.010 86);
+  --cfs-paper-500: oklch(0.525 0.012 250);
+  --cfs-paper-600: oklch(0.520 0.012 250);
+  --cfs-paper-700: oklch(0.380 0.012 250);
+  --cfs-paper-900: oklch(0.215 0.012 250);
+
+  /* ---- L1 primitive · amber：唯一强调色 ---- */
+  --cfs-amber-300: oklch(0.878 0.115 78);
+  --cfs-amber-400: oklch(0.812 0.128 74);
+  --cfs-amber-500: oklch(0.700 0.125 70);
+  --cfs-amber-600: oklch(0.555 0.140 62);
+  --cfs-amber-700: oklch(0.478 0.135 58);
+  --cfs-amber-50:  oklch(0.968 0.022 82);
+  --cfs-amber-950: oklch(0.238 0.045 68);
+  --cfs-amber-ink: oklch(0.190 0.030 70);
+
+  /* ---- L1 primitive · 语义色（成功绿降级为状态色，不参与文字强调） ---- */
+  --cfs-green-400: oklch(0.760 0.105 165);
+  --cfs-green-600: oklch(0.512 0.105 165);
+  --cfs-red-50:    oklch(0.958 0.024 26);
+  --cfs-red-300:   oklch(0.795 0.110 26);
+  --cfs-red-500:   oklch(0.620 0.150 25);
+  --cfs-red-600:   oklch(0.530 0.180 27);
+  --cfs-red-950:   oklch(0.248 0.055 24);
+  --cfs-warn-300:  oklch(0.858 0.093 72);
+  --cfs-warn-400:  oklch(0.800 0.115 70);
+  --cfs-warn-600:  oklch(0.556 0.130 60);
+  --cfs-warn-50:   oklch(0.966 0.030 75);
+  --cfs-warn-950:  oklch(0.256 0.045 60);
+
+  /* ---- L2 semantic · 暗色（默认） ---- */
+  --cfs-bg: var(--cfs-ink-970);
+  --cfs-bg-deep: var(--cfs-ink-990);
+  --cfs-surface: var(--cfs-ink-940);
+  --cfs-surface-2: var(--cfs-ink-925);
+  --cfs-well: var(--cfs-ink-955);
+  --cfs-hover-bg: var(--cfs-ink-905);
+  --cfs-border: var(--cfs-ink-880);
+  --cfs-border-strong: var(--cfs-ink-800);
+  --cfs-text: var(--cfs-ink-100);
+  --cfs-text-soft: var(--cfs-ink-400);
+  --cfs-text-dim: var(--cfs-ink-600);
+  --cfs-text-faint: var(--cfs-ink-700);
+  --cfs-accent: var(--cfs-amber-400);
+  --cfs-accent-strong: var(--cfs-amber-300);
+  --cfs-accent-dim: var(--cfs-amber-500);
+  --cfs-accent-text: var(--cfs-amber-300);
+  --cfs-accent-wash: var(--cfs-amber-950);
+  --cfs-accent-ink: var(--cfs-amber-ink);
   --cfs-ok: var(--cfs-green-400);
+  --cfs-danger: var(--cfs-red-500);
+  --cfs-danger-text: var(--cfs-red-300);
+  --cfs-danger-wash: var(--cfs-red-950);
+  --cfs-warn: var(--cfs-warn-400);
+  --cfs-warn-text: var(--cfs-warn-300);
+  --cfs-warn-wash: var(--cfs-warn-950);
+  --cfs-focus: var(--cfs-amber-500);
+  --cfs-grid: oklch(0.245 0.013 250 / 0.55);
+  --cfs-scrim: oklch(0.080 0.006 250 / 0.82);
+  --cfs-shadow-1: 0 2px 8px oklch(0 0 0 / 0.38);
+  --cfs-shadow-2: 0 10px 28px oklch(0 0 0 / 0.48);
 
-  /* ---- 第三层组件令牌：按组件决策的颜色，改一处只影响该组件 ---- */
-  --cfs-btn-bg: var(--cfs-gray-860);
-  --cfs-btn-hover: var(--cfs-gray-790);
-  --cfs-field-bg: var(--cfs-gray-940);
-  --cfs-tab-on-bg: var(--cfs-gray-880);
+  /* 媒体浮层：图片/视频上的文字永远压在深色遮罩上，因此不随主题翻转 */
+  --cfs-media-bg: oklch(0.140 0.009 250 / 0.86);
+  --cfs-on-media: oklch(0.945 0.006 250);
+  --cfs-link-pending: var(--cfs-amber-300);
 
-  /* ---- 尺度（布局尺码，后续统一间距/圆角用） ---- */
+  /* ---- L3 component（只引用 L2；color-mix 让两套主题自动跟随） ---- */
+  --cfs-btn-bg: color-mix(in oklab, var(--cfs-surface-2) 88%, var(--cfs-text) 12%);
+  --cfs-btn-hover: color-mix(in oklab, var(--cfs-surface-2) 74%, var(--cfs-text) 26%);
+  --cfs-field-bg: var(--cfs-well);
+  --cfs-tab-on-bg: var(--cfs-accent-wash);
+
+  /* ---- 尺度：字号 5 档 / 间距 4 栅格 / 圆角 1 档（数据区 0） ---- */
+  --cfs-font-ui: "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI Variable Text", system-ui, sans-serif;
+  --cfs-font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", serif;
+  --cfs-font-mono: "JetBrainsMono NF", "Cascadia Mono", Consolas, "Noto Sans SC", monospace;
+  --cfs-fs-1: 10px; --cfs-lh-1: 13px;
+  --cfs-fs-2: 11px;
+  --cfs-fs-3: 12px; --cfs-lh-3: 17px;
+  --cfs-fs-4: 15px;
   --cfs-space-1: 4px; --cfs-space-2: 8px; --cfs-space-3: 12px;
   --cfs-space-4: 16px; --cfs-space-5: 24px; --cfs-space-6: 32px;
-  --cfs-radius-1: 4px; --cfs-radius-2: 6px; --cfs-radius-3: 10px;
+  --cfs-r: 2px; --cfs-r-flat: 0;
+  /* 行高只保留两级显式档位：lh-1 用于 10px 数据面，lh-3 是根节点正文；其余组件按需自带行高 */
+  /* 旧名保留为别名，历史引用自动归一 */
+  --cfs-radius-1: var(--cfs-r); --cfs-radius-2: var(--cfs-r); --cfs-radius-3: var(--cfs-r);
+  --cfs-motion: 120ms cubic-bezier(0.2, 0, 0, 1);
 
-position:relative;height:100%;min-height:0;display:flex;flex-direction:column;background:var(--cfs-bg);color:var(--cfs-text);
-  font-family:"Instrument Sans",-apple-system,system-ui,sans-serif;font-size:12px;overflow:hidden}
+  position:relative;height:100%;min-height:0;display:flex;flex-direction:column;
+  background:var(--cfs-bg);color:var(--cfs-text);
+  font-family:var(--cfs-font-ui);font-size:var(--cfs-fs-3);line-height:var(--cfs-lh-3);
+  font-variant-numeric:tabular-nums;color-scheme:dark;overflow:hidden}
+
+/* ---- L2 semantic · 亮色主题：只覆盖语义层，L3 自动跟随 ---- */
+.cfs[data-theme="light"]{
+  color-scheme:light;
+  --cfs-bg: var(--cfs-paper-20);
+  --cfs-bg-deep: var(--cfs-paper-100);
+  --cfs-surface: var(--cfs-paper-0);
+  --cfs-surface-2: var(--cfs-paper-40);
+  --cfs-well: var(--cfs-paper-60);
+  --cfs-hover-bg: var(--cfs-paper-100);
+  --cfs-border: var(--cfs-paper-200);
+  --cfs-border-strong: var(--cfs-paper-300);
+  --cfs-text: var(--cfs-paper-900);
+  --cfs-text-soft: var(--cfs-paper-700);
+  --cfs-text-dim: var(--cfs-paper-600);
+  --cfs-text-faint: var(--cfs-paper-500);
+  --cfs-accent: var(--cfs-amber-600);
+  --cfs-accent-strong: var(--cfs-amber-700);
+  --cfs-accent-dim: var(--cfs-amber-500);
+  --cfs-accent-text: var(--cfs-amber-700);
+  --cfs-accent-wash: var(--cfs-amber-50);
+  --cfs-accent-ink: oklch(1 0 0);
+  --cfs-ok: var(--cfs-green-600);
+  --cfs-danger: var(--cfs-red-600);
+  --cfs-danger-text: var(--cfs-red-600);
+  --cfs-danger-wash: var(--cfs-red-50);
+  --cfs-warn: var(--cfs-warn-600);
+  --cfs-warn-text: var(--cfs-warn-600);
+  --cfs-warn-wash: var(--cfs-warn-50);
+  --cfs-focus: var(--cfs-amber-600);
+  --cfs-grid: oklch(0.850 0.008 88 / 0.9);
+  --cfs-scrim: oklch(0.200 0.010 250 / 0.42);
+  --cfs-link-pending: var(--cfs-amber-700);
+  --cfs-shadow-1: 0 2px 8px oklch(0.30 0.010 250 / 0.10);
+  --cfs-shadow-2: 0 10px 24px oklch(0.30 0.010 250 / 0.16);
+}
 .cfs *{box-sizing:border-box}
 .cfs-top{display:flex;align-items:center;gap:6px;padding:7px 10px;background:var(--cfs-surface);border-bottom:1px solid var(--cfs-border);flex:none;flex-wrap:wrap}
 .cfs-dot{width:8px;height:8px;border-radius:50%;background:var(--cfs-danger);flex:none}
 .cfs-dot.on{background:var(--cfs-ok);box-shadow:0 0 8px var(--cfs-ok)}
 .cfs-inst{display:inline-flex;align-items:center;gap:4px}
 .cfs-tag.off{opacity:.42}
-.cfs-name{background:#0d1211;border:1px solid #222c2a;border-radius:5px;color:var(--cfs-text);font:inherit;
+.cfs-name{background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);color:var(--cfs-text);font:inherit;
   font-weight:600;padding:4px 7px;width:190px}
-.cfs-btn{background:var(--cfs-btn-bg);border:1px solid #28332f;color:#cfe0d8;border-radius:5px;padding:4px 9px;
-  font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}
-.cfs-btn:hover{background:var(--cfs-btn-hover);border-color:#3a4a45;color:#eafaf2}
-.cfs-btn.p{background:var(--cfs-accent-strong);border-color:var(--cfs-accent-strong);color:#0c1a14;font-weight:700}
-.cfs-btn.p:hover{background:#bdf3cf}
-.cfs-btn.d{color:#f0a39c;border-color:#4a2b28}
+.cfs-btn{background:var(--cfs-btn-bg);border:1px solid var(--cfs-border-strong);color:var(--cfs-text-soft);border-radius:var(--cfs-r);padding:4px 9px;
+  font:inherit;font-size:var(--cfs-fs-2);cursor:pointer;white-space:nowrap}
+.cfs-btn:hover{background:var(--cfs-btn-hover);border-color:var(--cfs-border-strong);color:var(--cfs-accent-strong)}
+.cfs-btn.p{background:var(--cfs-accent-strong);border-color:var(--cfs-accent-strong);color:var(--cfs-accent-ink);font-weight:700}
+.cfs-btn.p:hover{background:var(--cfs-accent-strong)}
+.cfs-btn.d{color:var(--cfs-danger-text);border-color:var(--cfs-danger)}
 .cfs-btn[disabled]{opacity:.45;cursor:default}
 .cfs-sp{flex:1}
-.cfs-tag{font-size:10px;color:var(--cfs-text-dim);font-variant-numeric:tabular-nums}
+.cfs-tag{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);font-variant-numeric:tabular-nums}
+/* 网关离线时这一格是按钮：点它拉起常驻网关（19488），点不动就等于没有自救入口。 */
+.cfs-tag.cfs-gwgo{cursor:pointer;color:var(--cfs-danger);border:1px solid var(--cfs-danger);border-radius:var(--cfs-r);
+  padding:1px 7px;background:transparent;font-family:inherit}
+.cfs-tag.cfs-gwgo:hover:not(:disabled){background:var(--cfs-border-strong);color:var(--cfs-text)}
+.cfs-tag.cfs-gwgo:disabled{opacity:.55;cursor:default}
 /* 顶栏实时进度：只在有任务在跑时出现，空闲时整块不渲染（不动原布局） */
 .cfs-live{display:inline-flex;align-items:center;gap:5px;flex:none;background:none;border:none;
-  padding:2px 5px;border-radius:var(--cfs-radius-1);cursor:pointer;font:inherit}
+  padding:2px 5px;border-radius:var(--cfs-r);cursor:pointer;font:inherit}
 .cfs-live:hover{background:var(--cfs-btn-hover)}
 .cfs-live .cfs-tag{color:var(--cfs-accent-strong)}
 .cfs-main{flex:1;display:flex;min-height:0}
 .cfs-left{width:228px;flex:none;border-right:1px solid var(--cfs-border);background:var(--cfs-surface-2);display:flex;flex-direction:column;min-height:0}
 .cfs-right{width:290px;flex:none;border-left:1px solid var(--cfs-border);background:var(--cfs-surface-2);display:flex;flex-direction:column;min-height:0}
-.cfs-h{display:flex;align-items:center;gap:6px;padding:7px 9px;font-size:10px;letter-spacing:.09em;
-  text-transform:uppercase;color:var(--cfs-text-dim);border-bottom:1px solid #1b2422;flex:none}
+.cfs-h{display:flex;align-items:center;gap:6px;padding:7px 9px;font-size:var(--cfs-fs-1);letter-spacing:.09em;
+  text-transform:uppercase;color:var(--cfs-text-dim);border-bottom:1px solid var(--cfs-surface-2);flex:none}
 .cfs-scroll{overflow:auto;flex:1;min-height:0}
-.cfs-search{margin:7px;padding:5px 7px;background:var(--cfs-field-bg);border:1px solid #222c2a;border-radius:5px;
-  color:var(--cfs-text);font:inherit;font-size:11px}
-.cfs-cat{padding:3px 9px;font-size:10px;color:#6f857d;background:#0d1211;position:sticky;top:0;z-index:1}
+.cfs-search{margin:7px;padding:5px 7px;background:var(--cfs-field-bg);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  color:var(--cfs-text);font:inherit;font-size:var(--cfs-fs-2)}
+.cfs-cat{padding:3px 9px;font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);background:var(--cfs-well);position:sticky;top:0;z-index:1}
 .cfs-item{padding:4px 9px;cursor:grab;display:flex;justify-content:space-between;gap:6px;
-  border-left:2px solid transparent;font-size:11px}
-.cfs-item:hover{background:#17201e;border-left-color:var(--cfs-accent-strong)}
+  border-left:2px solid transparent;font-size:var(--cfs-fs-2)}
+.cfs-item:hover{background:var(--cfs-surface-2);border-left-color:var(--cfs-accent-strong)}
 .cfs-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cfs-item i{color:var(--cfs-text-faint);font-style:normal;font-size:9px;flex:none}
-.cfs-canvas{flex:1;position:relative;overflow:hidden;background-color:#080b0a;
-  background-image:radial-gradient(circle,#19221f 1px,transparent 1px);cursor:grab}
+.cfs-item i{color:var(--cfs-text-faint);font-style:normal;font-size:var(--cfs-fs-1);flex:none}
+.cfs-canvas{flex:1;position:relative;overflow:hidden;background-color:var(--cfs-bg-deep);
+  background-image:radial-gradient(circle,var(--cfs-grid) 1px,transparent 1px);cursor:grab}
 .cfs-canvas.panning{cursor:grabbing}
 .cfs-world{position:absolute;left:0;top:0;transform-origin:0 0}
-.cfs-marquee{position:absolute;border:1px solid var(--cfs-accent-strong);background:rgba(167,232,192,.12);pointer-events:none;border-radius:2px}
+.cfs-marquee{position:absolute;border:1px solid var(--cfs-accent-strong);background:color-mix(in oklab, var(--cfs-accent) 12%, transparent);pointer-events:none;border-radius:var(--cfs-r)}
 .cfs-links{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
-.cfs-node{position:absolute;background:#151c1a;border:1px solid #263230;border-radius:8px;
-  box-shadow:0 8px 22px rgba(0,0,0,.5);user-select:none}
-.cfs-node.sel{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong),0 10px 26px rgba(0,0,0,.55)}
-.cfs-node.miss{border-color:#7a5a2a}
+.cfs-node{position:absolute;background:var(--cfs-surface);border:1px solid var(--cfs-border);border-radius:var(--cfs-r-flat);
+  box-shadow:var(--cfs-shadow-1);user-select:none}
+.cfs-node.sel{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong),var(--cfs-shadow-2)}
+.cfs-node.miss{border-color:var(--cfs-warn)}
 /* 运行中的节点：外框发光 + 顶部进度；完成的节点在下方挂产物缩略图 */
 .cfs-node.running{border-color:var(--cfs-accent-strong);
-  box-shadow:0 0 0 1px var(--cfs-accent-strong),0 0 18px rgba(127,214,162,.45),0 10px 26px rgba(0,0,0,.55)}
-.cfs-nrun{position:absolute;left:0;right:0;top:0;height:3px;border-radius:7px 7px 0 0;
-  background:#1c2724;overflow:hidden;z-index:2}
+  box-shadow:0 0 0 1px var(--cfs-accent-strong),0 0 18px color-mix(in oklab, var(--cfs-accent) 45%, transparent),var(--cfs-shadow-2)}
+.cfs-nrun{position:absolute;left:0;right:0;top:0;height:3px;border-radius:var(--cfs-r) var(--cfs-r) 0 0;
+  background:var(--cfs-surface-2);overflow:hidden;z-index:2}
 .cfs-nrun i{display:block;height:100%;background:var(--cfs-accent-strong);transition:width .35s linear}
 .cfs-nout{position:absolute;right:0;top:calc(100% + 4px);display:flex;gap:4px;flex-wrap:wrap;
   justify-content:flex-end;max-width:288px;z-index:2}
-.cfs-nout img,.cfs-nout video{width:64px;height:64px;object-fit:cover;border-radius:5px;
-  border:1px solid var(--cfs-border-strong);background:#0b0f0e;display:block;
+.cfs-nout img,.cfs-nout video{width:64px;height:64px;object-fit:cover;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-bg-deep);display:block;
   box-shadow:0 4px 14px rgba(0,0,0,.65);cursor:zoom-in;transition:transform .12s ease,border-color .12s ease}
 .cfs-nout img:hover,.cfs-nout video:hover{transform:scale(1.25);transform-origin:right top;
   border-color:var(--cfs-accent-strong);z-index:3}
-.cfs-head{height:30px;display:flex;align-items:center;gap:6px;padding:0 8px;background:#1c2624;
-  border-radius:7px 7px 0 0;cursor:grab;font-size:11px;font-weight:700;letter-spacing:.02em}
+/* 槽位级媒体预览：凡是有 IMAGE/VIDEO 输入输出的节点，行内直接看得到图 / 视频首帧。 */
+.cfs-mchip{position:relative;flex:none;width:24px;height:18px;border-radius:var(--cfs-r);overflow:hidden;
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-bg-deep);cursor:zoom-in;
+  transition:border-color .12s ease,transform .12s ease}
+.cfs-mchip img,.cfs-mchip video{width:100%;height:100%;object-fit:cover;display:block}
+.cfs-mchip:hover{border-color:var(--cfs-accent-strong);transform:scale(1.35);z-index:4}
+/* 视频：不给 controls，用一个 ▶ 角标说明「点开才播」。 */
+.cfs-mchip.v::after{content:'▶';position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  font-size:var(--cfs-fs-1);line-height:1;color:var(--cfs-on-media);text-shadow:0 1px 3px rgba(0,0,0,.9);pointer-events:none}
+/* 缩略图没加载出来：留个可点的占位，别让预览入口凭空消失。 */
+.cfs-mchip.off{display:flex;align-items:center;justify-content:center;font-size:var(--cfs-fs-1);
+  color:var(--cfs-text-faint);border-style:dashed;cursor:pointer}
+.cfs-head{height:30px;display:flex;align-items:center;gap:6px;padding:0 8px;background:var(--cfs-surface-2);
+  border-radius:var(--cfs-r) var(--cfs-r) 0 0;cursor:grab;font-size:var(--cfs-fs-2);font-weight:700;letter-spacing:.02em}
 .cfs-head .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cfs-head .c{font-size:9px;color:#65807a;font-weight:400;flex:none;max-width:96px;overflow:hidden;
+.cfs-head .c{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);font-weight:400;flex:none;max-width:96px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
-.cfs-head input{background:#0d1312;border:1px solid #35443f;border-radius:4px;color:var(--cfs-text);
+.cfs-head input{background:var(--cfs-well);border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);color:var(--cfs-text);
   font:inherit;width:100%;padding:1px 4px}
 .cfs-rows{position:relative}
 .cfs-row{display:flex;align-items:center;gap:6px;padding:0 8px;position:relative;min-height:26px}
-.cfs-port{position:absolute;width:10px;height:10px;border-radius:50%;background:#3a4a46;
-  border:1px solid #070b0a;cursor:crosshair;z-index:2}
+.cfs-port{position:absolute;width:10px;height:10px;border-radius:50%;background:var(--cfs-border-strong);
+  border:1px solid var(--cfs-bg-deep);cursor:crosshair;z-index:2}
 .cfs-port:hover{transform:scale(1.35)}
 .cfs-port.in{left:-5px}
 .cfs-port.out{right:-5px}
-.cfs-port.on{box-shadow:0 0 6px rgba(167,232,192,.8)}
-.cfs-iname{font-size:10px;color:#8aa197;flex:none;max-width:96px;overflow:hidden;
+.cfs-port.on{box-shadow:0 0 6px color-mix(in oklab, var(--cfs-accent) 70%, transparent)}
+.cfs-iname{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);flex:none;max-width:80px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
-.cfs-iname.req::after{content:"*";color:#d98b7f}
+.cfs-iname.req::after{content:"*";color:var(--cfs-danger-text)}
 .cfs-row .fill{flex:1;min-width:0;display:flex;align-items:center;gap:3px}
-.cfs-input{flex:1;min-width:0;background:#0c1211;border:1px solid #253230;border-radius:4px;
-  color:var(--cfs-text);font:inherit;font-size:10px;padding:2px 5px}
-.cfs-input:focus{outline:1px solid #3f7a63;border-color:#3f7a63}
-.cfs-textarea{height:58px;resize:none;line-height:1.35;font-family:ui-monospace,monospace}
-.cfs-mini{background:#1b2523;border:1px solid #2b3733;color:var(--cfs-text-soft);border-radius:4px;
-  width:20px;height:19px;font-size:9px;cursor:pointer;padding:0;flex:none}
-.cfs-mini:hover{background:#25322e;color:var(--cfs-text)}
-.cfs-linktag{flex:1;display:flex;align-items:center;gap:4px;font-size:9px;color:var(--cfs-accent-strong);
-  background:#132019;border:1px dashed #2f5c47;border-radius:4px;padding:1px 5px;min-width:0}
+.cfs-input{flex:1;min-width:0;background:var(--cfs-well);border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
+  color:var(--cfs-text);font:inherit;font-size:var(--cfs-fs-1);padding:2px 5px}
+.cfs-input:focus{outline:1px solid var(--cfs-focus);border-color:var(--cfs-focus)}
+.cfs-textarea{height:58px;resize:none;line-height:1.35;font-family:var(--cfs-font-mono)}
+.cfs-mini{background:var(--cfs-btn-bg);border:1px solid var(--cfs-border);color:var(--cfs-text-soft);border-radius:var(--cfs-r);
+  width:20px;height:19px;font-size:var(--cfs-fs-1);cursor:pointer;padding:0;flex:none}
+.cfs-mini:hover{background:var(--cfs-btn-hover);color:var(--cfs-text)}
+.cfs-linktag{flex:1;display:flex;align-items:center;gap:4px;font-size:var(--cfs-fs-1);color:var(--cfs-accent-strong);
+  background:var(--cfs-accent-wash);border:1px dashed var(--cfs-accent-dim);border-radius:var(--cfs-r);padding:1px 5px;min-width:0}
 .cfs-linktag b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cfs-linktag button{margin-left:auto;background:none;border:none;color:#87b3a1;cursor:pointer;
-  font-size:10px;padding:0 1px}
-.cfs-need{flex:1;font-size:9px;color:#c08a5f;background:#1d1712;border:1px solid #3a2c1f;
-  border-radius:4px;padding:1px 5px;text-align:center}
-.cfs-oname{flex:1;font-size:10px;color:var(--cfs-text-dim);text-align:right;overflow:hidden;
+.cfs-linktag button{margin-left:auto;background:none;border:none;color:var(--cfs-accent-dim);cursor:pointer;
+  font-size:var(--cfs-fs-1);padding:0 1px}
+.cfs-need{flex:1;font-size:var(--cfs-fs-1);color:var(--cfs-warn-text);background:var(--cfs-warn-wash);border:1px solid var(--cfs-warn);
+  border-radius:var(--cfs-r);padding:1px 5px;text-align:center}
+.cfs-oname{flex:1;font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);text-align:right;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 .cfs-resize{position:absolute;right:0;bottom:0;width:12px;height:12px;cursor:nwse-resize;
-  background:linear-gradient(135deg,transparent 50%,#2f3d39 50%);border-radius:0 0 7px 0}
+  background:linear-gradient(135deg,transparent 50%,var(--cfs-border-strong) 50%);border-radius:0 0 var(--cfs-r) 0}
 .cfs-insp{padding:9px;display:flex;flex-direction:column;gap:8px}
 .cfs-field{display:flex;flex-direction:column;gap:3px}
-.cfs-label{font-size:10px;color:var(--cfs-text-dim);display:flex;justify-content:space-between;gap:6px;align-items:center}
-.cfs-label b{color:#cfe0d8;font-weight:600;font-size:10px}
-.cfs-label i{font-style:normal;color:var(--cfs-text-faint);font-size:9px}
-.cfs-bignum{background:#0c1211;border:1px solid #253230;border-radius:4px;color:var(--cfs-text);
-  font:inherit;font-size:11px;padding:3px 6px;width:100%}
-.cfs-bottom{height:180px;flex:none;border-top:1px solid var(--cfs-border);background:#0d1312;
+/* ---- json 级联树（JsonTree）：树状往下延，每层自带加/删 ---- */
+.cfs-jt{display:flex;flex-direction:column;gap:3px;min-width:0;border:1px solid var(--cfs-border);
+  border-radius:var(--cfs-r);background:var(--cfs-well);padding:4px 5px}
+.cfs-jt.compact{padding:2px 3px;border-radius:var(--cfs-r)}
+.cfs-jthead{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:var(--cfs-fs-1);
+  color:var(--cfs-text-dim);border-bottom:1px solid var(--cfs-border);padding-bottom:2px}
+.cfs-jttitle{color:var(--cfs-text-soft);font-variant-numeric:tabular-nums}
+.cfs-jtmodes{margin-inline-start:auto;display:flex;gap:2px}
+.cfs-jtmode{background:var(--cfs-btn-bg);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);color:var(--cfs-text-soft);
+  font:inherit;font-size:var(--cfs-fs-1);line-height:1.5;padding:0 5px;cursor:pointer}
+.cfs-jtmode:hover{background:var(--cfs-btn-hover);color:var(--cfs-text);border-color:var(--cfs-border-strong)}
+.cfs-jtmode:focus-visible{outline:1px solid var(--cfs-accent-strong);outline-offset:1px}
+.cfs-jtmode.on{background:var(--cfs-accent-wash);border-color:var(--cfs-accent-strong);color:var(--cfs-accent-strong)}
+.cfs-jtbody{display:flex;flex-direction:column;gap:1px;max-height:320px;overflow:auto}
+.cfs-jtgroup{min-width:0}
+.cfs-jtrow{display:flex;align-items:center;gap:3px;min-width:0;padding-block:1px;border-radius:var(--cfs-r)}
+.cfs-jtrow:hover{background:var(--cfs-hover-bg)}
+.cfs-jtrow:focus-within{background:var(--cfs-hover-bg);box-shadow:inset 0 0 0 1px var(--cfs-focus)}
+.cfs-jtcaret{width:13px;height:13px;flex:none;background:none;border:none;color:var(--cfs-text-dim);
+  cursor:pointer;padding:0;font-size:var(--cfs-fs-1);line-height:1;border-radius:var(--cfs-r)}
+.cfs-jtcaret:hover{color:var(--cfs-accent-strong)}
+.cfs-jtcaret:focus-visible{outline:1px solid var(--cfs-accent-strong)}
+.cfs-jtgutter{flex:none;width:13px}
+.cfs-jtkey{flex:none;width:86px;min-width:40px;background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  color:var(--cfs-text-soft);font:inherit;font-size:var(--cfs-fs-1);padding:1px 4px}
+.cfs-jtkey:focus-visible{outline:1px solid var(--cfs-focus);border-color:var(--cfs-focus)}
+.cfs-jtidx{flex:none;min-width:24px;text-align:right;color:var(--cfs-text-faint);font-size:var(--cfs-fs-1);
+  font-variant-numeric:tabular-nums}
+.cfs-jttype{flex:none;background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);color:var(--cfs-text-soft);
+  font:inherit;font-size:var(--cfs-fs-1);padding:0 1px;cursor:pointer}
+.cfs-jttype:focus-visible{outline:1px solid var(--cfs-focus)}
+.cfs-jtval{flex:1;min-width:0;background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);color:var(--cfs-text);
+  font:inherit;font-size:var(--cfs-fs-1);padding:1px 5px}
+.cfs-jtval:focus-visible{outline:1px solid var(--cfs-focus);border-color:var(--cfs-focus)}
+.cfs-jtsum{flex:1;min-width:0;color:var(--cfs-text-dim);font-size:var(--cfs-fs-1);font-variant-numeric:tabular-nums;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfs-jtnull{flex:1;color:var(--cfs-text-faint);font-size:var(--cfs-fs-1);font-style:italic}
+.cfs-jtact{flex:none;display:flex;gap:1px;opacity:.5}
+.cfs-jtrow:hover .cfs-jtact,.cfs-jtrow:focus-within .cfs-jtact{opacity:1}
+.cfs-jtbtn{width:16px;height:16px;flex:none;background:var(--cfs-btn-bg);border:1px solid var(--cfs-border);color:var(--cfs-text-soft);
+  border-radius:var(--cfs-r);font:inherit;font-size:var(--cfs-fs-1);line-height:1;padding:0;cursor:pointer}
+.cfs-jtbtn:hover{background:var(--cfs-btn-hover);color:var(--cfs-text)}
+.cfs-jtbtn:focus-visible{outline:1px solid var(--cfs-accent-strong)}
+.cfs-jtbtn.del:hover{background:var(--cfs-danger-wash);border-color:var(--cfs-danger);color:var(--cfs-danger-text)}
+.cfs-jtempty{color:var(--cfs-text-faint);font-size:var(--cfs-fs-1);padding-inline-start:13px}
+.cfs-jterr{color:var(--cfs-danger-text);font-size:var(--cfs-fs-1);overflow-wrap:anywhere;padding-inline-start:13px}
+.cfs-jtraw{width:100%;min-height:88px;resize:vertical;background:var(--cfs-well);border:1px solid var(--cfs-border);
+  border-radius:var(--cfs-r);color:var(--cfs-text);font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);
+  line-height:1.4;padding:4px 6px}
+.cfs-jtraw:focus-visible{outline:1px solid var(--cfs-focus);border-color:var(--cfs-focus)}
+@media (prefers-reduced-motion:reduce){.cfs-jt *{transition:none}}
+.cfs-label{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);display:flex;justify-content:space-between;gap:6px;align-items:center}
+.cfs-label b{color:var(--cfs-text-soft);font-weight:600;font-size:var(--cfs-fs-1)}
+.cfs-label i{font-style:normal;color:var(--cfs-text-faint);font-size:var(--cfs-fs-1)}
+.cfs-bignum{background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);color:var(--cfs-text);
+  font:inherit;font-size:var(--cfs-fs-2);padding:3px 6px;width:100%}
+.cfs-bottom{height:180px;flex:none;border-top:1px solid var(--cfs-border);background:var(--cfs-well);
   display:flex;flex-direction:column;min-height:0}
 .cfs-bottom.closed{height:auto}
 .cfs-hsplit{height:5px;flex:none;cursor:row-resize;background:transparent;z-index:4}
-.cfs-hsplit:hover{background:#2f5c47}
+.cfs-hsplit:hover{background:var(--cfs-accent-dim)}
 .cfs-tabs{display:flex;gap:2px;padding:5px 8px 0;flex:none;align-items:center}
-.cfs-tab{padding:4px 10px;font-size:10px;color:var(--cfs-text-dim);background:none;border:1px solid transparent;
-  border-radius:5px 5px 0 0;cursor:pointer;font-family:inherit}
+.cfs-tab{padding:4px 10px;font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);background:none;border:1px solid transparent;
+  border-radius:var(--cfs-r) var(--cfs-r) 0 0;cursor:pointer;font-family:inherit}
 .cfs-tab.on{color:var(--cfs-accent);background:var(--cfs-tab-on-bg);border-color:var(--cfs-border);border-bottom-color:transparent}
 .cfs-body{flex:1;overflow:auto;padding:6px 9px;display:flex;gap:10px;align-items:flex-start;
   align-content:flex-start;flex-wrap:wrap}
-.cfs-job{display:flex;gap:8px;align-items:center;padding:3px 8px;background:#111817;
-  border:1px solid #1e2725;border-radius:5px;font-size:10px}
+.cfs-job{display:flex;gap:8px;align-items:center;padding:3px 8px;background:var(--cfs-surface);
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);font-size:var(--cfs-fs-1)}
 .cfs-job b{color:var(--cfs-accent-strong);font-weight:600}
 /* 队列：每条任务一块，进度跟着自己那条走（不再挂在顶栏） */
 .cfs-qhead{display:flex;align-items:center;gap:8px;width:100%;flex-wrap:wrap;padding:0 2px 4px}
-.cfs-qgroup{width:100%;font-size:10px;letter-spacing:.08em;text-transform:uppercase;
+.cfs-qgroup{width:100%;font-size:var(--cfs-fs-1);letter-spacing:.08em;text-transform:uppercase;
   color:var(--cfs-text-faint);padding:4px 2px 1px}
 /* 配方类型筛选：一份清单，图像/视频只是过滤条件 */
 .cfs-kfilter{display:flex;gap:4px;padding:0 7px 5px;flex-wrap:wrap;flex:none}
 /* 配方的渲染器切换：同一条数据，两种呈现 */
 .cfs-rview{display:flex;align-items:center;gap:5px;padding:4px 9px;flex:none;
-  border-bottom:1px solid #1b2422;flex-wrap:wrap}
+  border-bottom:1px solid var(--cfs-surface-2);flex-wrap:wrap}
 .cfs-rgraph{display:flex;flex-direction:column;gap:5px;width:100%}
 /* 工作流 → 配方 两级 */
 .cfs-wgroup{width:100%;display:flex;flex-direction:column;gap:3px;padding:4px 6px;
-  border:1px solid var(--cfs-border);border-radius:var(--cfs-radius-1);background:var(--cfs-surface-2)}
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);background:var(--cfs-surface-2)}
 .cfs-whead{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.cfs-wtitle{color:var(--cfs-accent-strong);font-weight:600;font-size:11px}
+.cfs-wtitle{color:var(--cfs-accent-strong);font-weight:600;font-size:var(--cfs-fs-2)}
 .cfs-wchild{margin-left:14px;width:calc(100% - 14px)}
 .cfs-qhint{flex:1 1 240px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--cfs-text-faint)}
 .cfs-qrow{width:100%;display:flex;flex-direction:column;gap:4px;padding:6px 9px;
-  background:var(--cfs-surface-2);border:1px solid var(--cfs-border);border-radius:var(--cfs-radius-2)}
-.cfs-qrow.running{border-color:var(--cfs-border-strong);background:var(--cfs-gray-900)}
+  background:var(--cfs-surface-2);border:1px solid var(--cfs-border);border-radius:var(--cfs-r)}
+.cfs-qrow.running{border-color:var(--cfs-border-strong);background:var(--cfs-surface-2)}
 .cfs-qline1{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
 .cfs-qnum{color:var(--cfs-text-faint);font-variant-numeric:tabular-nums}
 .cfs-qname{color:var(--cfs-accent-strong);font-weight:600;max-width:40%;overflow:hidden;
@@ -212,258 +422,406 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 .cfs-qname.dim{color:var(--cfs-text-faint);font-weight:400}
 .cfs-qbits{color:var(--cfs-text-dim);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cfs-qline2{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.cfs-qbar{flex:1 1 200px;min-width:120px;height:5px;border-radius:3px;background:#1c2724;overflow:hidden}
-.cfs-qbar i{display:block;height:100%;background:var(--cfs-accent-strong);transition:width .35s linear}
-.cfs-qbar.idle i{width:100%;background:repeating-linear-gradient(90deg,#243330 0 6px,#1a2422 6px 12px)}
+.cfs-qbar{flex:1 1 200px;min-width:120px;height:5px;border-radius:var(--cfs-r);background:var(--cfs-surface-2);overflow:hidden}
+.cfs-qbar i{display:block;height:100%;background:var(--cfs-accent);transition:width .35s linear}
+.cfs-qbar.idle i{width:100%;background:repeating-linear-gradient(90deg,var(--cfs-border-strong) 0 6px,var(--cfs-border) 6px 12px)}
 .cfs-qprog{color:var(--cfs-accent-strong);font-variant-numeric:tabular-nums;font-weight:600}
 .cfs-qtext{color:var(--cfs-text-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cfs-qfoot{display:flex;gap:12px;flex-wrap:wrap}
 /* 渲染兜底：面板崩了也不把 main slot 打成白屏 */
 .cfs-crash{padding:18px;align-items:flex-start;justify-content:flex-start}
 .cfs-crashbox{display:flex;flex-direction:column;gap:7px;max-width:620px;padding:14px;
-  border:1px solid var(--cfs-warn);border-radius:var(--cfs-radius-3);background:var(--cfs-surface-2)}
+  border:1px solid var(--cfs-warn);border-radius:var(--cfs-r);background:var(--cfs-surface-2)}
 .cfs-crashbox b{color:var(--cfs-warn)}
-.cfs-crashmsg{font-family:ui-monospace,monospace;font-size:11px;color:var(--cfs-text-soft);
+.cfs-crashmsg{font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-2);color:var(--cfs-text-soft);
   word-break:break-word;white-space:pre-wrap;max-height:30vh;overflow:auto}
-.cfs-thumb{max-width:min(360px,100%);max-height:260px;border-radius:6px;border:1px solid var(--cfs-border-strong);display:block}
+.cfs-thumb{max-width:min(360px,100%);max-height:260px;border-radius:var(--cfs-r);border:1px solid var(--cfs-border-strong);display:block}
 /* 视频按宽高比给足宽度：框太小的时候，原生 controls 会占掉大半个画面 */
-.cfs-vid{width:min(560px,100%);height:auto;min-width:280px;border-radius:6px;background:#0a0f0e}
-.cfs-toast{position:absolute;left:50%;bottom:var(--cfs-space-5);transform:translateX(-50%);background:#1b2422;
-  border:1px solid #35503f;color:#dff3e7;padding:7px 14px;border-radius:7px;font-size:11px;
-  box-shadow:0 8px 24px rgba(0,0,0,.6);max-width:70%;z-index:20;white-space:pre-wrap}
-.cfs-toast.err{border-color:#6b3a34;color:#f6c9c2;background:#241715}
-.cfs-empty{padding:14px;text-align:center;color:var(--cfs-text-faint);font-size:11px;line-height:1.6}
+.cfs-vid{width:min(560px,100%);height:auto;min-width:280px;border-radius:var(--cfs-r);background:var(--cfs-bg-deep)}
+.cfs-toast{position:absolute;left:50%;bottom:var(--cfs-space-5);transform:translateX(-50%);background:var(--cfs-surface-2);
+  border:1px solid var(--cfs-accent-dim);color:var(--cfs-accent-text);padding:7px 14px;border-radius:var(--cfs-r);font-size:var(--cfs-fs-2);
+  box-shadow:0 8px 24px rgba(0,0,0,.6);max-width:min(70%,640px);z-index:20;white-space:pre-wrap;
+  display:flex;align-items:center;gap:8px}
+/* 删除后的撤销按钮：小、贴右、不抢文案 */
+.cfs-toast .cfs-btn{flex:none;padding:2px 8px;font-size:var(--cfs-fs-1);border-radius:var(--cfs-r)}
+.cfs-toast.undo{border-color:var(--cfs-accent-strong)}
+.cfs-toast.err{border-color:var(--cfs-danger);color:var(--cfs-danger-text);background:var(--cfs-danger-wash)}
+.cfs-empty{padding:14px;text-align:center;color:var(--cfs-text-faint);font-size:var(--cfs-fs-2);line-height:1.6}
 .cfs-zoom{position:absolute;right:10px;bottom:10px;display:flex;gap:4px;z-index:5}
-.cfs-hint{position:absolute;left:12px;top:10px;font-size:10px;color:#4d6058;z-index:3;
+.cfs-hint{position:absolute;left:12px;top:10px;font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);z-index:3;
   pointer-events:none;line-height:1.6}
 .cfs-mode{display:inline-flex;gap:2px;padding:2px;background:var(--cfs-well);border:1px solid var(--cfs-border);
-  border-radius:6px;flex:none}
-.cfs-mode button{background:none;border:none;color:var(--cfs-text-dim);font:inherit;font-size:11px;
-  padding:3px 10px;border-radius:4px;cursor:pointer;font-family:inherit}
-.cfs-mode button:hover{color:#eafaf2}
-.cfs-mode button.on{background:#1b2a24;color:var(--cfs-accent);font-weight:600}
+  border-radius:var(--cfs-r);flex:none}
+.cfs-mode button{background:none;border:none;color:var(--cfs-text-dim);font:inherit;font-size:var(--cfs-fs-2);
+  padding:3px 10px;border-radius:var(--cfs-r);cursor:pointer;font-family:inherit}
+.cfs-mode button:hover{color:var(--cfs-accent-strong)}
+.cfs-mode button.on{background:var(--cfs-accent-wash);color:var(--cfs-accent);font-weight:600}
 .cfs-creator{flex:1;display:flex;min-height:0}
 .cfs-rlist{width:220px;flex:none;border-right:1px solid var(--cfs-border);background:var(--cfs-surface-2);
   display:flex;flex-direction:column;min-height:0;position:relative}
 .cfs-vsplit{position:absolute;top:0;right:-3px;width:6px;height:100%;z-index:4;cursor:col-resize;
   background:transparent}
-.cfs-vsplit:hover{background:#2f5c47}
-.cfs-item.on{background:#16211e;border-left-color:var(--cfs-accent-strong);color:#dff3e7;font-weight:600}
+.cfs-vsplit:hover{background:var(--cfs-accent-dim)}
+.cfs-item.on{background:var(--cfs-accent-wash);border-left-color:var(--cfs-accent-strong);color:var(--cfs-accent-text);font-weight:600}
 .cfs-rform{flex:1;min-width:0;display:flex;flex-direction:column;min-height:0}
 .cfs-rbody{flex:1;overflow:auto;min-height:0;padding:10px 12px;display:flex;flex-direction:column;gap:9px}
-.cfs-rfoot{border-top:1px solid #1b2422;padding:8px 12px;display:flex;align-items:center;
+.cfs-rfoot{border-top:1px solid var(--cfs-surface-2);padding:8px 12px;display:flex;align-items:center;
   gap:8px;flex:none}
-.cfs-rhint{font-size:10px;color:#6f857d;line-height:1.5}
+.cfs-rhint{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);line-height:1.5}
 .cfs-rcheck{display:flex;align-items:center;gap:6px;cursor:pointer}
-.cfs-lorabox{max-height:152px;overflow:auto;border:1px solid #222c2a;border-radius:5px;
+.cfs-lorabox{max-height:152px;overflow:auto;border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
   background:var(--cfs-well);padding:3px}
-.cfs-lorarow{display:flex;align-items:center;gap:6px;padding:1px 4px;font-size:10px;
-  color:var(--cfs-text-soft);cursor:pointer;border-radius:3px}
-.cfs-lorarow:hover{background:#141d1b}
+.cfs-lorarow{display:flex;align-items:center;gap:6px;padding:1px 4px;font-size:var(--cfs-fs-1);
+  color:var(--cfs-text-soft);cursor:pointer;border-radius:var(--cfs-r)}
+.cfs-lorarow:hover{background:var(--cfs-hover-bg)}
 .cfs-lorarow b{font-weight:400;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap}
 .cfs-lorarow input[type=range]{flex:1;min-width:0;height:13px;accent-color:var(--cfs-accent-strong);cursor:pointer}
 .cfs-lorapick{display:flex;align-items:center;gap:5px}
-.cfs-drop{border:1px dashed #2f5c47;border-radius:6px;padding:7px 8px;text-align:center;
-  font-size:10px;color:var(--cfs-text-dim);cursor:pointer;background:var(--cfs-well);line-height:1.5}
-.cfs-drop:hover{border-color:#3f7a63;color:var(--cfs-text-soft)}
-.cfs-drop.on{border-color:var(--cfs-accent-strong);background:#132019;color:var(--cfs-accent)}
+.cfs-drop{border:1px dashed var(--cfs-accent-dim);border-radius:var(--cfs-r);padding:7px 8px;text-align:center;
+  font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);cursor:pointer;background:var(--cfs-well);line-height:1.5}
+.cfs-drop:hover{border-color:var(--cfs-focus);color:var(--cfs-text-soft)}
+.cfs-drop.on{border-color:var(--cfs-accent-strong);background:var(--cfs-accent-wash);color:var(--cfs-accent)}
 .cfs-thumbs{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
-.cfs-thumbw{position:relative;width:54px;height:54px;border:1px solid #263230;border-radius:5px;
+.cfs-thumbw{position:relative;width:54px;height:54px;border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
   overflow:hidden;background:var(--cfs-well);flex:none}
 .cfs-thumbw img{width:100%;height:100%;object-fit:cover;display:block}
 .cfs-thumbw button{position:absolute;right:0;top:0;width:15px;height:15px;border:none;padding:0;
-  border-radius:0 0 0 5px;background:rgba(16,22,20,.85);color:#f0a39c;cursor:pointer;
-  font-size:10px;line-height:1}
+  border-radius:0 0 0 var(--cfs-r);background:var(--cfs-media-bg);color:var(--cfs-danger-text);cursor:pointer;
+  font-size:var(--cfs-fs-1);line-height:1}
 .cfs-warn{color:var(--cfs-warn)}
 /* 网格用 auto-fill：无论面板多宽都排成整齐的正方格，不再靠 flex-wrap 挤成一条 */
 .cfs-ggrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:8px;width:100%}
-.cfs-gitem{cursor:pointer;border:1px solid var(--cfs-border-strong);border-radius:7px;overflow:hidden;
-  background:var(--cfs-well);line-height:0;aspect-ratio:1;transition:border-color .12s ease,transform .12s ease}
+/* 格子是 <button>：键盘可聚焦、Enter/Space 打开（不是 div+onClick）。
+   content-visibility 让屏外格子跳过绘制，几百条时滚动不掉帧；
+   contain-intrinsic-size 提供占位高度，滚动条不会来回跳。 */
+.cfs-gitem{position:relative;cursor:pointer;border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
+  overflow:hidden;background:var(--cfs-well);line-height:1.2;aspect-ratio:1;
+  content-visibility:auto;contain-intrinsic-size:auto 148px;
+  transition:border-color .12s ease,transform .12s ease,box-shadow .12s ease}
 .cfs-gitem:hover{border-color:var(--cfs-text-dim);transform:translateY(-1px)}
+.cfs-gitem:active{transform:translateY(0) scale(.988)}
+/* 整格的打开动作是一个铺满的 <button>：焦点环画在格子边框上，视觉与整格一致。 */
+.cfs-gopen{display:block;width:100%;height:100%;padding:0;margin:0;border:0;background:transparent;
+  color:inherit;font:inherit;line-height:0;text-align:left;cursor:pointer;appearance:none}
+.cfs-gopen:focus-visible{outline:none}
+.cfs-gitem:focus-within{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong)}
 .cfs-gitem.on{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong)}
 .cfs-gthumb{width:100%;height:100%;object-fit:cover;display:block;background:var(--cfs-well)}
 .cfs-drawer{width:100%;display:flex;align-items:center;gap:6px;text-align:left;background:var(--cfs-surface-2);
-  border:1px solid var(--cfs-border);border-radius:6px;padding:5px 9px;color:var(--cfs-text-soft);font:inherit;
-  font-size:11px;cursor:pointer}
-.cfs-drawer:hover{background:#141d1b;color:#dff3e7}
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);padding:5px 9px;color:var(--cfs-text-soft);font:inherit;
+  font-size:var(--cfs-fs-2);cursor:pointer}
+.cfs-drawer:hover{background:var(--cfs-hover-bg);color:var(--cfs-accent-text)}
 .cfs-gsearch{margin:0;width:196px;flex:none}
 .cfs-gtools{width:100%;display:flex;flex-direction:column;gap:6px}
 .cfs-grow{display:flex;gap:6px;align-items:center;flex-wrap:wrap;width:100%}
-.cfs-gtaglbl{font-size:9px;color:var(--cfs-text-dim);letter-spacing:.4px;margin-left:2px}
+.cfs-gtaglbl{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);letter-spacing:.4px;margin-left:2px}
 /* 主行：类型分段控件（一个整体，不散成一堆按钮） */
-.cfs-gseg{display:inline-flex;flex:none;border:1px solid var(--cfs-border);border-radius:6px;
+.cfs-gseg{display:inline-flex;flex:none;border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
   overflow:hidden;background:var(--cfs-well)}
 .cfs-gseg button{border:none;background:transparent;color:var(--cfs-text-soft);font:inherit;
-  font-size:10px;padding:3px 10px;cursor:pointer;line-height:16px}
+  font-size:var(--cfs-fs-1);padding:3px 10px;cursor:pointer;line-height:16px}
 .cfs-gseg button + button{border-left:1px solid var(--cfs-border)}
 .cfs-gseg button:hover{background:var(--cfs-surface-2);color:var(--cfs-text)}
-.cfs-gseg button.on{background:var(--cfs-accent-strong);color:#0b1411;font-weight:600}
+.cfs-gseg button.on{background:var(--cfs-accent-strong);color:var(--cfs-accent-ink);font-weight:600}
 /* 低频筛选抽屉：只在点开时出现，带一层底色与主行分开 */
 .cfs-gfilters{width:100%;display:flex;gap:6px;align-items:center;flex-wrap:wrap;
   padding:6px 8px;background:var(--cfs-surface-2);border:1px solid var(--cfs-border);
-  border-radius:6px}
+  border-radius:var(--cfs-r)}
 .cfs-gsep{width:1px;height:16px;background:var(--cfs-border);flex:none;margin:0 2px}
-.cfs-gn{margin-left:4px;font-size:9px;color:var(--cfs-text-faint);font-variant-numeric:tabular-nums}
+.cfs-gn{margin-left:4px;font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);font-variant-numeric:tabular-nums}
 .cfs-btn:disabled{opacity:.38;cursor:not-allowed}
-.cfs-gemptyhint{font-size:10px;color:var(--cfs-text-faint);margin-top:2px}
-.cfs-select{font:inherit;font-size:10px;padding:3px 6px;border-radius:5px;
+.cfs-gemptyhint{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);margin-top:2px}
+.cfs-select{font:inherit;font-size:var(--cfs-fs-1);padding:3px 6px;border-radius:var(--cfs-r);
   border:1px solid var(--cfs-border);background:var(--cfs-well);color:var(--cfs-text-soft);cursor:pointer}
 .cfs-select:hover{color:var(--cfs-text)}
-.cfs-gpanel{width:100%;border-top:1px solid #1b2422;padding-top:6px;display:flex;
+.cfs-gpanel{width:100%;border-top:1px solid var(--cfs-surface-2);padding-top:6px;display:flex;
   flex-direction:column;gap:6px}
 .cfs-glabelrow{display:flex;align-items:center;gap:8px;width:100%}
 .cfs-glabeltxt{flex:1;min-width:0}
 .cfs-gpv{width:100%;height:150px;object-fit:contain;background:var(--cfs-well);
-  border:1px solid var(--cfs-border);border-radius:5px;display:block}
-.cfs-params{margin:0;padding:6px 8px;background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:5px;
-  font-family:ui-monospace,monospace;font-size:10px;color:var(--cfs-text-soft);white-space:pre-wrap;
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);display:block}
+.cfs-params{margin:0;padding:6px 8px;background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);white-space:pre-wrap;
   max-height:104px;overflow:auto;line-height:1.45}
 /* Task 10：任务记录的缩略图 / 记录块 / 丢失详情的说明；图库里的「画布」角标。 */
-.cfs-jthumb{width:26px;height:26px;flex:none;border-radius:4px;border:1px solid var(--cfs-border-strong);
+.cfs-jthumb{width:26px;height:26px;flex:none;border-radius:var(--cfs-r);border:1px solid var(--cfs-border-strong);
   object-fit:cover;background:var(--cfs-well);display:block}
 .cfs-jrec{display:flex;gap:8px;align-items:flex-start;padding:6px 8px;background:var(--cfs-surface-2);
-  border:1px solid var(--cfs-border);border-radius:6px;font-size:10px;color:var(--cfs-text-soft);line-height:1.7;
+  border:1px solid var(--cfs-border);border-radius:var(--cfs-r);font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);line-height:1.7;
   max-width:100%}
 .cfs-jrec .cfs-jthumb{width:64px;height:64px}
 .cfs-jrec b{color:var(--cfs-accent-strong);font-weight:600}
-.cfs-lost{width:100%;padding:7px 9px;border:1px solid #4a3a26;border-radius:6px;
-  background:#1a1611;color:var(--cfs-warn);font-size:10px;line-height:1.7}
+.cfs-lost{width:100%;padding:7px 9px;border:1px solid var(--cfs-warn);border-radius:var(--cfs-r);
+  background:var(--cfs-warn-wash);color:var(--cfs-warn);font-size:var(--cfs-fs-1);line-height:1.7}
 .cfs-gitem{position:relative}
-.cfs-gtag{position:absolute;left:3px;top:3px;padding:0 4px;border-radius:3px;
-  background:rgba(16,22,20,.82);color:var(--cfs-accent-strong);font-size:9px;line-height:14px}
+.cfs-gtag{position:absolute;left:3px;top:3px;padding:0 4px;border-radius:var(--cfs-r);
+  background:var(--cfs-media-bg);color:var(--cfs-on-media);font-size:var(--cfs-fs-1);line-height:var(--cfs-lh-1)}
 .cfs-gwrap{width:100%;display:flex;flex-direction:column;gap:6px}
 .cfs-gbucket{display:flex;flex-direction:column;gap:4px}
-.cfs-gbhead{font-size:9px;color:var(--cfs-text-dim);letter-spacing:.4px}
+.cfs-gbhead{font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);letter-spacing:.4px}
 .cfs-gph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
-  position:relative;background:#101715;color:var(--cfs-text-dim);font-size:9px;line-height:1.2}
-.cfs-gplay{font-size:15px;color:var(--cfs-accent-strong);line-height:1}
+  position:relative;background:var(--cfs-well);color:var(--cfs-text-dim);font-size:var(--cfs-fs-1);line-height:1.2}
+.cfs-gplay{font-size:var(--cfs-fs-4);color:var(--cfs-accent-strong);line-height:1}
 .cfs-gload{position:absolute;left:0;right:0;bottom:0;border:none;padding:1px 0;font:inherit;
-  font-size:9px;line-height:12px;background:rgba(16,22,20,.86);color:var(--cfs-accent-strong);
+  font-size:var(--cfs-fs-1);line-height:var(--cfs-lh-1);background:var(--cfs-media-bg);color:var(--cfs-on-media);
   cursor:pointer}
-.cfs-gdel{position:absolute;right:4px;top:4px;width:20px;height:20px;padding:0;border-radius:4px;
-  border:1px solid var(--cfs-border-strong);background:rgba(12,17,15,.92);color:var(--cfs-text-soft);
-  font:inherit;font-size:11px;line-height:18px;cursor:pointer;opacity:0;transition:opacity .12s ease,color .12s ease}
+.cfs-gdel{position:absolute;right:4px;top:4px;width:20px;height:20px;padding:0;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-media-bg);color:var(--cfs-on-media);
+  font:inherit;font-size:var(--cfs-fs-2);line-height:18px;cursor:pointer;opacity:0;transition:opacity .12s ease,color .12s ease}
 .cfs-gitem:hover .cfs-gdel{opacity:1}
-.cfs-gdel:hover{color:#f0a39c;border-color:#7a3a36}
-.cfs-danger:hover{color:#f0a39c;border-color:#7a3a36}
-.cfs-gsz{position:absolute;right:4px;bottom:4px;padding:0 4px;border-radius:3px;font-size:9px;
-  line-height:13px;background:rgba(16,22,20,.88);color:var(--cfs-text-soft);
+.cfs-gdel:hover{color:var(--cfs-danger-text);border-color:var(--cfs-danger)}
+.cfs-danger:hover{color:var(--cfs-danger-text);border-color:var(--cfs-danger)}
+.cfs-gsz{position:absolute;right:4px;bottom:4px;padding:0 4px;border-radius:var(--cfs-r);font-size:var(--cfs-fs-1);
+  line-height:var(--cfs-lh-1);background:var(--cfs-media-bg);color:var(--cfs-on-media);
   opacity:0;transition:opacity .12s ease}
 .cfs-gitem:hover .cfs-gsz{opacity:1}
 .cfs-gmore{align-self:center}
+/* 选择模式：只有点了「全选」才进得来，进来之后格子才长勾选框，
+   且整格点击只改选中、不打开预览（见 GalleryCell 的 selectMode 分支）。 */
+.cfs-gcheck{position:absolute;left:4px;bottom:4px;width:18px;height:18px;padding:0;border-radius:var(--cfs-r);
+  border:1px solid var(--cfs-border-strong);background:var(--cfs-media-bg);color:transparent;
+  font:inherit;font-size:var(--cfs-fs-2);line-height:16px;text-align:center;cursor:pointer;
+  opacity:1;transition:opacity .12s ease}
+.cfs-gcheck:focus-visible{outline:2px solid var(--cfs-accent-strong);outline-offset:1px}
+.cfs-gcheck.on{background:var(--cfs-accent-strong);border-color:var(--cfs-accent-strong);color:var(--cfs-accent-ink)}
+/* 选择模式下整格是「选它」，光标与悬停提示都跟着变 */
+.cfs-gitem.picking .cfs-gopen{cursor:cell}
+.cfs-gitem.picking:hover{border-color:var(--cfs-accent-strong)}
+.cfs-gitem.checked{border-color:var(--cfs-accent-strong);box-shadow:0 0 0 1px var(--cfs-accent-strong)}
+/* 批量操作条：贴住网格底部，有选中才出现，不占常驻空间 */
+.cfs-gbatch{position:sticky;bottom:6px;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:6px;
+  width:100%;padding:6px 9px;border:1px solid var(--cfs-accent-strong);border-radius:var(--cfs-r);
+  background:var(--cfs-surface-2);font-size:var(--cfs-fs-1);box-shadow:var(--cfs-shadow-2)}
+.cfs-gbatch .cfs-sp{flex:1}
+.cfs-gbatch b{color:var(--cfs-accent-strong);font-variant-numeric:tabular-nums}
+/* 首次加载骨架：先给网格的形状，而不是一行「正在读图库…」 */
+.cfs-gskel{border:1px solid var(--cfs-border);border-radius:var(--cfs-r);aspect-ratio:1;
+  background:linear-gradient(100deg,var(--cfs-well) 30%,var(--cfs-surface-2) 50%,var(--cfs-well) 70%);
+  background-size:220% 100%;animation:cfs-skel 1.15s ease-in-out infinite}
+@keyframes cfs-skel{0%{background-position:120% 0}100%{background-position:-40% 0}}
+/* 刷新时不断行：顶部一条细进度，内容留在原位 */
+.cfs-gbar{position:relative;width:100%;height:2px;border-radius:var(--cfs-r);overflow:hidden;background:var(--cfs-border)}
+.cfs-gbar::after{content:'';position:absolute;inset:0;width:35%;background:var(--cfs-accent-strong);
+  animation:cfs-bar 1.05s ease-in-out infinite}
+@keyframes cfs-bar{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
+/* 搜索框：清除按钮贴在框内，一次点击回到全量 */
+.cfs-gsearchwrap{position:relative;flex:none;display:flex;align-items:center}
+.cfs-gsearchwrap .cfs-gsearch{padding-right:22px}
+.cfs-gclear{position:absolute;right:2px;width:18px;height:18px;padding:0;border:none;border-radius:var(--cfs-r);
+  background:transparent;color:var(--cfs-text-dim);font:inherit;font-size:var(--cfs-fs-3);line-height:1;cursor:pointer}
+.cfs-gclear:hover{color:var(--cfs-text);background:var(--cfs-btn-hover)}
+.cfs-gclear:focus-visible{outline:2px solid var(--cfs-accent-strong);outline-offset:1px}
+/* 无限滚动哨兵：只被观察，不占视觉空间 */
+.cfs-gsentinel{width:100%;height:1px}
+/* 分页条：整条居中（图库与运行记录共用同一套手感） */
+.cfs-pager{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;width:100%;padding:6px 0}
+.cfs-pager .cfs-sp{display:none}
+.cfs-pager .cfs-btn{flex:none}
+.cfs-pager .cfs-tag{display:inline-flex;align-items:center;gap:4px}
+/* 空态里给「移除这一个筛选」的 chip，比一句笼统的「重置筛选」精确 */
+.cfs-gchips{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;margin-top:6px}
+.cfs-toast .cfs-btn{margin-left:8px}
+@media (prefers-reduced-motion: reduce){
+  .cfs-gitem{transition:none}
+  .cfs-gitem:hover{transform:none}
+  .cfs-gskel,.cfs-gbar::after{animation:none}
+}
 
 /* Task 15：运行记录列表行 / 状态徽标 / 运行详情 / 输出预览遮罩（颜色全部走令牌，无裸 hex） */
 .cfs-run{display:flex;flex-wrap:wrap;align-items:center;gap:3px 7px;width:100%;max-width:100%;text-align:left;
-  background:var(--cfs-surface-2);border:1px solid var(--cfs-border);border-radius:var(--cfs-radius-2);
-  padding:4px 8px;font:inherit;font-size:10px;color:var(--cfs-text-soft);cursor:pointer;line-height:1.5}
+  background:var(--cfs-surface-2);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  padding:4px 8px;font:inherit;font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);cursor:pointer;line-height:1.5}
 .cfs-run:hover{background:var(--cfs-btn-hover);color:var(--cfs-text)}
 .cfs-run.on{border-color:var(--cfs-accent-strong);background:var(--cfs-tab-on-bg)}
 .cfs-run:focus-visible{outline:2px solid var(--cfs-accent-strong);outline-offset:1px}
 .cfs-run .when{flex:none;color:var(--cfs-text-dim);font-variant-numeric:tabular-nums}
-.cfs-run .pid{flex:none;color:var(--cfs-accent-strong);font-family:ui-monospace,monospace}
+.cfs-run .pid{flex:none;color:var(--cfs-accent-strong);font-family:var(--cfs-font-mono)}
 .cfs-run .what{flex:1 1 100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cfs-badge{flex:none;padding:0 5px;border-radius:var(--cfs-radius-1);border:1px solid var(--cfs-border-strong);
-  font-size:9px;line-height:14px;white-space:nowrap}
+.cfs-badge{flex:none;padding:0 5px;border-radius:var(--cfs-r);border:1px solid var(--cfs-border-strong);
+  font-size:var(--cfs-fs-1);line-height:14px;white-space:nowrap}
 .cfs-badge.ok{color:var(--cfs-ok);border-color:var(--cfs-ok)}
 .cfs-badge.danger{color:var(--cfs-danger);border-color:var(--cfs-danger)}
 .cfs-badge.warn{color:var(--cfs-warn);border-color:var(--cfs-warn)}
 .cfs-badge.dim{color:var(--cfs-text-dim);border-color:var(--cfs-border)}
 .cfs-detail{width:100%;max-width:100%;display:flex;flex-direction:column;gap:6px;
-  border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-radius-2);
+  border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
   background:var(--cfs-surface-2);padding:7px 9px}
-.cfs-dhead{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;font-size:10px;color:var(--cfs-text-soft)}
+.cfs-dhead{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;font-size:var(--cfs-fs-1);color:var(--cfs-text-soft)}
 .cfs-dhead b{color:var(--cfs-accent-strong);font-weight:600}
 .cfs-dsec{display:flex;flex-direction:column;gap:3px;min-width:0}
-.cfs-dsec>h4{margin:0;font-size:10px;letter-spacing:.08em;text-transform:uppercase;
+.cfs-dsec>h4{margin:0;font-size:var(--cfs-fs-1);letter-spacing:.08em;text-transform:uppercase;
   color:var(--cfs-text-dim);font-weight:600}
 .cfs-dsec .cfs-empty{padding:0;text-align:left}
-.cfs-kv{display:grid;grid-template-columns:minmax(60px,auto) 1fr;gap:2px 8px;margin:0;font-size:10px}
+.cfs-kv{display:grid;grid-template-columns:minmax(60px,auto) 1fr;gap:2px 8px;margin:0;font-size:var(--cfs-fs-1)}
 .cfs-kv dt{color:var(--cfs-text-dim);overflow-wrap:anywhere}
 .cfs-kv dd{margin:0;color:var(--cfs-text-soft);overflow-wrap:anywhere}
 .cfs-wfbox{max-height:132px;overflow:auto;border:1px solid var(--cfs-border);
-  border-radius:var(--cfs-radius-1);background:var(--cfs-well)}
-.cfs-wftable{table-layout:fixed;width:100%;border-collapse:collapse;font-size:10px}
+  border-radius:var(--cfs-r);background:var(--cfs-well)}
+.cfs-wftable{table-layout:fixed;width:100%;border-collapse:collapse;font-size:var(--cfs-fs-1)}
 .cfs-wftable th{position:sticky;top:0;background:var(--cfs-tab-on-bg);color:var(--cfs-text-dim);
   font-weight:600;text-align:left;padding:2px 6px;border-bottom:1px solid var(--cfs-border)}
 .cfs-wftable td{padding:2px 6px;border-bottom:1px solid var(--cfs-border);
   color:var(--cfs-text-soft);vertical-align:top}
 .cfs-wftable th.c1{width:52px}
 .cfs-wftable th.c2{width:38%}
-.cfs-wftable td.id{color:var(--cfs-accent-strong);font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+.cfs-wftable td.id{color:var(--cfs-accent-strong);font-family:var(--cfs-font-mono);overflow-wrap:anywhere}
 .cfs-wftable td.sum{word-break:break-all}
 /* ---- 运行详情：只读缩略节点图 ---- */
 .cfs-gview{position:relative;overflow:auto;border:1px solid var(--cfs-border);
-  border-radius:var(--cfs-radius-1);background:var(--cfs-well);width:100%}
+  border-radius:var(--cfs-r);background:var(--cfs-well);width:100%}
 .cfs-gfit{position:relative;margin:0 auto}
 .cfs-gworld{position:absolute;left:0;top:0;transform-origin:top left}
 .cfs-glinks{position:absolute;left:0;top:0;overflow:visible}
 .cfs-gnode{position:absolute;box-sizing:border-box;border:1px solid var(--cfs-border-strong);
-  border-radius:4px;background:var(--cfs-surface);padding:2px 5px;overflow:hidden;
+  border-radius:var(--cfs-r);background:var(--cfs-surface);padding:2px 5px;overflow:hidden;
   display:flex;flex-direction:column;gap:1px;font-size:8px;line-height:1.35;color:var(--cfs-text-soft)}
-.cfs-ghead{font-size:9px;font-weight:600;color:var(--cfs-accent-strong);
+.cfs-ghead{font-size:var(--cfs-fs-1);font-weight:600;color:var(--cfs-accent-strong);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cfs-gline{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--cfs-text-faint)}
 .cfs-gscale{position:absolute;right:4px;bottom:3px;font-size:8px;color:var(--cfs-text-faint);
-  background:var(--cfs-well);padding:0 3px;border-radius:2px;pointer-events:none}
+  background:var(--cfs-well);padding:0 3px;border-radius:var(--cfs-r);pointer-events:none}
 .cfs-dswitch{display:inline-flex;gap:4px;margin-left:auto}
 .cfs-btn.on{background:var(--cfs-tab-on-bg);border-color:var(--cfs-accent-strong);color:var(--cfs-accent)}
 .cfs-dsec h4{display:flex;align-items:center;gap:8px;width:100%}
-.cfs-chip{display:inline-block;margin-right:4px;padding:0 4px;border-radius:var(--cfs-radius-1);
-  background:var(--cfs-tab-on-bg);color:var(--cfs-ok);font-size:9px;line-height:13px}
+.cfs-chip{display:inline-block;margin-right:4px;padding:0 4px;border-radius:var(--cfs-r);
+  background:var(--cfs-tab-on-bg);color:var(--cfs-ok);font-size:var(--cfs-fs-1);line-height:13px}
 .cfs-outgrid{display:flex;flex-wrap:wrap;gap:6px}
 .cfs-outnode{display:flex;flex-direction:column;gap:3px;min-width:0;border:1px solid var(--cfs-border);
-  border-radius:var(--cfs-radius-1);padding:3px 5px;background:var(--cfs-well)}
-.cfs-outnode>span{font-size:9px;color:var(--cfs-text-faint)}
-.cfs-outimg{max-width:min(240px,100%);max-height:180px;border-radius:var(--cfs-radius-1);
+  border-radius:var(--cfs-r);padding:3px 5px;background:var(--cfs-well)}
+.cfs-outnode>span{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint)}
+.cfs-outimg{max-width:min(240px,100%);max-height:180px;border-radius:var(--cfs-r);
   border:1px solid var(--cfs-border-strong);display:block;cursor:zoom-in;background:var(--cfs-well)}
-.cfs-outvid{width:min(420px,100%);height:auto;min-width:240px;border-radius:var(--cfs-radius-1);background:#0a0f0e}
-.cfs-outempty{font-size:9px;color:var(--cfs-text-faint)}
-.cfs-callout{width:100%;max-width:100%;border:1px solid var(--cfs-danger);border-radius:var(--cfs-radius-2);
-  background:var(--cfs-well);color:var(--cfs-danger);padding:5px 8px;font-size:10px;line-height:1.6;
+.cfs-outvid{width:min(420px,100%);height:auto;min-width:240px;border-radius:var(--cfs-r);background:var(--cfs-bg-deep)}
+.cfs-outempty{font-size:var(--cfs-fs-1);color:var(--cfs-text-faint)}
+.cfs-callout{width:100%;max-width:100%;border:1px solid var(--cfs-danger);border-radius:var(--cfs-r);
+  background:var(--cfs-well);color:var(--cfs-danger);padding:5px 8px;font-size:var(--cfs-fs-1);line-height:1.6;
   overflow-wrap:anywhere}
 .cfs-callout b{color:var(--cfs-danger);font-weight:600}
 .cfs-overlay{position:fixed;left:0;top:0;right:0;bottom:0;z-index:40;background:rgba(0,0,0,.72);
   display:flex;align-items:center;justify-content:center;padding:16px}
-.cfs-overlay img{max-width:90vw;max-height:84vh;border-radius:var(--cfs-radius-3);
+.cfs-overlay img{max-width:90vw;max-height:84vh;border-radius:var(--cfs-r);
   border:1px solid var(--cfs-border-strong);background:var(--cfs-bg)}
-.cfs-overlay .cfs-pvid{max-width:90vw;max-height:84vh;border-radius:var(--cfs-radius-3);
-  background:#000;border:1px solid var(--cfs-border-strong)}
+.cfs-overlay .cfs-pvid{max-width:90vw;max-height:84vh;border-radius:var(--cfs-r);
+  background:var(--cfs-scrim);border:1px solid var(--cfs-border-strong)}
 /* 图库预览：容器给足宽度，原生 controls 才有得排（86px 格子里进度条会占掉大半）。 */
 .cfs-gvmask{align-items:flex-end;justify-content:center;padding:10px 10px 8vh}
 .cfs-gvbox{display:flex;flex-direction:column;gap:6px;width:min(94vw,1500px);
   /* 默认落在视口中下部：离底 8vh 留给 DSH 自己的输入区，高度上限跟着收。 */
   max-height:calc(100vh - 8vh - 20px);
   background:var(--cfs-surface);border:1px solid var(--cfs-border-strong);
-  border-radius:var(--cfs-radius-3);padding:8px 10px;min-height:0}
+  border-radius:var(--cfs-r);padding:8px 10px;min-height:0}
 .cfs-gvhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none;
-  font-size:11px;color:var(--cfs-text-soft)}
+  font-size:var(--cfs-fs-2);color:var(--cfs-text-soft)}
 .cfs-gvhead.cfs-gvdrag{cursor:grab;touch-action:none;user-select:none}
 .cfs-gvhead.cfs-gvdrag:active{cursor:grabbing}
 .cfs-gvhead b{color:var(--cfs-accent-strong);font-weight:600}
 .cfs-gvbody{display:flex;gap:10px;min-height:0;align-items:flex-start;flex:1}
 .cfs-gvimg{flex:1;min-width:0;max-width:100%;max-height:80vh;object-fit:contain;display:block;
-  border-radius:var(--cfs-radius-2);background:var(--cfs-bg)}
+  border-radius:var(--cfs-r);background:var(--cfs-bg)}
 .cfs-gvvid{flex:1;min-width:0;width:100%;aspect-ratio:16/9;max-height:80vh;display:block;
-  background:#000;border-radius:var(--cfs-radius-2)}
+  background:var(--cfs-scrim);border-radius:var(--cfs-r)}
 .cfs-gvparams{width:300px;flex:none;max-height:80vh;overflow:auto;margin:0;padding:6px 8px;
-  background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:5px;
-  font-family:ui-monospace,monospace;font-size:10px;color:var(--cfs-text-soft);white-space:pre-wrap}
+  background:var(--cfs-well);border:1px solid var(--cfs-border);border-radius:var(--cfs-r);
+  font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);color:var(--cfs-text-soft);white-space:pre-wrap}
 @media (max-width: 900px){
   .cfs-gvbody{flex-direction:column}
   .cfs-gvparams{width:100%;max-height:18vh}
 }
+/* ===================== 档案层 · Archive Instrument 视觉细化 ===================== */
+.cfs{counter-reset:cfs-fig}
+
+/* 1. 焦点环：单色，只用琥珀，不使用浏览器默认蓝 */
+.cfs :focus-visible{outline:2px solid var(--cfs-focus);outline-offset:1px}
+
+/* 2. 过渡：只给颜色与边框，不给尺寸，避免布局抖动 */
+.cfs button,.cfs .cfs-tab,.cfs .cfs-item,.cfs .cfs-gitem,.cfs .cfs-jtrow,.cfs .cfs-drawer{transition:background var(--cfs-motion),border-color var(--cfs-motion),color var(--cfs-motion)}
+
+/* 3. 方角细滚动条 */
+.cfs ::-webkit-scrollbar{width:9px;height:9px}
+.cfs ::-webkit-scrollbar-track{background:transparent}
+.cfs ::-webkit-scrollbar-thumb{background:var(--cfs-border-strong);border:2px solid transparent;background-clip:content-box}
+.cfs ::-webkit-scrollbar-thumb:hover{background:var(--cfs-text-faint);border:2px solid transparent;background-clip:content-box}
+.cfs ::-webkit-scrollbar-corner{background:transparent}
+
+/* 4b. 行高接入：10px 一级文字用 lh-1，避免继承 17px 变稀 */
+.cfs-iname,.cfs-oname,.cfs-badge,.cfs-jtkey,.cfs-jtval,.cfs-jttype,.cfs-jtidx,.cfs-gsz,.cfs-gtag,.cfs-qbits{line-height:var(--cfs-lh-1)}
+
+/* 4. 数据面等宽：数值 / ID / 参数 / 日志一律 mono + 等宽数字 */
+.cfs-bignum,.cfs-kv dd,.cfs-qnum,.cfs-qprog,.cfs-qbits,.cfs-gsz,.cfs-jtkey,.cfs-jtval,.cfs-jttype,.cfs-jtidx,.cfs-hint,.cfs-mini,.cfs-gn{font-family:var(--cfs-font-mono);font-variant-numeric:tabular-nums}
+
+/* 5. 区块标题：衬线族 + 档案编号（衬线只出现在标题与 ≥15px 数字） */
+.cfs-dsec>h4,.cfs-gbhead,.cfs-qhead,.cfs-wtitle{font-family:var(--cfs-font-serif);letter-spacing:0.01em}
+.cfs-detail{counter-reset:cfs-fig}
+.cfs-dsec>h4{counter-increment:cfs-fig}
+.cfs-dsec>h4::before{content:counter(cfs-fig,decimal-leading-zero);font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);margin-right:6px;letter-spacing:0;font-weight:400}
+
+/* 6. 图纸网格：只铺在画布背板，24px 栅格 */
+.cfs-canvas{background-image:linear-gradient(var(--cfs-grid) 1px,transparent 1px),linear-gradient(90deg,var(--cfs-grid) 1px,transparent 1px);background-size:24px 24px,24px 24px;background-position:center}
+
+/* 7. 强调色收敛：主操作 / 运行中 / 选中 三处之外一律不用琥珀 */
+.cfs-btn.p{background:var(--cfs-accent);color:var(--cfs-accent-ink);border:1px solid var(--cfs-accent)}
+.cfs-btn.p:hover:not(:disabled){background:var(--cfs-accent-strong);border-color:var(--cfs-accent-strong)}
+.cfs-item.on{box-shadow:inset 2px 0 0 var(--cfs-accent)}
+
+/* 8. 亮色主题细则：看图区保持暗底（图片/视频色准优先于主题一致性） */
+.cfs[data-theme="light"] .cfs-gvvid,.cfs[data-theme="light"] .cfs-gvimg,
+.cfs[data-theme="light"] .cfs-outvid,.cfs[data-theme="light"] .cfs-pvid,
+.cfs[data-theme="light"] .cfs-nout img,.cfs[data-theme="light"] .cfs-nout video{background:var(--cfs-ink-990)}
+.cfs[data-theme="light"] .cfs-toast,.cfs[data-theme="light"] .cfs-drawer,.cfs[data-theme="light"] .cfs-gpanel{box-shadow:var(--cfs-shadow-2)}
+
+/* 8b. 边界补强：数据容器在亮色下也要有可见分界 */
+.cfs-jt,.cfs-wfbox,.cfs-gview,.cfs-wftable{border-radius:var(--cfs-r-flat)}
+.cfs-jt,.cfs-gitem,.cfs-lorabox{border-color:var(--cfs-border-strong)}
+.cfs[data-theme="light"] .cfs-head,.cfs[data-theme="light"] .cfs-bottom{background:var(--cfs-surface-2)}
+
+/* 9. 顶栏主题开关 */
+.cfs-theme{font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-1);letter-spacing:0.06em;padding:2px 8px}
+
+/* 10. 节点端口色随主题：16 个类型色降饱和后统一明度，图谱不再彩虹 */
+.cfs{--cfs-type-model: oklch(0.740 0.100 292);--cfs-type-clip: oklch(0.740 0.100 55);--cfs-type-vae: oklch(0.740 0.100 25);--cfs-type-clip-vision: oklch(0.740 0.100 42);--cfs-type-conditioning: oklch(0.740 0.100 88);--cfs-type-latent: oklch(0.740 0.100 340);--cfs-type-image: oklch(0.740 0.100 225);--cfs-type-mask: oklch(0.740 0.100 200);--cfs-type-control-net: oklch(0.740 0.100 275);--cfs-type-audio: oklch(0.740 0.100 160);--cfs-type-video: oklch(0.740 0.100 248);--cfs-type-noise: oklch(0.740 0.100 250);--cfs-type-guider: oklch(0.740 0.100 315);--cfs-type-sampler: oklch(0.740 0.100 70);--cfs-type-sigmas: oklch(0.740 0.100 130);}
+.cfs[data-theme="light"]{--cfs-type-model: oklch(0.545 0.135 292);--cfs-type-clip: oklch(0.545 0.135 45);--cfs-type-vae: oklch(0.545 0.135 27);--cfs-type-clip-vision: oklch(0.545 0.135 35);--cfs-type-conditioning: oklch(0.545 0.135 80);--cfs-type-latent: oklch(0.545 0.135 335);--cfs-type-image: oklch(0.545 0.135 235);--cfs-type-mask: oklch(0.545 0.135 205);--cfs-type-control-net: oklch(0.545 0.135 280);--cfs-type-audio: oklch(0.545 0.135 158);--cfs-type-video: oklch(0.545 0.135 250);--cfs-type-noise: oklch(0.545 0.135 250);--cfs-type-guider: oklch(0.545 0.135 310);--cfs-type-sampler: oklch(0.545 0.135 62);--cfs-type-sigmas: oklch(0.545 0.135 128);}
+
 `;
 
   /* --------------------------- helpers --------------------------- */
 
-  async function api(method, path, body) {
-    const init = {method};
+  /**
+   * 面板票据：优先用宿主注入的 window.__CFS_TICKET__（经已认证的 index 页面下发），
+   * 没有就向 /ticket 取一张并缓存 6 小时。取不到时带空票继续——
+   * 服务端会明确回 401 并说清原因，比前端静默失败好排障。
+   */
+  const TICKET_CACHE = {value: '', at: 0};
+  async function panelTicket() {
+    const injected = typeof window === 'undefined' ? undefined : window.__CFS_TICKET__;
+    if (typeof injected === 'string' && injected !== '') return injected;
+    if (TICKET_CACHE.value !== '' && Date.now() - TICKET_CACHE.at < 6 * 3600 * 1000) return TICKET_CACHE.value;
+    try {
+      const response = await fetch('/api/comfy-studio/ticket');
+      const data = await response.json();
+      if (data && typeof data.ticket === 'string') {
+        TICKET_CACHE.value = data.ticket;
+        TICKET_CACHE.at = Date.now();
+      }
+    } catch { /* 取不到就带空票 */ }
+    return TICKET_CACHE.value;
+  }
+
+  async function api(method, path, body, retried) {
+    const init = {method, headers: {}};
+    const ticket = await panelTicket();
+    if (ticket !== '') init.headers['x-cfs-ticket'] = ticket;
     if (body !== undefined) {
-      init.headers = {'content-type': 'application/json'};
+      init.headers['content-type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
     const response = await fetch('/api/comfy-studio/' + path, init);
+    // 票据过期（TTL 12h）不该让面板"点了报缺票"直到刷新页面：清缓存、重取一次、再试一次。
+    if (response.status === 401 && retried !== true) {
+      TICKET_CACHE.value = '';
+      TICKET_CACHE.at = 0;
+      return api(method, path, body, true);
+    }
     const text = await response.text();
     let data;
     try { data = text === '' ? undefined : JSON.parse(text); } catch { data = undefined; }
@@ -500,8 +858,12 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const inputs = [];
     const outputs = [];
     if (def) {
-      for (const [name, spec] of Object.entries(def.input.required || {})) inputs.push({name, spec, required: true});
-      for (const [name, spec] of Object.entries(def.input.optional || {})) inputs.push({name, spec, required: false});
+      // def 缺 input 的节点（老工作流 / 自定义节点）不能让画布抛错：整块面板会被
+      // PanelBoundary 换成错误页，比少画两行严重得多。
+      const required = (def.input && def.input.required) || {};
+      const optional = (def.input && def.input.optional) || {};
+      for (const [name, spec] of Object.entries(required)) inputs.push({name, spec, required: true});
+      for (const [name, spec] of Object.entries(optional)) inputs.push({name, spec, required: false});
       const names = def.outputName || def.output || [];
       for (let index = 0; index < (def.output || []).length; index += 1) {
         outputs.push({type: def.output[index], name: names[index] || def.output[index]});
@@ -748,11 +1110,587 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     return layout(workflow);
   }
 
+  /* --------------------------- json tree（级联编辑器） --------------------------- */
+
+  /**
+   * 级联 JSON 编辑器：树状往下延，每层都能加/删子节点，删父节点连带整棵子树。
+   *
+   * 为什么不用一个 textarea 让人手写 JSON：
+   *   - 手写时一个逗号写错要等提交才被拒，报错还指向整段；
+   *   - 层级靠脑补，深两层就得数花括号；
+   *   - loras / images 这类数组已有专属控件，剩下的结构化参数（节点覆盖、
+   *     reference 配置、自定义 extra）原先只能当文本改，改了也不一定是 JSON。
+   * 这里把结构做成能点的树，值原样回给上层（是对象/数组本身，不是字符串），
+   * 所以配方表单与节点输入都不必各自再 JSON.parse 一次。
+   */
+
+  /* --- 树工具的客户端内联副本 ---
+   * 服务端权威实现是 json-tree.js（recipe-ui.js 用 checkJsonValue 校验字段）。
+   * Web client 走 window.__ModuleLoader__ 的 factory，只能拿到宿主提供的包（react），
+   * 取不到包内 ESM，所以这几个判定函数在这里内联一份。
+   * 语义必须与 json-tree.js 对齐：scripts/json-tree-check.mjs 钉服务端那份，
+   * scripts/client-smoke.mjs 钉这份渲染出来的树。
+   */
+
+  const JSON_KIND_LABELS = {
+    object: '对象', array: '数组', string: '文本', number: '数字', boolean: '布尔', null: 'null',
+    undefined: '未定义', function: '函数', symbol: '符号', bigint: '大整数', unknown: '未知',
+  };
+
+  function kindLabel(kind) {
+    return JSON_KIND_LABELS[kind] || String(kind);
+  }
+
+  /** 值的 JSON 类别：与 JSON.stringify 的口径一致（非法类型原样报出来）。 */
+  function jsonKind(value) {
+    if (value === null) return 'null';
+    if (Array.isArray(value)) return 'array';
+    const type = typeof value;
+    if (type === 'object' || type === 'string' || type === 'number' || type === 'boolean') return type;
+    if (type === 'undefined' || type === 'function' || type === 'symbol' || type === 'bigint') return type;
+    return 'unknown';
+  }
+
+  /** 切类别时的空值。 */
+  function emptyValueOf(kind) {
+    switch (kind) {
+      case 'object': return {};
+      case 'array': return [];
+      case 'string': return '';
+      case 'number': return 0;
+      case 'boolean': return false;
+      case 'null': return null;
+      default: return undefined;
+    }
+  }
+
+  function stringifyJson(value) {
+    try {
+      const text = JSON.stringify(value, null, 2);
+      return text === undefined ? String(value) : text;
+    } catch {
+      return String(value);
+    }
+  }
+
+  /** 文本 → 值：空文本单独报，语法错误带上行列（只认 message 里的 position）。 */
+  function parseJsonText(text) {
+    const raw = typeof text === 'string' ? text : String(text ?? '');
+    if (raw.trim() === '') return {ok: false, error: '内容是空的'};
+    try {
+      return {ok: true, value: JSON.parse(raw)};
+    } catch (error) {
+      const message = String(error && error.message ? error.message : error);
+      const shortened = message.length > 220 ? message.slice(0, 220) + '…' : message;
+      const lineColumn = /\(line\s+(\d+)\s+column\s+(\d+)\)/i.exec(message);
+      if (lineColumn) {
+        return {ok: false, error: '不是合法的 JSON：第 ' + lineColumn[1] + ' 行第 ' + lineColumn[2] + ' 列附近，' + shortened};
+      }
+      const match = /position\s+(\d+)/i.exec(message);
+      if (!match) return {ok: false, error: '不是合法的 JSON：' + shortened};
+      const position = Math.min(Number(match[1]), raw.length);
+      const before = raw.slice(0, position);
+      return {
+        ok: false,
+        error: '不是合法的 JSON：第 ' + before.split('\n').length + ' 行第 '
+          + (position - before.lastIndexOf('\n')) + ' 列附近，' + shortened,
+      };
+    }
+  }
+
+  /** 节点总数（含自身）。 */
+  function countJsonNodes(value, seen) {
+    const stack = seen instanceof Set ? seen : new Set();
+    const kind = jsonKind(value);
+    if (kind === 'object' || kind === 'array') {
+      if (stack.has(value)) return 1;
+      stack.add(value);
+      let total = 1;
+      if (kind === 'object') for (const key of Object.keys(value)) total += countJsonNodes(value[key], stack);
+      else for (const item of value) total += countJsonNodes(item, stack);
+      stack.delete(value);
+      return total;
+    }
+    return 1;
+  }
+
+  /** 最大嵌套深度（标量 1，{a:1} 2）；按访问栈切断循环引用。 */
+  function jsonDepth(value, seen) {
+    const stack = seen instanceof Set ? seen : new Set();
+    const kind = jsonKind(value);
+    if (kind !== 'object' && kind !== 'array') return 1;
+    if (stack.has(value)) return 1;
+    stack.add(value);
+    let deepest = 0;
+    const children = kind === 'array' ? value : Object.keys(value).map((key) => value[key]);
+    for (const child of children) deepest = Math.max(deepest, jsonDepth(child, stack));
+    stack.delete(value);
+    return deepest + 1;
+  }
+
+  /**
+   * 连线值长这样：[节点id, 槽位]。它是引用不是数据 —— 绝不能当数组去编辑，
+   * 否则一次「删掉第 0 项」就把连线打断成普通常量。
+   */
+  function isLinkRef(value) {
+    return Array.isArray(value) && value.length === 2
+      && (typeof value[0] === 'string' || typeof value[0] === 'number')
+      && Number.isFinite(Number(value[1]));
+  }
+
+  /** 树上路径：根是空串，子节点是 key（数组用下标）。只做折叠状态与 React key。 */
+  function jsonPathKey(parentPath, key) {
+    return parentPath === '' ? String(key) : parentPath + '\u203a' + String(key);
+  }
+
+  /** 容器换一个子节点的值（不可变）：数组按下标、对象按键。 */
+  function jsonWithChild(container, key, next) {
+    if (Array.isArray(container)) {
+      const copy = container.slice();
+      copy[Number(key)] = next;
+      return copy;
+    }
+    return Object.assign({}, container, {[key]: next});
+  }
+
+  /** 删子节点：父节点一删，子树跟着没了 —— 数据上就是这一句。 */
+  function jsonWithoutChild(container, key) {
+    if (Array.isArray(container)) return container.filter((_, index) => index !== Number(key));
+    const copy = Object.assign({}, container);
+    delete copy[key];
+    return copy;
+  }
+
+  /** 对象里下一个不冲突的键名：key、key2、key3…… */
+  function jsonUniqueKey(container, base) {
+    const prefix = base || 'key';
+    if (Object.hasOwn(container, prefix) === false) return prefix;
+    let index = 2;
+    while (Object.hasOwn(container, prefix + index)) index += 1;
+    return prefix + index;
+  }
+
+  /** 深拷贝一份 JSON 值：数组加子节点时每个新元素都要独立，不能共享同一个模板引用。 */
+  function cloneJson(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(cloneJson);
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = cloneJson(value[key]);
+    return out;
+  }
+
+  /**
+   * 加子节点：对象给一个不冲突的 key，数组追加一项。
+   * itemSeed 是白名单给的「数组元素模板」（如 regions 的那条 rect 区域），没给就追加空文本 ——
+   * 树本身不认识业务结构，模板由调用方决定。返回 {container, key}。
+   */
+  function jsonAppendChild(container, itemSeed) {
+    if (Array.isArray(container)) {
+      const item = itemSeed === undefined ? '' : cloneJson(itemSeed);
+      return {container: container.concat([item]), key: String(container.length)};
+    }
+    const key = jsonUniqueKey(container, 'key');
+    return {container: Object.assign({}, container, {[key]: ''}), key};
+  }
+
+  /** 重命名键：重名或空名直接拒，不偷偷覆盖旁边的键。 */
+  function jsonRenameChild(container, from, to) {
+    const next = String(to == null ? '' : to).trim();
+    if (next === '') return {container, error: '键名不能为空'};
+    if (next === from) return {container, error: ''};
+    if (Object.hasOwn(container, next)) return {container, error: '已经有「' + next + '」了'};
+    const out = {};
+    for (const key of Object.keys(container)) {
+      const value = key === from ? container[key] : container[key];
+      out[key === from ? next : key] = value;
+    }
+    return {container: out, error: ''};
+  }
+
+  /** 上下移动（数组重排、对象保插入顺序）。delta 为 -1 / +1。 */
+  function jsonMoveChild(container, key, delta) {
+    if (Array.isArray(container)) {
+      const from = Number(key);
+      const to = from + delta;
+      if (to < 0 || to >= container.length) return container;
+      const copy = container.slice();
+      const [item] = copy.splice(from, 1);
+      copy.splice(to, 0, item);
+      return copy;
+    }
+    const keys = Object.keys(container);
+    const from = keys.indexOf(key);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= keys.length) return container;
+    const reordered = keys.slice();
+    const [moved] = reordered.splice(from, 1);
+    reordered.splice(to, 0, moved);
+    const out = {};
+    for (const name of reordered) out[name] = container[name];
+    return out;
+  }
+
+  /** 切换类别时尽量保住现有值：能转的转，转不了的落空值。 */
+  function jsonConvertKind(kind, value) {
+    const current = jsonKind(value);
+    if (current === kind) return value;
+    if (kind === 'string') {
+      if (current === 'object' || current === 'array') return stringifyJson(value);
+      return value === null || value === undefined ? '' : String(value);
+    }
+    if (kind === 'number') {
+      const numeric = Number(value);
+      return Number.isFinite(numeric) ? numeric : 0;
+    }
+    if (kind === 'boolean') return value === true || value === 'true' || Number(value) === 1;
+    if (kind === 'null') return null;
+    if (kind === 'object') {
+      if (Array.isArray(value)) {
+        const out = {};
+        value.forEach((item, index) => { out[String(index)] = item; });
+        return out;
+      }
+      return {};
+    }
+    if (kind === 'array') {
+      if (current === 'object') return Object.keys(value).map((key) => value[key]);
+      return value === undefined || value === null ? [] : [value];
+    }
+    return emptyValueOf(kind);
+  }
+
+  /** 整棵树上所有能折叠的容器路径：全部收起用。 */
+  function jsonCollapsiblePaths(value, path, out, guard) {
+    const kind = jsonKind(value);
+    const list = out || [];
+    const depth = guard || 0;
+    if (depth > 24) return list;
+    if (kind === 'object') {
+      if (path !== '') list.push(path);
+      for (const name of Object.keys(value)) jsonCollapsiblePaths(value[name], jsonPathKey(path, name), list, depth + 1);
+    } else if (kind === 'array') {
+      if (path !== '') list.push(path);
+      value.forEach((item, index) => jsonCollapsiblePaths(item, jsonPathKey(path, index), list, depth + 1));
+    }
+    return list;
+  }
+
+  /**
+   * 键名输入：自己持文本态。受控直连会在每敲一个字时重命名，
+   * 中途撞上已有键就报错、还会把光标位置弄丢，所以失焦/回车才提交。
+   */
+  function JsonKeyName({name, onCommit, disabled}) {
+    const [text, setText] = useState(name);
+    useEffect(() => { setText(name); }, [name]);
+    return h('input', {
+      className: 'cfs-jtkey', value: text, spellCheck: false, readOnly: disabled === true,
+      title: disabled === true ? '数组元素的键就是下标，不能改名' : '键名（回车提交，Esc 撤销）',
+      onFocus: (event) => event.target.select(),
+      onChange: (event) => setText(event.target.value),
+      onBlur: () => { if (text !== name) onCommit(text); },
+      onKeyDown: (event) => {
+        if (event.key === 'Enter') event.currentTarget.blur();
+        if (event.key === 'Escape') { setText(name); event.currentTarget.blur(); }
+      },
+    });
+  }
+
+  /**
+   * 一个节点 + 它下面的子树。
+   *
+   * 每层只改「自己的值」：子行要改值时，父行把 onChangeSelf 包成
+   * 「next => onChangeSelf(jsonWithChild(value, key, next))」传下去。
+   * 因此不需要任何跨层回调，删父节点也就等价于父行把自己整棵子树换掉。
+   */
+  function JsonTreeRow(props) {
+    const {value, name, parentPath, isRoot, parentKind, depth, limit, collapsedSet, onToggle,
+      renameError, reportRenameError, arrayItem, onChangeSelf, onRemoveSelf, onRenameSelf, onMoveSelf} = props;
+    const kind = jsonKind(value);
+    const path = isRoot ? '' : jsonPathKey(parentPath, name);
+    const isContainer = kind === 'object' || kind === 'array';
+    const collapsed = collapsedSet.has(path);
+    const atLimit = depth >= limit;
+    const size = isContainer ? (Array.isArray(value) ? value.length : Object.keys(value).length) : 0;
+
+    const caret = isContainer
+      ? h('button', {
+        className: 'cfs-jtcaret', type: 'button', title: collapsed ? '展开' : '收起',
+        'aria-label': (collapsed ? '展开' : '收起') + '「' + (isRoot ? '根' : name) + '」',
+        'aria-expanded': collapsed ? 'false' : 'true',
+        onClick: () => onToggle(path),
+      }, collapsed ? '\u25b8' : '\u25be')
+      : h('span', {className: 'cfs-jtgutter', 'aria-hidden': 'true'});
+
+    const nameCell = isRoot
+      ? h('span', {className: 'cfs-jtidx', title: '根节点'}, '根')
+      : (parentKind === 'array'
+        ? h('span', {className: 'cfs-jtidx', title: '数组下标'}, '#' + name)
+        : h(JsonKeyName, {name, onCommit: onRenameSelf}));
+
+    const valueCell = (() => {
+      if (isContainer) {
+        return h('span', {className: 'cfs-jtsum'},
+          kind === 'array'
+            ? (size === 0 ? '空数组' : '[' + size + ' 项]')
+            : (size === 0 ? '空对象' : '{' + size + ' 键}'),
+          atLimit ? ' · 已到深度上限，不再展开' : '');
+      }
+      if (kind === 'boolean') {
+        return h('div', {style: {display: 'flex', alignItems: 'center', gap: 4, flex: 1, minWidth: 0}},
+          h('input', {type: 'checkbox', checked: value === true, 'aria-label': '布尔值',
+            onChange: (event) => onChangeSelf(event.target.checked)}),
+          h('span', {className: 'cfs-tag'}, value === true ? 'true' : 'false'));
+      }
+      if (kind === 'null') return h('span', {className: 'cfs-jtnull'}, 'null');
+      if (kind === 'number') {
+        return h('div', {style: {display: 'flex', flex: 1, minWidth: 0}},
+          h(NumberField, {kind: 'float', value: Number.isFinite(value) ? value : 0, step: 1,
+            onChange: onChangeSelf}));
+      }
+      return h('input', {
+        className: 'cfs-jtval', value: typeof value === 'string' ? value : String(value ?? ''),
+        spellCheck: false, 'aria-label': '值',
+        onChange: (event) => onChangeSelf(event.target.value),
+      });
+    })();
+
+    const actions = h('div', {className: 'cfs-jtact'},
+      isContainer ? h('button', {
+        className: 'cfs-jtbtn', type: 'button', title: '加一个子节点', 'aria-label': '添加子节点',
+        onClick: () => {
+          // 加完把自己展开：否则新节点藏在折叠里，像是什么都没发生。
+          if (collapsed) onToggle(path);
+          onChangeSelf(jsonAppendChild(value, arrayItem).container);
+        },
+      }, '+') : null,
+      isRoot ? null : h('button', {
+        className: 'cfs-jtbtn', type: 'button', title: '上移', 'aria-label': '上移',
+        onClick: () => onMoveSelf(-1),
+      }, '\u2191'),
+      isRoot ? null : h('button', {
+        className: 'cfs-jtbtn', type: 'button', title: '下移', 'aria-label': '下移',
+        onClick: () => onMoveSelf(1),
+      }, '\u2193'),
+      isRoot ? null : h('button', {
+        className: 'cfs-jtbtn del', type: 'button',
+        title: isContainer ? '删除这个节点（连同它下面的全部子节点）' : '删除这个节点',
+        'aria-label': '删除节点',
+        onClick: onRemoveSelf,
+      }, '\u00d7'));
+
+    const row = h('div', {
+      className: 'cfs-jtrow', role: 'treeitem', 'aria-level': depth + 1,
+      style: {paddingInlineStart: isRoot ? 0 : 12},
+    }, caret, nameCell,
+      h('select', {
+        className: 'cfs-jttype', value: kind, 'aria-label': '值类型', title: '切换这个节点的类型',
+        onChange: (event) => onChangeSelf(jsonConvertKind(event.target.value, value)),
+      }, ['object', 'array', 'string', 'number', 'boolean', 'null'].map((option) =>
+        h('option', {key: option, value: option}, kindLabel(option)))),
+      valueCell, actions);
+
+    const errorLine = renameError && renameError.path === path && renameError.message !== ''
+      ? h('div', {className: 'cfs-jterr', role: 'alert', style: {paddingInlineStart: 12}}, renameError.message)
+      : null;
+
+    if (!isContainer || atLimit) return h('div', {className: 'cfs-jtgroup'}, row, errorLine);
+
+    const children = kind === 'array'
+      ? value.map((item, index) => ({key: String(index), value: item}))
+      : Object.keys(value).map((key) => ({key, value: value[key]}));
+
+    const body = collapsed ? null : h('div', {
+      role: 'group', style: {paddingInlineStart: 12, borderInlineStart: '1px solid var(--cfs-border)'},
+    }, children.length === 0
+      ? h('div', {className: 'cfs-jtempty'}, kind === 'array' ? '空数组 · 点 + 加一项' : '空对象 · 点 + 加一个键')
+      : children.map((child) => h(JsonTreeRow, {
+        key: child.key, value: child.value, name: child.key, parentPath: path, isRoot: false,
+        parentKind: kind, depth: depth + 1, limit, collapsedSet, onToggle, renameError, reportRenameError, arrayItem,
+        onChangeSelf: (next) => onChangeSelf(jsonWithChild(value, child.key, next)),
+        // 删的就是这一行自己的键：父容器直接换掉，子树跟着消失。
+        onRemoveSelf: () => onChangeSelf(jsonWithoutChild(value, child.key)),
+        onRenameSelf: (nextKey) => {
+          const result = jsonRenameChild(value, child.key, nextKey);
+          if (result.error !== '') reportRenameError(path, result.error);
+          else if (result.container !== value) onChangeSelf(result.container);
+        },
+        onMoveSelf: (delta) => onChangeSelf(jsonMoveChild(value, child.key, delta)),
+      })));
+
+    return h('div', {className: 'cfs-jtgroup'}, row, errorLine, body);
+  }
+
+  /**
+   * 受控级联编辑器。value 是值本身（对象 / 数组 / 标量），onChange 回传新的值，
+   * 上层不需要再 JSON.parse / stringify 一次。
+   *
+   * 两种视图：树视图（结构化编辑）与原始视图（粘贴、看全貌）。原始视图边打边解析，
+   * 解析失败只报错不提交，切回树视图不会丢正在编辑的结构。
+   */
+  function JsonTree({value, onChange, rootKind, maxDepth, compact, maxNodes, arrayItem}) {
+    const fallback = rootKind === 'array' ? [] : {};
+    const current = value === undefined ? fallback : value;
+    const limit = Number.isInteger(maxDepth) && maxDepth > 0 ? maxDepth : 24;
+    const nodeBudget = Number.isInteger(maxNodes) && maxNodes > 0 ? maxNodes : 400;
+    const [collapsed, setCollapsed] = useState(() => new Set());
+    const [mode, setMode] = useState('tree');
+    const [rawText, setRawText] = useState('');
+    const [rawError, setRawError] = useState('');
+    const [renameError, setRenameError] = useState({path: '', message: ''});
+
+    const toggle = useCallback((path) => {
+      setCollapsed((previous) => {
+        const next = new Set(previous);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
+        return next;
+      });
+    }, []);
+
+    const reportRenameError = useCallback((path, message) => {
+      setRenameError({path: path || '', message});
+    }, []);
+
+    const changeRoot = useCallback((next) => {
+      setRenameError({path: '', message: ''});
+      onChange(next);
+    }, [onChange]);
+
+    const total = countJsonNodes(current);
+
+    const tree = h('div', {className: 'cfs-jtbody', role: 'tree', 'aria-label': 'JSON 结构'},
+      h(JsonTreeRow, {
+        value: current, name: '', parentPath: '', isRoot: true, parentKind: 'root', depth: 0,
+        limit, collapsedSet: collapsed, onToggle: toggle, renameError, reportRenameError, arrayItem,
+        onChangeSelf: changeRoot,
+        onRemoveSelf: () => {},
+        onRenameSelf: () => {},
+        onMoveSelf: () => {},
+      }));
+
+    const raw = h('div', {style: {display: 'flex', flexDirection: 'column', gap: 3}},
+      h('textarea', {
+        className: 'cfs-jtraw', value: rawText, spellCheck: false, 'aria-label': '原始 JSON',
+        onChange: (event) => {
+          const text = event.target.value;
+          setRawText(text);
+          const parsed = parseJsonText(text);
+          if (parsed.ok) {
+            setRawError('');
+            onChange(parsed.value);
+          } else {
+            setRawError(parsed.error);
+          }
+        },
+      }),
+      rawError === ''
+        ? h('div', {className: 'cfs-rhint'}, '边打边解析：合法就立刻同步到树视图')
+        : h('div', {className: 'cfs-jterr', role: 'alert'}, rawError));
+
+    const head = h('div', {className: 'cfs-jthead'},
+      h('span', {className: 'cfs-jttitle'},
+        kindLabel(jsonKind(current)) + ' · ' + total + ' 节点 · 深度 ' + jsonDepth(current)),
+      total > nodeBudget ? h('span', {className: 'cfs-warn'}, '结构偏大') : null,
+      h('div', {className: 'cfs-jtmodes'},
+        h('button', {
+          className: 'cfs-jtmode' + (mode === 'tree' ? ' on' : ''), type: 'button',
+          onClick: () => setMode('tree'),
+        }, '树'),
+        h('button', {
+          className: 'cfs-jtmode' + (mode === 'raw' ? ' on' : ''), type: 'button',
+          onClick: () => {
+            setRawText(stringifyJson(current));
+            setRawError('');
+            setMode('raw');
+          },
+        }, '原始'),
+        h('button', {
+          className: 'cfs-jtmode', type: 'button', title: '全部展开', 'aria-label': '全部展开',
+          onClick: () => setCollapsed(new Set()),
+        }, '展开'),
+        h('button', {
+          className: 'cfs-jtmode', type: 'button', title: '全部收起', 'aria-label': '全部收起',
+          onClick: () => setCollapsed(new Set(jsonCollapsiblePaths(current, '', [], 0))),
+        }, '收起')));
+
+    return h('div', {className: 'cfs-jt' + (compact ? ' compact' : '')},
+      head,
+      mode === 'tree' ? tree : raw);
+  }
+
+
+  /**
+   * 「字符串里装 JSON」的包装：对外仍是字符串（ComfyUI 里这些输入定义就是 STRING），
+   * 对内当树编辑。
+   *
+   * mode:
+   *   'object' / 'array'  精确白名单：空值也给树（带 seed 骨架），但只有用户动手才写回；
+   *   'auto'              名字兜底：只有当前值真能解析成对象/数组才接管，空值或普通文本
+   *                       继续用文本框 —— 不劫持用户本来就想写的自由文本。
+   */
+  function JsonTextTree({text, onChange, mode, seed, arrayItem, compact, maxNodes}) {
+    const raw = typeof text === 'string' ? text : (text === undefined || text === null ? '' : String(text));
+    const exact = mode === 'object' || mode === 'array';
+    const trimmed = raw.trim();
+    const parsed = trimmed === '' ? null : parseJsonText(raw);
+    const parsedOk = parsed !== null && parsed.ok === true;
+    const parsedKind = parsedOk ? jsonKind(parsed.value) : '';
+    const containerish = parsedOk && (parsedKind === 'object' || parsedKind === 'array');
+
+    if (!exact && !containerish) {
+      return h('input', {
+        type: 'text', className: 'cfs-input', value: raw,
+        onChange: (event) => onChange(event.target.value),
+      });
+    }
+
+    if (parsed !== null && parsed.ok === false) {
+      // 坏 JSON 不静默重建：那会把用户刚写的一半内容吞掉。先给错误与一条明确退路。
+      const blank = seed !== undefined ? seed : (mode === 'array' ? [] : {});
+      return h('div', {style: {display: 'flex', flexDirection: 'column', gap: 3}},
+        h('textarea', {className: 'cfs-input cfs-textarea', value: raw,
+          onChange: (event) => onChange(event.target.value)}),
+        h('div', {className: 'cfs-jterr', role: 'alert'}, parsed.error),
+        h('button', {
+          className: 'cfs-jtmode', type: 'button', style: {alignSelf: 'flex-start'},
+          onClick: () => onChange(JSON.stringify(blank)),
+        }, '清空重建'));
+    }
+
+    const value = parsedOk ? parsed.value : (seed !== undefined ? seed : (mode === 'array' ? [] : {}));
+    return h(JsonTree, {
+      value, compact, maxNodes, arrayItem,
+      rootKind: mode === 'array' ? 'array' : 'object',
+      // 回写必须是字符串：节点定义是 STRING，塞对象进去 ComfyUI 会拒或语义错。
+      onChange: (next) => onChange(JSON.stringify(next)),
+    });
+  }
+
   /* --------------------------- widgets --------------------------- */
 
   function Widget({row, value, onChange}) {
     const spec = row.spec || {};
     const seed = /seed/i.test(row.name);
+
+    // 结构化常量（对象 / 数组）不让它挤进单行 input —— 以前显示成 "[object Object]"
+    // 或者一整行 JSON，既看不全也改不动。这里换成级联树的紧凑形态：
+    // 默认只看根，点开往下延，每层都能加删。连线值 [id, slot] 明确排除。
+    if (value !== null && typeof value === 'object' && !isLinkRef(value)) {
+      return h('div', {className: 'fill', style: {alignItems: 'stretch'}},
+        h(JsonTree, {value, onChange, compact: true, maxNodes: 120}));
+    }
+
+    // 白名单里「值是 JSON 文本」的输入（regions_data / caption_json …）：
+    // 节点定义里是 STRING，内容是整份结构，塞进单行 input 等于让人手写 JSON。
+    const jsonTextMode = typeof spec.jsonText === 'string' ? spec.jsonText : '';
+    if (jsonTextMode !== '' && (value === undefined || value === null || typeof value === 'string')) {
+      return h('div', {className: 'fill', style: {alignItems: 'stretch'}},
+        h(JsonTextTree, {
+          text: value, onChange, mode: jsonTextMode,
+          seed: spec.jsonSeed, arrayItem: spec.jsonArrayItem,
+          compact: true, maxNodes: 200,
+        }));
+    }
     if (spec.kind === 'combo') {
       const options = spec.options || [];
       const current = value === undefined || value === null ? '' : String(value);
@@ -836,7 +1774,44 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 
   /* --------------------------- node card --------------------------- */
 
-  function NodeCard({id, node, def, selected, running, progress, outputs, onPreview, onSelect, onDragStart, onPortDown, onValue, onDisconnect, onRename, onResize}) {
+  /**
+   * 行内媒体预览：28×18 的缩略图（视频取首帧 + ▶），点开走既有的大预览遮罩。
+   * 加载失败（input 目录里没有、ComfyUI 离线、老产物被清）就自动隐藏，
+   * 绝不留一个破图占着行宽。
+   */
+  function MediaChip({item, onPreview}) {
+    // 计数而不是布尔：加载失败一次不能把入口永久干掉（ComfyUI 重启、产物被清都会失败一次）。
+    const [failed, setFailed] = useState(0);
+    const url = item && typeof item.url === 'string' ? item.url : '';
+    useEffect(() => { setFailed(0); }, [url]);
+    if (url === '') return null;
+    const video = item.kind === 'video';
+    const label = (item && item.filename) || (video ? '输出视频' : '输出图像');
+    if (failed > 0) {
+      return h('span', {
+        className: 'cfs-mchip off',
+        title: label + ' · 缩略图没加载出来，点击重试',
+        onPointerDown: (event) => event.stopPropagation(),
+        onClick: (event) => {
+          event.stopPropagation();
+          setFailed(0);
+        },
+      }, '▧');
+    }
+    return h('span', {
+      className: 'cfs-mchip' + (video ? ' v' : ''),
+      title: label + ' · 点击预览',
+      onPointerDown: (event) => event.stopPropagation(),
+      onClick: (event) => {
+        event.stopPropagation();
+        if (onPreview) onPreview(item);
+      },
+    }, video
+      ? h('video', {src: url, muted: true, playsInline: true, preload: 'metadata', onError: () => setFailed((n) => n + 1)})
+      : h('img', {src: url, alt: '', loading: 'lazy', onError: () => setFailed((n) => n + 1)}));
+  }
+
+  function NodeCard({id, node, def, selected, running, progress, outputs, mediaOf, onPreview, onSelect, onDragStart, onPortDown, onValue, onDisconnect, onRename, onResize}) {
     const [editing, setEditing] = useState(false);
     const size = measure(node, def);
     const title = (node.__ui && node.__ui.title) || (def ? id + ' · ' + node.class_type : node.class_type);
@@ -853,6 +1828,40 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 
     const media = Array.isArray(outputs) ? outputs.filter((item) => item && typeof item.url === 'string' && item.url !== '') : [];
     const percent = Number.isFinite(Number(progress)) ? Math.max(0, Math.min(100, Number(progress))) : 0;
+
+    // 输入槽预览：媒体槽走 mediaOf（连了线就追上游）；非媒体槽但值本身是媒体文件名
+    // （LoadImage.image、VHS 的 video）也算——那正是最常见的「img/video 输入」。
+    const inMedia = (row, value, linked) => {
+      const kind = slotMediaKind(row && row.spec && row.spec.type);
+      if (!linked) {
+        const direct = mediaNameItem(value, kind === '' ? undefined : kind);
+        if (direct) return direct;
+      }
+      if (kind === '' || !mediaOf) return null;
+      return mediaOf(id, row.name, kind);
+    };
+    const inChips = rows.map(({row, value, linked}) => inMedia(row, value, linked));
+
+    // 媒体输出槽 → 本次运行的产物（同 kind 按出现顺序对号）。没有产物就退回节点自身
+    // 填的媒体文件名：LoadImage 只「加载」，跑没跑过都该显示它选了哪张图。
+    const usedMedia = new Set();
+    const outMedia = outRows.map(({output}) => {
+      const kind = slotMediaKind(output && output.type);
+      if (kind === '') return null;
+      const hit = media.find((item) => item.kind === kind && !usedMedia.has(item)) || null;
+      if (hit) {
+        usedMedia.add(hit);
+        return hit;
+      }
+      const own = ownMediaItem(node, def, kind);
+      // 同一张图已经在输入行显示过（LoadImage：选的和出的是同一份）就别再挂一次。
+      if (own && inChips.some((chip) => chip && chip.url === own.url)) return null;
+      return own;
+    });
+    // 底部贴条照旧显示这一次产出的全部媒体：它是「跑完一眼看到」的既有入口
+    // （64px 大图、点开预览），不该因为槽位有了小缩略图就缩小或消失。
+    // usedMedia 只用来把产物按顺序配到输出槽上，不影响贴条。
+    const strip = media.filter((item) => item.kind === 'image' || item.kind === 'video');
 
     return h('div', {
       className: 'cfs-node' + (selected ? ' sel' : '') + (def ? '' : ' miss') + (running ? ' running' : ''),
@@ -883,9 +1892,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
               onBlur: (event) => { onRename(id, event.target.value.trim()); setEditing(false); },
               onKeyDown: (event) => { if (event.key === 'Enter') event.target.blur(); if (event.key === 'Escape') setEditing(false); }})
           : h('span', {className: 't'}, title),
-        editing ? null : h('span', {className: 'c', title: node.class_type}, def ? def.category.split('/')[0] : '未安装')),
+        editing ? null : h('span', {className: 'c', title: node.class_type}, def ? String(def.category || '其他').split('/')[0] : '未安装')),
       h('div', {className: 'cfs-rows'},
-        rows.map(({row, height, value, linked, top}) => h('div', {key: row.name, className: 'cfs-row', style: {height}},
+        rows.map(({row, height, value, linked, top}, rowIndex) => h('div', {key: row.name, className: 'cfs-row', style: {height}},
           h('span', {
             className: 'cfs-port in' + (linked ? ' on' : ''),
             'data-port': 'in:' + id + ':' + row.name,
@@ -893,6 +1902,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             onPointerDown: (event) => onPortDown(event, 'in', id, row.name),
           }),
           h('span', {className: 'cfs-iname' + (row.required ? ' req' : ''), title: row.name + (row.spec.tooltip ? ' — ' + row.spec.tooltip : '')}, row.name),
+          h(MediaChip, {item: inChips[rowIndex], onPreview}),
           linked
             ? h('div', {className: 'cfs-linktag'},
                 h('b', {}, '← ' + value[0] + (Number(value[1]) > 0 ? ':' + value[1] : '')),
@@ -901,17 +1911,19 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             : h(Widget, {row, value, onChange: (next) => onValue(id, row.name, next)}))),
         outRows.map(({output, index, top}) => h('div', {key: 'out' + index, className: 'cfs-row', style: {height: ROW}},
           h('span', {className: 'cfs-oname', style: {color: TYPE_COLOR[output.type] || 'var(--cfs-text-dim)'}, title: output.type + ' · 槽位 ' + index}, output.name),
+          h(MediaChip, {item: outMedia[index], onPreview}),
           h('span', {
             className: 'cfs-port out on',
             'data-port': 'out:' + id + ':' + index,
-            style: {background: TYPE_COLOR[output.type] || '#3a4a46'},
+            style: {background: TYPE_COLOR[output.type] || 'var(--cfs-border-strong)'},
             title: '输出 ' + index + '：' + output.type,
             onPointerDown: (event) => onPortDown(event, 'out', id, String(index)),
           })))),
-      // 这个节点产出的图/视频：直接贴在节点下方，跑完一眼看得到。
-      media.length > 0
+      // 这个节点产出的图/视频：贴在节点下方，跑完一眼看得到（与行内小缩略图并存，
+      // 这里是大图入口，行内那个是「槽位 ↔ 媒体」的对应）。
+      strip.length > 0
         ? h('div', {className: 'cfs-nout'},
-          media.slice(0, 4).map((item, index) => (item.kind === 'video'
+          strip.slice(0, 4).map((item, index) => (item.kind === 'video'
             ? h('video', {key: 'o' + index, src: item.url, muted: true, preload: 'metadata',
               title: '点击查看：' + (item.filename || '输出视频'),
               onClick: () => onPreview && onPreview(item)})
@@ -983,7 +1995,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         const type = srcDef && Array.isArray(srcDef.output) ? srcDef.output[link.slot] : undefined;
         paths.push({key: link.key,
           d: linkPath(previewOutPoint(src, srcDef, link.slot), portPoint(dst, defOf(dst), 'in', link.name)),
-          color: TYPE_COLOR[type] || '#41564f'});
+          color: TYPE_COLOR[type] || 'var(--cfs-border-strong)'});
       }
       return {cards, paths, width, full, k, minX, minY, viewH};
     }, [workflow, defs, height, viewW]);
@@ -1094,7 +2106,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             h('div', {className: 'cfs-label'}, h('b', {}, '输出')),
             h('div', {style: {display: 'flex', flexWrap: 'wrap', gap: 4}},
               size.rows.outputs.map((output, index) => h('span', {key: index, className: 'cfs-tag',
-                style: {border: '1px solid #2a3733', borderRadius: 4, padding: '1px 5px', color: TYPE_COLOR[output.type] || '#8fa39a'}},
+                style: {border: '1px solid var(--cfs-border)', borderRadius: 'var(--cfs-r)', padding: '1px 5px', color: TYPE_COLOR[output.type] || 'var(--cfs-text-dim)'}},
                 index + ':' + output.name)))) : null,
           h('button', {className: 'cfs-btn', onClick: () => onFocus(id)}, '在画布中居中'))));
   }
@@ -1483,7 +2495,12 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     form.append('subfolder', 'dsh');
     form.append('type', 'input');
     form.append('overwrite', 'true');
-    const response = await fetch('/api/comfy-studio/upload', {method: 'POST', body: form});
+    const uploadTicket = await panelTicket();
+    const response = await fetch('/api/comfy-studio/upload', {
+      method: 'POST',
+      body: form,
+      headers: uploadTicket === '' ? {} : {'x-cfs-ticket': uploadTicket},
+    });
     const text = await response.text();
     if (!response.ok) {
       let message = 'HTTP ' + response.status;
@@ -1517,6 +2534,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
 
   /** ui 字段没给 default 时的类型兜底值（select 取第一个选项）。 */
   function fieldFallback(field) {
+    if (field.type === 'json') return field.rootKind === 'array' ? [] : {};
     if (field.type === 'select') {
       return Array.isArray(field.options) && field.options.length > 0 ? field.options[0] : '';
     }
@@ -1530,6 +2548,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   /** 把 params / default 里的原始值收成控件能直接吃的类型（"5.5" → 5.5，越界不管，交给服务端校验）。 */
   function normalizeFieldValue(field, raw) {
     if (raw === undefined || raw === null) return fieldFallback(field);
+    // json 字段原样返回：走下面那条 String(raw) 会把对象变成 "[object Object]"，
+    // 树编辑器拿到的必须是对象本身。
+    if (field.type === 'json') return raw;
     if (field.type === 'int' || field.type === 'seed') {
       const number = typeof raw === 'number' ? raw : Number(String(raw).trim());
       return Number.isFinite(number) ? Math.trunc(number) : fieldFallback(field);
@@ -1716,6 +2737,10 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   const GALLERY_SORT_KEY = 'dsh-comfy-studio:gallery-sort';
   const GALLERY_RANGE_KEY = 'dsh-comfy-studio:gallery-range';
   const GALLERY_SOURCE_KEY = 'dsh-comfy-studio:gallery-source';
+/** 关联状态筛选：未关联栏就是 link=unlinked 的一次查询（服务端 facets 里带原因计数）。 */
+const GALLERY_LINK_KEY = 'dsh-comfy-studio:gallery-link';
+const GALLERY_LINKS = ['all', 'linked', 'unlinked'];
+const GALLERY_LINK_LABEL = {all: '全部', linked: '已关联', unlinked: '未关联'};
   const GALLERY_GROUP_KEY = 'dsh-comfy-studio:gallery-group';
   const GALLERY_SORTS = ['new', 'old', 'sizeDesc', 'sizeAsc'];
   const GALLERY_RANGES = ['all', 'today', '7d', '30d'];
@@ -1754,6 +2779,31 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       ? startOfToday.getTime()
       : Date.now() - (range === '7d' ? 7 : 30) * 86400000;
     return list.filter((item) => galleryMs(item) >= floor);
+  }
+
+  /** 本地 0 点：图库的「今天」按用户时区算。 */
+  function startOfTodayMs() {
+    const date = new Date();
+    date.setHours(0, 0, 0, 0);
+    return date.getTime();
+  }
+
+  /** 一条产物落在哪个时间桶——与 groupGalleryByTime 的分组口径逐字一致。 */
+  function galleryRangeBucket(at) {
+    const t0 = startOfTodayMs();
+    if (!Number.isFinite(at) || at <= 0) return 'older';
+    if (at >= t0) return 'today';
+    if (at >= t0 - 6 * 86400000) return '7d';
+    if (at >= t0 - 29 * 86400000) return '30d';
+    return 'older';
+  }
+
+  /** 时间范围筛选：7d 含今天，30d 含今天与 7d（与桶口径一致，不再用另一套滚动窗口）。 */
+  function rangeInRange(bucket, range) {
+    if (range === 'all') return true;
+    if (range === 'today') return bucket === 'today';
+    if (range === '7d') return bucket === 'today' || bucket === '7d';
+    return bucket !== 'older';
   }
 
   /** 来源：画布产物的侧车恒为 null，配方产物靠 meta.recipe 识别。 */
@@ -2052,6 +3102,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       return now.step + '/' + now.totalSteps + ' 步 ' + percent + '%';
     }
     if (Number.isFinite(now.percent)) return Math.round(now.percent) + '%';
+    // 加载 / 解码阶段没有步数：这时候最有用的是「正在加载哪个模型、已经多久」，
+    // 而不是一句「加载模型」。phaseText 由后端按日志算好（含已加载秒数）。
+    if (typeof now.phaseText === 'string' && now.phaseText !== '') return now.phaseText;
     if (now.stage === 'loading') return '加载模型';
     return '进行中';
   }
@@ -2095,6 +3148,11 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     }
     if (raw === 'queued' || raw === 'pending' || raw === 'waiting') {
       return {key: 'queued', text: '排队', className: 'cfs-badge dim', token: 'var(--cfs-text-dim)'};
+    }
+    // 已失效：ComfyUI 重启或队列被清空后，这条任务既不在队列里、历史里也没有条目。
+    // 它不是「失败」，所以单列一档，别再显示成「排队」让人以为还在等。
+    if (raw === 'lost' || raw === 'orphan' || raw === 'stale') {
+      return {key: 'lost', text: '已失效', className: 'cfs-badge danger', token: 'var(--cfs-danger)'};
     }
     return {key: 'unknown', text: '未知', className: 'cfs-badge dim', token: 'var(--cfs-text-dim)'};
   }
@@ -2159,6 +3217,114 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     if (VIDEO_EXT.test(name) || VIDEO_EXT.test(hint)) return 'video';
     if (AUDIO_EXT.test(name)) return 'audio';
     return 'image';
+  }
+
+  /* ---------------------- 槽位级媒体预览 ----------------------
+   * 画布上凡是有 IMAGE / VIDEO 输入输出的节点，都该直接看得到那张图 / 那段视频；
+   * 不再只依赖「跑完贴在节点下面的结果贴条」。三个来源，按可信度排序：
+   *   1) 槽位是媒体，节点自己填了文件名（LoadImage.image、VHS 的 video…）；
+   *   2) 槽位是媒体且连了线：取上游这次运行的产物，取不到再退回上游自己的媒体文件名；
+   *   3) 媒体输出槽：把本次运行的产物按 kind 顺序对到槽位上。
+   */
+  const MEDIA_FILE_EXT = /\.(png|jpe?g|webp|bmp|gif|avif|mp4|webm|mkv|mov|avi|m4v)$/i;
+
+  /** 槽位类型 → 'image' | 'video'。IMAGE/MASK 这类逗号组合只看第一段。 */
+  function slotMediaKind(type) {
+    const raw = Array.isArray(type) ? type[0] : type;
+    const head = String(raw === undefined || raw === null ? '' : raw).toUpperCase().split(/[,|]/)[0].trim();
+    if (head === 'IMAGE') return 'image';
+    if (head === 'VIDEO') return 'video';
+    return '';
+  }
+
+  /** widget 值当媒体文件名：ComfyUI 的 /view 只认 input 目录内的相对名，'子目录/名' 要拆开。 */
+  function mediaNameItem(value, kindWanted) {
+    if (typeof value !== 'string') return null;
+    const text = value.trim().replace(/^["']|["']$/g, '');
+    if (text === '' || text.length > 512 || !MEDIA_FILE_EXT.test(text)) return null;
+    const flat = text.replace(/\\/g, '/');
+    const cut = flat.lastIndexOf('/');
+    const filename = cut < 0 ? flat : flat.slice(cut + 1);
+    const subfolder = cut < 0 ? '' : flat.slice(0, cut);
+    // 绝对路径（C:/… 或 /home/…）不在 input 目录里，硬走 /view 只会 404。
+    if (filename === '' || /^[A-Za-z]:/.test(subfolder) || subfolder.startsWith('/')) return null;
+    const kind = outputKind(filename, '');
+    if (kind !== 'image' && kind !== 'video') return null;
+    if (kindWanted !== undefined && kindWanted !== null && kindWanted !== '' && kindWanted !== kind) return null;
+    return {kind, url: outputUrl(filename, subfolder, 'input'), filename: text, subfolder, type: 'input'};
+  }
+
+  /** 节点自己填的媒体文件名：加载类节点没有产物，这个值就是唯一预览源。 */
+  function ownMediaItem(node, def, kindWanted) {
+    const inputs = (node && node.inputs) || {};
+    // def 存在但缺 input 的节点（老工作流 / 自定义节点）不能让这里抛 TypeError：
+    // PanelBoundary 一旦接住，整块 ComfyUI 面板会变成错误页。
+    const hasSchema = Boolean(def && def.input);
+    const specs = hasSchema ? {...(def.input.required || {}), ...(def.input.optional || {})} : {};
+    const names = hasSchema ? Object.keys(specs) : Object.keys(inputs);
+    // 有媒体输入槽的节点是「消费者」（ImageScale / SaveImage）：它的输出不该拿输入的
+    // 文件名顶替。只有加载类节点（LoadImage / LoadVideo：媒体值就是文件名控件）才回退。
+    const consumer = Object.keys(specs).some((name) => slotMediaKind(specs[name] && specs[name].type) !== '');
+    if (consumer) return null;
+    for (const name of names) {
+      if (Array.isArray(inputs[name])) continue;
+      const hit = mediaNameItem(inputs[name], kindWanted);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /**
+   * 槽位级媒体解析：给定节点的某个输入槽，找出它此刻代表的图 / 视频。
+   * env = {workflow, nodes: 节点定义表, outputs: Map(节点 id → 产物数组)}。
+   * 连了线时按「上游本次产物 → 上游自身媒体文件名 → 再往上一跳（上限 3 跳）」找，
+   * 于是 SaveImage 这种纯下游节点也能直接显示上游加载 / 生成的是哪张图。
+   * 抽成纯函数：可单测，也不必在每次拖拽重渲染时重建闭包。
+   */
+  function slotMediaOf(env, nodeId, slotName, kindWanted) {
+    const workflow = (env && env.workflow) || {};
+    const defs = (env && env.nodes) || {};
+    const produced = env && env.outputs instanceof Map ? env.outputs : new Map();
+    const seen = new Set();
+    // depth 是「跳数」，不是「访问过的节点数」：同一层的旁支不该把另一支的名额吃掉。
+    const visit = (id, name, wanted, depth) => {
+      const current = workflow[id];
+      if (!current || !current.inputs) return null;
+      const value = current.inputs[name];
+      if (!Array.isArray(value)) return mediaNameItem(value, wanted);
+      const fromId = String(value[0]);
+      // 自连与成环都要挡住，否则画布上一条非法线就能把渲染拖进死循环。
+      if (fromId === String(id) || seen.has(fromId)) return null;
+      if (depth >= 3) return null;
+      seen.add(fromId);
+      try {
+        const up = workflow[fromId];
+        if (!up) return null;
+        const upDef = defs[up.class_type];
+        // 被引用的那个输出槽必须是媒体：LoadImage 有两个输出（IMAGE / MASK），
+        // 一根接到 MASK 的线不该把那张图冒充成这个输入槽的内容。
+        const slotIndex = Number(value[1]) || 0;
+        const upOuts = upDef && Array.isArray(upDef.output) ? upDef.output : null;
+        const outKind = upOuts ? slotMediaKind(upOuts[slotIndex]) : '';
+        if (upOuts && upOuts.length > 0 && outKind === '') return null;
+        const items = produced.get(fromId) || [];
+        const hit = wanted ? items.find((item) => item && item.kind === wanted) : items[0];
+        if (hit) return hit;
+        const own = ownMediaItem(up, upDef, wanted || outKind);
+        if (own) return own;
+        const specs = upDef ? {...(upDef.input.required || {}), ...(upDef.input.optional || {})} : {};
+        for (const upName of Object.keys(specs)) {
+          if (!Array.isArray(up.inputs ? up.inputs[upName] : undefined)) continue;
+          const deeper = visit(fromId, upName, wanted, depth + 1);
+          if (deeper) return deeper;
+        }
+        return null;
+      } finally {
+        // 回溯时释放，兄弟分支才能各自走满自己的三跳。
+        seen.delete(fromId);
+      }
+    };
+    return visit(nodeId, slotName, kindWanted, 0);
   }
 
   /**
@@ -2285,6 +3451,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const onToggleNodes = pick('onToggleNodes');
     const onRefresh = pick('onRefresh');
     const onClose = pick('onClose');
+    // 级联删除的入口：删记录会连它名下全部产物一起删（服务端 deletion.js 负责，回收站可找回）。
+    const onDelete = pick('onDelete');
     // 详情不再画图：图是画布的事，这里只给一张可读的节点表 + 一个「载入画布」入口。
     const onLoadCanvas = pick('onLoadCanvas');
 
@@ -2336,6 +3504,13 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           onClick: () => onLoadCanvas(record),
         }, '载入画布')
         : null,
+      h('button', {
+        key: 'del', type: 'button', className: 'cfs-btn',
+        style: {marginLeft: 'auto', opacity: options.busy === true ? 0.5 : 1},
+        title: '删除这条记录，并删掉它名下的全部产物（含中间产物；7 天内可从回收站找回）',
+        disabled: options.busy === true,
+        onClick: () => onDelete(promptId),
+      }, '删除记录'),
       h('button', {key: 'close', type: 'button', className: 'cfs-btn', onClick: () => onClose(promptId)}, '关闭'));
 
     const flatParams = params === null
@@ -2708,6 +3883,22 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         onChange: (event) => onChange(event.target.value)},
         options.length === 0 ? h('option', {value: ''}, '（无选项）') : null,
         options.map((option) => h('option', {key: option, value: option}, option)));
+    }
+    if (field.type === 'json' && field.jsonText !== undefined) {
+      // 值是 JSON 文本的字段（regions_data 这类）：树编辑，提交形状仍是字符串。
+      return h(JsonTextTree, {
+        text: value, onChange, mode: field.jsonText,
+        maxNodes: 600,
+      });
+    }
+    if (field.type === 'json') {
+      // 结构化参数：级联树直接编辑 / 原始 JSON 双视图，值原样交给提交层。
+      return h(JsonTree, {
+        value, onChange,
+        rootKind: field.rootKind === 'array' ? 'array' : 'object',
+        maxDepth: Number.isInteger(field.maxDepth) && field.maxDepth > 0 ? field.maxDepth : undefined,
+        maxNodes: 600,
+      });
     }
     if (field.type === 'loras') {
       return h(LoraField, {field, value, onChange,
@@ -3239,7 +4430,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
    * 原实现是每个视频格子都用一个 src 直指原文件的 <video>，一开图库就是几百个并发请求
    * 去拉几十 MB 的 mp4（preload=metadata 也会真发请求）。
    */
-  function GalleryCell({item, selected, onOpen, onDelete}) {
+  const GalleryCell = memo(function GalleryCell({item, selected, checked, selectMode, onOpen, onDelete, onCheck}) {
     const boxRef = useRef(null);
     const [near, setNear] = useState(false);
     const [videoReady, setVideoReady] = useState(false);
@@ -3256,38 +4447,74 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     }, []);
     const isVideo = item.kind === 'video';
     const sizeText = formatBytes(item.size);
+    const when = String(item.mtime || '').slice(0, 19).replace('T', ' ');
     return h('div', {
       ref: boxRef,
-      className: 'cfs-gitem' + (selected ? ' on' : ''),
-      title: item.taskId + ' · ' + String(item.mtime || '').slice(0, 19).replace('T', ' ')
-        + (sizeText ? ' · ' + sizeText : ''),
-      onClick: () => onOpen(item),
+      className: 'cfs-gitem' + (selected ? ' on' : '') + (checked ? ' checked' : '') + (selectMode ? ' picking' : ''),
+      role: 'listitem',
     },
-      isVideo
-        ? (videoReady
-          ? h('video', {key: 'v', className: 'cfs-gthumb', src: item.url, muted: true, playsInline: true, preload: 'metadata'})
-          : h('div', {key: 'p', className: 'cfs-gph'},
-            h('span', {key: 'pl', className: 'cfs-gplay'}, '▶'),
-            h('button', {key: 'b', className: 'cfs-gload',
-              onClick: (event) => { event.stopPropagation(); setVideoReady(true); }}, '加载预览')))
-        : (near
-          ? h('img', {key: 'i', className: 'cfs-gthumb', src: item.url, alt: item.taskId, loading: 'lazy', decoding: 'async'})
-          : h('div', {key: 'p', className: 'cfs-gph'})),
+      // 打开预览是一个真正的 <button>：Tab 能到，Enter / Space 能开（原来整格是 div+onClick）。
+      // 选择模式下它变成「选它」：整格任意位置点击都只切选中，绝不打开预览。
+      h('button', {
+        type: 'button',
+        className: 'cfs-gopen',
+        title: selectMode
+          ? (checked ? '已选中：点一下取消（Shift 连选）' : '点一下选中（Shift 连选）')
+          : item.taskId + ' · ' + when + (sizeText ? ' · ' + sizeText : '') + '（Enter 打开预览）',
+        'aria-label': (selectMode ? '选择 ' : '') + (isVideo ? '视频 ' : '图像 ') + item.taskId + ' ' + when + (checked ? '（已选中）' : ''),
+        onClick: (event) => (selectMode ? onCheck(item, event) : onOpen(item)),
+      },
+        isVideo
+          ? (videoReady
+            ? h('video', {key: 'v', className: 'cfs-gthumb', src: item.url, muted: true, playsInline: true, preload: 'metadata'})
+            : h('div', {key: 'p', className: 'cfs-gph'},
+              h('span', {key: 'pl', className: 'cfs-gplay'}, '▶'),
+              h('span', {key: 'b', role: 'button', tabIndex: 0, className: 'cfs-gload',
+                title: selectMode ? '选择模式下点这里也算选中' : '加载视频预览',
+                // 外层 .cfs-gopen 本身是 <button>：<button> 里再嵌 <button> 是非法 HTML，
+                // 浏览器会拆节点、React 会告警，内层点击行为也不可预测。这里用 span 模拟按钮。
+                onClick: (event) => {
+                  event.stopPropagation();
+                  // 选择模式里这个按钮不抢点击：仍然只切选中。
+                  if (selectMode) onCheck(item, event);
+                  else setVideoReady(true);
+                },
+                onKeyDown: (event) => {
+                  if (event.key !== 'Enter' && event.key !== ' ') return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (selectMode) onCheck(item, event);
+                  else setVideoReady(true);
+                }}, selectMode ? '选择' : '加载预览')))
+          : (near
+            ? h('img', {key: 'i', className: 'cfs-gthumb', src: item.url, alt: '', loading: 'lazy', decoding: 'async'})
+            : h('div', {key: 'p', className: 'cfs-gph'}))),
       item.source === 'canvas' ? h('span', {key: 'tag', className: 'cfs-gtag'}, '画布') : null,
       sizeText ? h('span', {key: 'sz', className: 'cfs-gsz'}, sizeText) : null,
-      // 删除只在悬停时出现：平时不打扰浏览，误触面积也小。
-      onDelete
-        ? h('button', {key: 'del', type: 'button', className: 'cfs-gdel', title: '删除这条产物（文件与参数侧车）',
+      // 勾选框只在选择模式下出现（进入方式：点工具条上的「全选」）。
+      selectMode
+        ? h('button', {key: 'chk', type: 'button',
+          className: 'cfs-gcheck' + (checked ? ' on' : ''),
+          title: checked ? '取消选择（Shift 连选）' : '选择这条（Shift 连选）',
+          'aria-pressed': checked,
+          'aria-label': (checked ? '取消选择 ' : '选择 ') + item.taskId,
+          onClick: (event) => { event.stopPropagation(); onCheck(item, event); }}, checked ? '✓' : '')
+        : null,
+      // 单条删除按钮不在选择模式里出现：那会儿点哪儿都只该改选中，避免误删。
+      !selectMode && onDelete
+        ? h('button', {key: 'del', type: 'button', className: 'cfs-gdel',
+          title: '删除这条产物（文件与参数侧车），5 秒内可撤销',
+          'aria-label': '删除 ' + item.taskId,
           onClick: (event) => { event.stopPropagation(); onDelete(item); }}, '✕')
         : null);
-  }
+  });
 
   /**
    * 图库详情面板：有侧车就回填参数；没有侧车（创作台之前的产物）就诚实地说没记录，
    * 并给「用当前配方的默认值生成」——切到创作台、选中该 kind 最接近的配方，参数是
    * 配方默认值，不假装恢复了这条产物的参数。
    */
-  function GalleryPanel({pick, meta, onReuse, onDefaults, onOpenViewer}) {
+  function GalleryPanel({pick, meta, onReuse, onDefaults, onOpenViewer, onRecover, recovering, recovery}) {
     const kind = pick && pick.kind === 'video' ? 'video' : 'image';
     const taskId = String((pick && pick.taskId) || '');
     const canvasSource = Boolean(pick && pick.source === 'canvas');
@@ -3309,15 +4536,28 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         ? h('video', {className: 'cfs-gpv', src: pick && pick.url, muted: true, playsInline: true, preload: 'metadata'})
         : h('img', {className: 'cfs-gpv', src: pick && pick.url, alt: taskId, loading: 'lazy'}),
       meta === null
-        ? h('div', {className: 'cfs-rhint cfs-warn'},
-          canvasSource
-            ? '画布产物没有参数侧车（ComfyUI 直接落盘），prompt / 尺寸 / 种子都无从回填。'
-            : '该产物生成于创作台之前，没有记录参数：prompt / 尺寸 / 种子都无从回填。')
+        ? h('div', {},
+          h('div', {className: 'cfs-rhint cfs-warn'},
+            canvasSource
+              ? '画布产物没有参数侧车（ComfyUI 直接落盘）：可从运行记录或 PNG 内嵌的 prompt 反查。'
+              : '该产物生成于创作台之前，没有记录参数：可从运行记录或 PNG 内嵌的 prompt 反查。'),
+          recovery === null || recovery === undefined
+            ? null
+            : h('div', {className: 'cfs-rhint' + (recovery.ok ? '' : ' cfs-warn')},
+              (recovery.ok ? '✓ ' : '× ') + String(recovery.note || '')
+                + (recovery.ok && recovery.workflow ? ' · ' + Object.keys(recovery.workflow).length + ' 节点' : '')
+                + (recovery.ok && recovery.recipe ? ' · 配方 ' + recovery.recipe : '')))
         : h('pre', {className: 'cfs-params'}, JSON.stringify(meta.params, null, 2)),
       h('div', {style: {display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap'}},
         meta === null
-          ? h('button', {className: 'cfs-btn p', onClick: () => onDefaults(kind)}, '用当前配方的默认值生成')
+          ? h('button', {className: 'cfs-btn p', disabled: recovering,
+            title: '按运行记录 → PNG 内嵌 prompt → 参数侧车的顺序找回这条产物的节点图',
+            onClick: () => { if (onRecover) onRecover(pick); }},
+            recovering ? '反查中…' : '从产物反查工作流')
           : h('button', {className: 'cfs-btn p', onClick: () => onReuse(pick)}, '用这些参数再生成'),
+        meta === null
+          ? h('button', {className: 'cfs-btn', onClick: () => onDefaults(kind)}, '用当前配方的默认值生成')
+          : null,
         h('a', {className: 'cfs-btn', href: (pick && pick.url) || '#', target: '_blank', rel: 'noreferrer'}, '打开原文件'),
         elapsed === undefined
           ? null
@@ -3398,6 +4638,8 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   }
 
   function Page() {
+    // 主题：auto 跟随系统，dark / light 手动锁定；切换只改根节点 data-theme。
+    const [themePref, themeResolved, cycleTheme] = useTheme();
     const [status, setStatus] = useState(undefined);
     const [nodes, setNodes] = useState({});
     // 画布当前承载的运行（从队列/记录载入时设置）：节点高亮、进度与产物都按它取。
@@ -3468,12 +4710,17 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const [galleryKind, setGalleryKind] = useState('all');
     const [gallerySel, setGallerySel] = useState('');
     const [galleryBusy, setGalleryBusy] = useState(false);
+    // 首次加载 / 刷新 / 失败三态分开：刷新时不清空已有内容（清空会让整张网格闪一下）。
+    const [galleryError, setGalleryError] = useState('');
+    const [galleryLoaded, setGalleryLoaded] = useState(false);
     // UX pass：图库搜索 / 抽屉折叠 + 两条可拖拽面板尺寸。尺寸与折叠都从 localStorage
     // 恢复，缺值 / 坏值一律退回默认值（readSize / clamp* 负责兜底）。
+    // 输入值立即响应、过滤值滞后 120ms（打字不卡）；两者不同就是「正在筛」。
+    const [galleryQueryInput, setGalleryQueryInput] = useState('');
     const [galleryQuery, setGalleryQuery] = useState('');
     const [galleryFolded, setGalleryFolded] = useState(() => readFlag(GALLERY_FOLD_KEY, false));
     // 图库分类/排序/分页：排序、时间范围、来源、分组都持久化（readText/readFlag 兜底坏值），
-    // 分页与任务记录的 jobShown 同风格——每次进来从头显示 60 条。
+    // 分页与运行记录同风格（页码 + 每页条数）：每次进来从头显示 60 条。
     const [gallerySort, setGallerySort] = useState(() => {
       const stored = readText(GALLERY_SORT_KEY, 'new');
       return GALLERY_SORTS.includes(stored) ? stored : 'new';
@@ -3486,14 +4733,46 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       const stored = readText(GALLERY_SOURCE_KEY, 'all');
       return GALLERY_SOURCES.includes(stored) ? stored : 'all';
     });
+    const [galleryLink, setGalleryLink] = useState(() => {
+      const stored = readText(GALLERY_LINK_KEY, 'all');
+      return GALLERY_LINKS.includes(stored) ? stored : 'all';
+    });
     const [galleryGroup, setGalleryGroup] = useState(() => readFlag(GALLERY_GROUP_KEY, false));
-    const [galleryShown, setGalleryShown] = useState(GALLERY_PAGE_SIZE);
+    // 分页状态全部来自服务端：page / pages / total / facets 都由 GET gallery 返回。
+    const [galleryPageIndex, setGalleryPageIndex] = useState(1);
+    const [galleryPages, setGalleryPages] = useState(1);
+    const [galleryTotal, setGalleryTotal] = useState(0);
+    const [galleryTotalAll, setGalleryTotalAll] = useState(0);
+    const [galleryPageSize, setGalleryPageSize] = useState(GALLERY_PAGE_SIZE);
+    // 选择模式：只有点了工具条上的「全选」才进来。进来后格子才长勾选框、整格点击只切选中。
+    const [gallerySelectMode, setGallerySelectMode] = useState(false);
+    const [galleryFacets, setGalleryFacets] = useState({
+      kindCount: {all: 0, image: 0, video: 0},
+      sourceCount: {all: 0, recipe: 0, canvas: 0, nometa: 0},
+      rangeCount: {all: 0, today: 0, '7d': 0, '30d': 0},
+      linkCount: {all: 0, linked: 0, unlinked: 0},
+    });
+    // 手动刷新 / 删除后补位：递增它就会重跑同一次请求。
+    const [galleryReloadToken, setGalleryReloadToken] = useState(0);
+    const galleryReqSeq = useRef(0);
     // 来源/时间/分组这些「低频筛选」收进抽屉，主行只留类型、搜索、排序、刷新。
     const [galleryFilterOpen, setGalleryFilterOpen] = useState(false);
     const [galleryView, setGalleryView] = useState(null);
+    // 批量删除：选择模式 + 已勾选的产物（按 file 绝对路径去重，画布产物与 DSH 产物不会撞）。
+    const [galleryChecked, setGalleryChecked] = useState([]);
+    // Shift 连选的锚点（file）：不参与渲染，放 ref。
+    const galleryAnchorRef = useRef('');
+    // 待执行的删除：file → {timer, item, index}。乐观移除 + 5 秒撤销窗口。
+    const galleryTrashRef = useRef(new Map());
+    // 反查结果按 file 缓存：关掉详情再点回来不用重复请求。
+    const [galleryRecovery, setGalleryRecovery] = useState({});
+    const [galleryRecovering, setGalleryRecovering] = useState(false);
     // 预览浮窗的拖动位置：null = 居中；拖动过就记住视口坐标，避免挡住 DSH 的其它区域。
     const [galleryViewPos, setGalleryViewPos] = useState(null);
     const gvDragRef = useRef(null);
+    // 预览浮层的焦点管理：容器（做焦点陷阱）、打开它的元素（关闭后还原焦点）。
+    const galleryViewBoxRef = useRef(null);
+    const galleryViewReturnRef = useRef(null);
     const [sidebarWidth, setSidebarWidth] = useState(() => clampSidebarWidth(readSize(SIDEBAR_STORE_KEY, SIDEBAR_DEFAULT)));
     const [bottomHeight, setBottomHeight] = useState(() => clampBottomHeight(readSize(BOTTOM_STORE_KEY, BOTTOM_DEFAULT)));
     const [prefill, setPrefill] = useState(null);
@@ -3501,7 +4780,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     // Task 10：任务记录的搜索 / 分页 / 两组折叠；图库的「包含画布产物」开关。
     // 折叠与开关都从 localStorage 恢复，缺值 / 坏值退回「展开 / 关」（readFlag 兜底）。
     const [jobQuery, setJobQuery] = useState('');
-    const [jobShown, setJobShown] = useState(JOB_PAGE_SIZE);
+    // 运行记录改成真分页（与图库同一套翻页手感）：页码从 1 起，每页条数可调。
+    const [runPageIndex, setRunPageIndex] = useState(1);
+    const [runPageSize, setRunPageSize] = useState(JOB_PAGE_SIZE);
     const [jobAllFolded, setJobAllFolded] = useState(() => readFlag(JOB_ALL_FOLD_KEY, false));
 
     const [galleryCanvas, setGalleryCanvas] = useState(() => readFlag(GALLERY_CANVAS_KEY, false));
@@ -3528,6 +4809,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const clipRef = useRef(null);
     const fileRef = useRef(null);
     const toastTimer = useRef(0);
+    // toast 的最新值放 ref：撤销按钮的回调用它取当前动作，不必把 notify 包进依赖。
+    const toastRef = useRef(null);
+    const toastSeq = useRef(0);
     const valueTimer = useRef(0);
     const saveRef = useRef(() => {});
     const nameRef = useRef(name);
@@ -3586,15 +4870,29 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       writeSize(BOTTOM_STORE_KEY, BOTTOM_DEFAULT);
     }
 
-    function notify(message, kind) {
-      setToast({message, kind: kind || 'ok'});
+    /**
+     * 提示条。action 给一个按钮（删除后的「撤销」），停留时长跟着撤销窗口走；
+     * 没有 action 时仍是 3 秒（错误 7 秒）。带自增 id：同一条文案连点两次也重新计时。
+     */
+    function notify(message, kind, action) {
       clearTimeout(toastTimer.current);
-      toastTimer.current = setTimeout(() => setToast(null), kind === 'err' ? 7000 : 3000);
+      toastRef.current = {
+        id: (toastSeq.current += 1),
+        message,
+        kind: action === undefined ? (kind || 'ok') : 'undo',
+        ...(action === undefined ? {} : {action}),
+      };
+      setToast(toastRef.current);
+      toastTimer.current = setTimeout(() => setToast(null), action === undefined ? (kind === 'err' ? 7000 : 3000) : 5200);
     }
 
     useEffect(() => () => {
       clearTimeout(toastTimer.current);
       clearTimeout(valueTimer.current);
+      // 还没到点的删除要在卸载前立刻提交：删除意图已经表达过，不能因为切面板就悄悄取消。
+      const batches = new Set();
+      for (const entry of galleryTrashRef.current.values()) batches.add(entry.batchId);
+      for (const batchId of batches) void commitGalleryDelete(batchId);
     }, []);
 
     function pushUndo() {
@@ -3694,6 +4992,30 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     }
 
     /**
+     * 删一条运行记录（POST runs/delete）：服务端会先 cancel、再清 tombstone 清单里的产物、
+     * 最后删记录。确认框把后果说清楚，删完同步刷新图库（产物已经不在盘上了）。
+     */
+    async function deleteRunRecord(pid) {
+      const id = String(pid === undefined || pid === null ? '' : pid);
+      if (id === '') return;
+      const ask = typeof window !== 'undefined' && typeof window.confirm === 'function'
+        ? window.confirm('删除这条任务记录？\n\n它名下的所有产物（含中间产物）会一起删除；\n7 天内可以在图库的回收站里找回。')
+        : true;
+      if (!ask) return;
+      try {
+        const result = await api('POST', 'runs/delete', {id});
+        const count = result && Array.isArray(result.deletedOutputs) ? result.deletedOutputs.length : 0;
+        notify('已删除记录，并清掉 ' + count + ' 个产物');
+        setRunSel('');
+        setRunDetail(null);
+        await loadRuns();
+        setGalleryReloadToken((n) => n + 1);
+      } catch (error) {
+        notify('删除失败：' + (error && error.message ? error.message : String(error)), 'err');
+      }
+    }
+
+    /**
      * 运行详情：GET run?id= —— 只读服务端持久化的那条记录，不碰 ComfyUI 的 live /history。
      * quiet=true 用于「运行中」的刷新：不清屏，失败了也保留上一份记录。
      */
@@ -3738,22 +5060,53 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
      * 图库：GET gallery?limit=200&kind=&canvas=1 → 网格。kind 为空表示「全部」。
      * canvas 不传就沿用面板上的开关状态；只有开关打开才追加画布产物（默认关，行为不变）。
      */
-    async function loadGallery(kind, canvas, fresh) {
-      const wanted = kind === 'image' || kind === 'video' ? kind : 'all';
-      const withCanvas = canvas === undefined ? galleryCanvas === true : canvas === true;
+    /**
+     * 拉当前页。筛选 / 排序 / 分页全部拼进查询串交给服务端——前端不再对整库做过滤排序。
+     * 请求序号防竞态：连点筛选时先发的请求回来晚了，也不能覆盖后点的结果。
+     */
+    async function loadGallery(options = {}) {
+      // 有待删批次就先落盘：撤销窗口里服务端还没删，直接请求会把它们又拉回来。
+      if (galleryTrashRef.current.size > 0) await flushPendingGalleryDeletes();
+      const seq = (galleryReqSeq.current += 1);
+      const query = [
+        'page=' + encodeURIComponent(String(galleryPageIndex)),
+        'limit=' + encodeURIComponent(String(galleryPageSize)),
+        // 「全部」按老约定不发这个参数：空 = 全部，后端不会因为收到 all 而挑刺。
+        ...(galleryKind === 'all' ? [] : ['kind=' + encodeURIComponent(galleryKind)]),
+        'source=' + encodeURIComponent(gallerySource),
+        ...(galleryLink === 'all' ? [] : ['link=' + encodeURIComponent(galleryLink)]),
+        'range=' + encodeURIComponent(galleryRange),
+        'sort=' + encodeURIComponent(gallerySort),
+        ...(galleryQuery.trim() === '' ? [] : ['q=' + encodeURIComponent(galleryQuery.trim())]),
+        ...(galleryCanvas ? ['canvas=1'] : []),
+        ...(options.fresh === true ? ['fresh=1'] : []),
+      ].join('&');
       setGalleryBusy(true);
+      setGalleryError('');
       try {
-        const data = await api('GET', 'gallery?limit=200'
-          + (wanted === 'all' ? '' : '&kind=' + wanted)
-          + (withCanvas ? '&canvas=1' : '')
-          + (fresh === true ? '&fresh=1' : ''));
+        const data = await api('GET', 'gallery?' + query);
+        if (seq !== galleryReqSeq.current) return;
         setGallery(data && Array.isArray(data.items) ? data.items : []);
+        setGalleryPages(Number.isFinite(data && data.pages) ? data.pages : 1);
+        setGalleryTotal(Number.isFinite(data && data.total) ? data.total : 0);
+        setGalleryTotalAll(Number.isFinite(data && data.totalAll) ? data.totalAll : 0);
+        if (data && data.facets && typeof data.facets === 'object') setGalleryFacets(data.facets);
+        // 服务端会把越界页夹回最后一页：本地页码跟着走，否则「下一页」会一直请求同一个值。
+        if (Number.isFinite(data && data.page) && data.page !== galleryPageIndex) setGalleryPageIndex(data.page);
+        setGalleryLoaded(true);
       } catch (error) {
-        notify('图库加载失败：' + error.message, 'err');
+        // 失败不再只弹一条会消失的 toast：错误留在网格位置，并给重试。
+        if (seq === galleryReqSeq.current) setGalleryError(error && error.message ? error.message : String(error));
       } finally {
-        setGalleryBusy(false);
+        if (seq === galleryReqSeq.current) setGalleryBusy(false);
       }
     }
+
+    // 任何筛选 / 排序 / 页码 / 每页条数变化，以及手动刷新，都只走这一处请求。
+    useEffect(() => {
+      void loadGallery();
+    }, [galleryPageIndex, galleryPageSize, galleryKind, gallerySource, galleryLink, galleryRange,
+      gallerySort, galleryQuery, galleryCanvas, galleryReloadToken]);
 
     /**
      * 回填参数：把侧车里的 params 按配方的 bind 写进对应节点的 inputs，再载入画布。
@@ -3811,30 +5164,276 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     }
 
     /** 打开大图/播放器预览：底部详情与预览浮层共享同一个选中态，两处永远一致。 */
-    /** 删除一条产物：媒体文件 + 参数侧车一起删，不可恢复，所以先确认。 */
-    async function removeGalleryItem(item) {
-      if (!item || typeof item.file !== 'string' || item.file.trim() === '') {
-        notify('这条产物没有可删除的文件路径', 'err');
+    /**
+     * 删除 = 乐观移除 + 5 秒撤销窗口，不再先弹 window.confirm：
+     * 1) 格子立刻从网格消失（连续删几张，不必每张点一次确认）；
+     * 2) 提示条上给「撤销」，5 秒内点了就按原索引放回来；
+     * 3) 窗口结束才真正发请求；失败（含批量的部分失败）原位还原并说明原因。
+     * 删除后也不再整表重载——网格不闪、滚动位置不动、预览不无故关闭。
+     */
+    const GALLERY_UNDO_MS = 5000;
+
+    function galleryBaseName(file) {
+      return String(file || '').split(/[\\/]/).pop() || '';
+    }
+
+    /** 按记录下来的原索引插回：同时撤销多条也不会错位。 */
+    function galleryRestore(entries) {
+      if (entries.length === 0) return;
+      setGallery((prev) => {
+        const next = prev.slice();
+        for (const entry of entries.slice().sort((a, b) => a.index - b.index)) {
+          // 跨页占位没有本地条目（index<0），插回去只会在本页多出一格假数据。
+          if (entry.extra === true || entry.index < 0) continue;
+          if (next.includes(entry.item)) continue;
+          next.splice(Math.min(entry.index, next.length), 0, entry.item);
+        }
+        return next;
+      });
+    }
+
+    /** 立即结算所有待删批次（翻页、筛选、刷新之前调用）。 */
+    async function flushPendingGalleryDeletes() {
+      const batches = new Set();
+      for (const entry of galleryTrashRef.current.values()) batches.add(entry.batchId);
+      for (const batchId of batches) await commitGalleryDelete(batchId);
+    }
+
+    async function commitGalleryDelete(batchId) {
+      const entries = [];
+      for (const [file, entry] of [...galleryTrashRef.current]) {
+        if (entry.batchId !== batchId) continue;
+        clearTimeout(entry.timer);
+        galleryTrashRef.current.delete(file);
+        entries.push({...entry, file});
+      }
+      if (entries.length === 0) return;
+      try {
+        if (entries.length === 1) {
+          const data = await api('POST', 'gallery/delete', {file: entries[0].file, taskId: entries[0].item.taskId});
+          if (data && data.ok === false) throw new Error(String(data.error || '后端拒绝删除'));
+          setGalleryReloadToken((token) => token + 1);
+          return;
+        }
+        const data = await api('POST', 'gallery/delete', {
+          files: entries.map((entry) => ({file: entry.file, taskId: entry.item.taskId})),
+        });
+        const failed = Array.isArray(data && data.failed) ? data.failed : [];
+        const gone = new Set(Array.isArray(data && data.deleted) ? data.deleted : []);
+        const keep = entries.filter((entry) => !gone.has(entry.file)
+          || failed.some((item) => item && item.file === entry.file));
+        if (keep.length > 0) {
+          setGalleryTotal((prev) => prev + keep.length);
+          setGalleryReloadToken((token) => token + 1);
+          const first = failed[0];
+          notify('有 ' + keep.length + ' 条没删掉，已还原'
+            + (first ? '：' + String(first.error || '未知原因') : ''), 'err');
+        } else {
+          // 全删成功：本页少了几条，服务端 offset 已经变了，重拉一页把尾部补上。
+          setGalleryReloadToken((token) => token + 1);
+        }
+      } catch (error) {
+        // 失败：总数加回来，列表重拉。不插回数组——这 5 秒里可能已经翻页/换筛选，插错页更糟。
+        setGalleryTotal((prev) => prev + entries.length);
+        setGalleryReloadToken((token) => token + 1);
+        notify('删除失败，已还原：' + (error && error.message ? error.message : String(error)), 'err');
+      }
+    }
+
+    /**
+     * 删除入口（单条与批量共用一条路径）。
+     * 单条与批量的差别只在提示文案：批量说「N 条」，单条说文件名。
+     */
+    function removeGalleryItems(items, extraFiles) {
+      const list = (Array.isArray(items) ? items : [])
+        .filter((item) => item && typeof item.file === 'string' && item.file !== '');
+      // 勾选是按 file 记的，切页后仍然保留：这些不在本页的也要一起删，
+      // 否则「删除 5 条」实际只删本页那 2 条。后端能按 file 反推 taskId 连带删侧车。
+      const extras = (Array.isArray(extraFiles) ? extraFiles : [])
+        .filter((file) => typeof file === 'string' && file !== '');
+      const count = list.length + extras.length;
+      if (count === 0) { notify('没有可删除的产物', 'err'); return; }
+      const batchId = 'del-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+      const files = new Set([...list.map((item) => item.file), ...extras]);
+      const indexOf = new Map();
+      for (const [index, item] of gallery.entries()) indexOf.set(item.file, index);
+
+      // 界面先响应：网格立即少掉这几格，勾选与选中态一起收敛。
+      setGallery((prev) => prev.filter((item) => !files.has(item.file)));
+      setGalleryChecked((prev) => prev.filter((file) => !files.has(file)));
+      if (galleryPick !== undefined && files.has(String(galleryPick.file || ''))) setGallerySel('');
+      // 正在预览的这条被删：切到它位置上的下一张（没有就上一张），不要粗暴关窗。
+      if (galleryView !== null && files.has(String(galleryView.file || ''))) {
+        const at = galleryVisible.findIndex((item) => item.file === galleryView.file);
+        const next = at >= 0 ? (galleryVisible[at + 1] || galleryVisible[at - 1]) : undefined;
+        if (next) { setGalleryView(next); setGallerySel(next.taskId); } else { closeGalleryView(); }
+      }
+
+      // 总数跟着减：分页条马上显示「共 N 项」的正确值。
+      setGalleryTotal((prev) => Math.max(0, prev - count));
+      // 本页被删空：有上一页就退一页；还在第一页但后面有页，就重新拉一页补位。
+      const remaining = galleryPage.length - list.length;
+      if (remaining <= 0 && galleryPageIndex > 1) {
+        setGalleryPageIndex(galleryPageIndex - 1);
+      } else if (remaining <= 0 && galleryPageIndex === 1 && galleryPages > 1) {
+        setGalleryReloadToken((token) => token + 1);
+      }
+      const armTimer = (file, entry) => {
+        // 同一个文件再次进入待删（撤销后又删一次）：旧 timer 必须清掉，否则会提前提交。
+        const previous = galleryTrashRef.current.get(file);
+        if (previous !== undefined) clearTimeout(previous.timer);
+        galleryTrashRef.current.set(file, {
+          ...entry,
+          batchId,
+          timer: setTimeout(() => { void commitGalleryDelete(batchId); }, GALLERY_UNDO_MS),
+        });
+      };
+      for (const item of list) {
+        armTimer(item.file, {item, index: indexOf.get(item.file) ?? 0});
+      }
+      for (const file of extras) {
+        // 占位条目：commit 只用到 file，撤销时靠重拉把服务端那条拿回来。
+        armTimer(file, {item: {file}, index: -1, extra: true});
+      }
+      const label = count === 1
+        ? '「' + (galleryBaseName(list[0] ? list[0].file : extras[0]) || '1 条产物') + '」'
+        : count + ' 条产物';
+      notify('已删除 ' + label, undefined, {
+        label: '撤销',
+        onClick: () => {
+          const restored = [];
+          for (const [file, entry] of [...galleryTrashRef.current]) {
+            if (entry.batchId !== batchId) continue;
+            clearTimeout(entry.timer);
+            galleryTrashRef.current.delete(file);
+            restored.push(entry);
+          }
+          if (restored.length === 0) {
+            // 这些条目已经被 flush 真删掉了：说清楚，别弹一句「已撤销」骗人。
+            notify('撤销窗口已结束：这批已经删掉了', 'err');
+            return;
+          }
+          galleryRestore(restored);
+          setGalleryTotal((prev) => prev + restored.length);
+          // 跨页那部分没有本地对象可插回，重拉一页最准。
+          setGalleryReloadToken((token) => token + 1);
+          notify('已撤销删除（' + restored.length + ' 条）');
+        },
+      });
+    }
+
+    /** 单条删除就是「只勾了一条」的批量删除，走同一条路径。 */
+    function removeGalleryItem(item) {
+      removeGalleryItems([item]);
+    }
+
+    /**
+     * 勾选 / 取消一条。Shift 连选：以上次点的那条为锚点，按当前筛选顺序整段选上或取消，
+     * 删「这一屏的十几张」不用点十几次。file 是唯一键（画布产物的 taskId 带子目录）。
+     */
+    function toggleGalleryCheck(item, event) {
+      const file = item && typeof item.file === 'string' ? item.file : '';
+      if (file === '') return;
+      const order = galleryVisible.map((entry) => (entry && typeof entry.file === 'string' ? entry.file : ''));
+      const anchor = galleryAnchorRef.current;
+      if (event && event.shiftKey && anchor !== '' && order.includes(anchor) && order.includes(file)) {
+        const from = order.indexOf(anchor);
+        const to = order.indexOf(file);
+        const range = order.slice(Math.min(from, to), Math.max(from, to) + 1).filter((key) => key !== '');
+        setGalleryChecked((prev) => {
+          const set = new Set(prev);
+          const allIn = range.every((key) => set.has(key));
+          for (const key of range) { if (allIn) set.delete(key); else set.add(key); }
+          return [...set];
+        });
         return;
       }
-      const name = String(item.file).split(/[\\/]/).pop() || String(item.taskId || '');
-      const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
-        ? window.confirm('删除「' + name + '」？\n文件与参数侧车会一起删掉，不可恢复。')
-        : true;
-      if (!proceed) return;
+      setGalleryChecked((prev) => (prev.includes(file) ? prev.filter((key) => key !== file) : prev.concat(file)));
+      galleryAnchorRef.current = file;
+    }
+
+    /** 全选当前页（分页之后一页就是一次操作的边界）。 */
+    function checkAllVisible() {
+      setGalleryChecked(galleryVisible
+        .map((item) => (item && typeof item.file === 'string' ? item.file : ''))
+        .filter((file) => file !== ''));
+    }
+
+    function clearGalleryChecks() {
+      setGalleryChecked([]);
+      galleryAnchorRef.current = '';
+    }
+
+    /** 进入选择模式并全选本页：工具条上的「全选」就是唯一入口。 */
+    function enterGallerySelect() {
+      setGallerySelectMode(true);
+      checkAllVisible();
+    }
+
+    /** 退出选择模式：清空勾选，格子回到「点击预览」。 */
+    function exitGallerySelect() {
+      setGallerySelectMode(false);
+      clearGalleryChecks();
+    }
+
+    /** 选择模式内的「全选 / 取消全选」：本页已全选就反向取消，否则全选本页。 */
+    function toggleSelectAllVisible() {
+      const visible = galleryVisible
+        .map((item) => (item && typeof item.file === 'string' ? item.file : ''))
+        .filter((file) => file !== '');
+      const set = new Set(galleryChecked);
+      const allIn = visible.length > 0 && visible.every((file) => set.has(file));
+      if (allIn) setGalleryChecked((prev) => prev.filter((file) => !visible.includes(file)));
+      else checkAllVisible();
+    }
+
+    /**
+     * 从产物反查工作流：运行记录（画布任务也在里面，带完整 API 图）→ PNG 内嵌 prompt → 侧车。
+     * 拿到节点图就直接载入画布；只有配方与参数时交给配方的参数回填。
+     */
+    async function recoverGalleryItem(item) {
+      if (!item || typeof item.file !== 'string' || item.file.trim() === '') return;
+      const file = item.file;
+      setGalleryRecovering(true);
       try {
-        const data = await api('POST', 'gallery/delete', {file: item.file, taskId: item.taskId});
-        notify('已删除 ' + name + (data && data.metaDeleted ? '（含参数侧车）' : ''));
-        if (gallerySel === item.taskId) setGallerySel('');
-        if (galleryView !== null && galleryView.taskId === item.taskId) closeGalleryView();
-        loadGallery(undefined, undefined, true);
+        const data = await api('POST', 'gallery/recover', {file, taskId: item.taskId});
+        setGalleryRecovery((prev) => ({...prev, [file]: data}));
+        if (!data || data.ok !== true) {
+          notify('反查不到这条产物的工作流：'
+            + String((data && data.note) || '没有运行记录，也没有内嵌 prompt'), 'err');
+          return;
+        }
+        const workflow = data.workflow;
+        if (workflow === null || typeof workflow !== 'object' || Object.keys(workflow).length === 0) {
+          // 只有配方 + 参数：节点图从配方取，参数按反查到的回填。
+          if (typeof data.recipe === 'string' && data.recipe !== '') {
+            const applied = await applyRecipeParams(data.recipe, data.params);
+            if (applied) notify('已按反查到的配方「' + data.recipe + '」回填参数并载入画布');
+          } else {
+            notify('反查到参数但没有节点图，也没有配方 id：无从载入画布', 'err');
+          }
+          return;
+        }
+        const label = '反查 ' + String(item.taskId || '').slice(0, 8);
+        const ok = openWorkflowOnCanvas(workflow, label, {promptId: data.promptId || '', record: null});
+        if (ok) {
+          setShowBottom(false);
+          notify('已把反查到的节点图载入画布（' + String(data.note || '') + '）');
+        } else {
+          notify('反查到的节点图里没有可用的节点', 'err');
+        }
       } catch (error) {
-        notify('删除失败：' + error.message, 'err');
+        notify('反查失败：' + error.message, 'err');
+      } finally {
+        setGalleryRecovering(false);
       }
     }
 
     function openGalleryViewer(item) {
       if (!item) return;
+      // 记下是谁打开的：关掉预览时焦点要回到那个格子，键盘用户才不会掉到页面顶上。
+      galleryViewReturnRef.current = typeof document !== 'undefined' && document.activeElement
+        && typeof document.activeElement.focus === 'function' ? document.activeElement : null;
       setGallerySel(item.taskId);
       setGalleryView(item);
     }
@@ -3873,7 +5472,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     }
 
     // 图库在首屏就拉一次：tab 上的计数不该等到用户点开才是 0 → 真实值。
-    useEffect(() => { loadStatus(false); loadRuns(); loadLibrary(); loadGallery(); }, []);
+    useEffect(() => { loadStatus(false); loadRuns(); loadLibrary(); }, []);
 
     useEffect(() => {
       const timer = setInterval(() => loadStatus(false), 7000);
@@ -3910,6 +5509,14 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       loadNodes(false);
       loadQueue();
       const timer = setInterval(loadQueue, 5000);
+      return () => clearInterval(timer);
+    }, [online]);
+
+    // 运行记录跟着后端对账走：实例重启 / 队列被清空后，那些假排队会被判成「已失效」，
+    // 这里每 10 秒取一次，用户不用手动点刷新才看得到真实状态。
+    useEffect(() => {
+      if (!online) return undefined;
+      const timer = setInterval(() => { void loadRuns(); }, 10_000);
       return () => clearInterval(timer);
     }, [online]);
 
@@ -4346,6 +5953,20 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       } finally { setBusy(''); }
     }
 
+    /** 拉起常驻网关（19488）：网关一死，「启动 ComfyUI」会退回到那条会被 console-close 打死的直启路径。 */
+    async function startGatewayService() {
+      if (busy !== '') return;
+      setBusy('启动网关…');
+      try {
+        const data = await api('POST', 'gateway/start', {});
+        notify(data.message || '网关已启动', 'ok');
+        await loadStatus(true);
+      } catch (error) {
+        notify('启动网关失败：' + error.message + (error.hint ? ' — ' + error.hint : ''), 'err');
+        await loadStatus(true);
+      } finally { setBusy(''); }
+    }
+
     async function stopVideo() {
       if (busy !== '') return;
       setBusy('停止中…');
@@ -4567,17 +6188,34 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       }
     }
 
-    /** 删「工作流库」里的条目：只删库记录，不碰磁盘文件，删前确认一次。 */
-    async function removeEntry(id) {
-      const key = String(id || '');
+    /**
+     * 删一个工作流节点：库条目连库记录一起删，挂在它下面的配方（= 它的下一级）一起删；
+     * recipe-base（图只存在于配方里）删的就是那组配方。删前确认一次，并把配方数量说清楚。
+     */
+    async function removeEntry(node, attached) {
+      const key = String((node && typeof node === 'object' ? node.id : node) || '');
       if (key === '') return;
+      // 数量优先用渲染时按签名兜底算出来的 kids：host 只在同签名第一行记 recipeCount。
+      const kids = Number.isFinite(Number(attached))
+        ? Number(attached)
+        : (Number(node && typeof node === 'object' ? node.recipeCount : 0) || 0);
+      const isBase = Boolean(node && typeof node === 'object' && node.source === 'recipe-base');
       const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
-        ? window.confirm('从工作流库删除「' + key + '」？\n只删库里的记录，磁盘上的文件与已生成的产物都不动。')
+        ? window.confirm((isBase ? '删除只存在于配方里的工作流图「' : '从工作流库删除「') + key + '」？'
+          + '\n' + (kids > 0 ? '它下面的 ' + kids + ' 份配方会一起删除。'
+            : '同一张图（结构签名相同）下若有配方，也会一起删除。')
+          + '\n已生成的图片/视频不受影响。')
         : true;
       if (!proceed) return;
       try {
-        await api('POST', 'library/delete', {id: key});
-        notify('已从工作流库删除 ' + key);
+        const result = await api('POST', 'library/delete', {id: key, recipes: 'delete'});
+        const gone = result && result.recipes && Array.isArray(result.recipes.removed) ? result.recipes.removed.length : 0;
+        const stuck = result && result.recipes && Array.isArray(result.recipes.failed) ? result.recipes.failed.length : 0;
+        const siblings = result && Number(result.siblingsRemaining) > 0 ? Number(result.siblingsRemaining) : 0;
+        notify((isBase ? '已删除工作流图 ' : '已从工作流库删除 ') + key
+          + (gone > 0 ? '，并删除 ' + gone + ' 份配方' : '')
+          + (siblings > 0 ? '；同一张图还有 ' + siblings + ' 个库条目，它们挂的配方也已一起处理' : '')
+          + (stuck > 0 ? '；' + stuck + ' 份配方删不掉，工作流本体已保留' : ''));
         if (libId === key) setLibId(undefined);
         loadLibrary();
       } catch (error) {
@@ -4634,7 +6272,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       setGalleryRange('all');
       setGallerySource('all');
       setGallerySort('new');
-      setGalleryShown(GALLERY_PAGE_SIZE);
+      setGalleryPageIndex(1);
       setGallerySel(item.taskId);
       setGalleryView(item);
       notify('已定位到图库里的这条产物：' + String(item.taskId).slice(0, 8));
@@ -4686,7 +6324,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           const from = portPoint(src, srcDef, 'out', String(slot));
           const to = portPoint(node, def, 'in', key);
           const type = srcDef && srcDef.output ? srcDef.output[slot] : undefined;
-          list.push({key: id + ':' + key, from, to, color: TYPE_COLOR[type] || '#41564f'});
+          list.push({key: id + ':' + key, from, to, color: TYPE_COLOR[type] || 'var(--cfs-border-strong)'});
         }
       }
       return list;
@@ -4728,6 +6366,10 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       }
     }
 
+    // 槽位媒体解析挂在当前工作流 / 节点定义 / 本次产物上，逻辑本体是模块级的纯函数。
+    const slotMediaOfLocal = (nodeId, slotName, kindWanted) =>
+      slotMediaOf({workflow, nodes, outputs: canvasOutputs}, nodeId, slotName, kindWanted);
+
     const selectedNode = selected.length === 1 ? workflow[selected[0]] : undefined;
     const selectedId = selected.length === 1 ? selected[0] : undefined;
 
@@ -4736,9 +6378,11 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const runFiltered = filterRuns(runs, jobQuery);
     // 现在所有任务本质都是「画布任务」：配方只是预加载了参数的同一张图。
     // 所以不再分「配方任务 / 画布任务 / 未知来源」三桶，来源改由每行的标签说明。
-    const runShownRows = jobsPage(runFiltered, jobShown);
     const runMatched = runFiltered.length;
-    const runShownCount = runShownRows.length;
+    const runPages = Math.max(1, Math.ceil(runMatched / runPageSize));
+    // 页码夹在合法范围里：搜索/删除把总数变小时不会停在空页上。
+    const runPageSafe = Math.min(Math.max(1, runPageIndex), runPages);
+    const runShownRows = runFiltered.slice((runPageSafe - 1) * runPageSize, runPageSafe * runPageSize);
     const runShownIds = new Set(runShownRows
       .map((run) => String(run && run.promptId !== undefined && run.promptId !== null ? run.promptId : '')));
 
@@ -4782,6 +6426,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         onToggleNodes: () => setDetailExpanded(!detailExpanded),
         onLoadCanvas: (record) => loadRecordToCanvas(record),
         onRefresh: () => loadRunDetail(runSel, true),
+        onDelete: (pid) => deleteRunRecord(pid),
         onClose: () => { setRunSel(''); setRunDetail(null); },
       }));
 
@@ -4808,9 +6453,9 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         h('div', {key: 'rbar', style: {width: '100%', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap'}},
           h('input', {key: 'rq', className: 'cfs-search cfs-gsearch', value: jobQuery,
             placeholder: '搜索运行（配方 / promptId / 日期）…',
-            onChange: (event) => { setJobQuery(event.target.value); setJobShown(JOB_PAGE_SIZE); }}),
+            onChange: (event) => { setJobQuery(event.target.value); setRunPageIndex(1); }}),
           h('span', {key: 'rcount', className: 'cfs-tag'},
-            (jobQuery.trim() === '' ? '共 ' : '匹配 ') + runMatched + ' 条 · 每组先显示最新 ' + JOB_PAGE_SIZE + ' 条')),
+            (jobQuery.trim() === '' ? '共 ' : '匹配 ') + runMatched + ' 条')),
         // 旧接口兜底时明说一句：这批记录本来就没有工作流与输出。
         runsLegacy
           ? h('div', {key: 'rlegacy', className: 'cfs-empty',
@@ -4824,65 +6469,64 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         runMatched === 0
           ? h('div', {key: 'rnone', className: 'cfs-empty'}, '没有匹配的运行记录：换个关键词，或清空搜索框')
           : null,
-        runMatched > runShownCount
-          ? h('button', {key: 'rmore', className: 'cfs-btn', style: {alignSelf: 'center'},
-            onClick: () => setJobShown(jobShown + JOB_PAGE_SIZE)},
-            '显示更多（还剩 ' + (runMatched - runShownCount) + ' 条）')
-          : null,
+        // 分页条与图库同一套外观（.cfs-pager 已居中）。
+        runMatched === 0
+          ? null
+          : h('div', {key: 'rpager', className: 'cfs-pager', role: 'group', 'aria-label': '运行记录分页'},
+            h('button', {key: 'rprev', type: 'button', className: 'cfs-btn',
+              disabled: runPageSafe <= 1,
+              title: '上一页',
+              onClick: () => setRunPageIndex(Math.max(1, runPageSafe - 1))}, '‹ 上一页'),
+            h('span', {key: 'rpos', className: 'cfs-tag', 'aria-live': 'polite'},
+              '第 ' + runPageSafe + ' / ' + runPages + ' 页 · 共 ' + runMatched + ' 条'),
+            h('button', {key: 'rnext', type: 'button', className: 'cfs-btn',
+              disabled: runPageSafe >= runPages,
+              title: '下一页',
+              onClick: () => setRunPageIndex(Math.min(runPages, runPageSafe + 1))}, '下一页 ›'),
+            h('label', {key: 'rsize', className: 'cfs-tag'}, '每页 ',
+              h('select', {className: 'cfs-select', value: String(runPageSize),
+                'aria-label': '运行记录每页条数',
+                onChange: (event) => {
+                  const next = Number(event.target.value);
+                  setRunPageSize(Number.isFinite(next) && next > 0 ? next : JOB_PAGE_SIZE);
+                  setRunPageIndex(1);
+                }},
+                ...[20, 50, 100].map((n) => h('option', {key: n, value: String(n)}, String(n)))))),
         // 兜底：选中行被分页挤出本页时，详情仍然能看到（否则点了没反应）。
         runSel !== '' && !runShownIds.has(runSel) && !jobAllFolded ? runDetailBlock(runSel) : null,
       ];
 
     /* ------------------------- 图库 tab ------------------------- */
 
-    // 只依赖真实数据与四个筛选条件：原来每次 render 都重算一遍（monitor 3 秒一轮询，
-    // 每轮都会 setLive → 整个 Page 重渲 → 200 条 vdom 重建）。
-    const galleryVisible = useMemo(() => {
-      const base = sortGalleryItems(filterGalleryItems(gallery, galleryQuery, galleryKind), gallerySort);
-      return galleryRangeFilter(gallerySourceFilter(base, gallerySource), galleryRange);
-    }, [gallery, galleryQuery, galleryKind, gallerySort, gallerySource, galleryRange]);
-    const galleryPage = useMemo(
-      () => galleryVisible.slice(0, galleryShown),
-      [galleryVisible, galleryShown],
-    );
+    /**
+     * 分页在服务端，这里只剩最小派生：
+     *   galleryPage    —— 当前页（服务端已过滤、排序、切片）；
+     *   galleryVisible —— 语义别名，供预览翻页与批量操作沿用；
+     *   galleryById    —— taskId → 条目，选中与预览查找 O(1)。
+     * 原来的 rows / facets / visible 三遍本地计算，整套搬进了 gallery.js 的 queryGallery。
+     */
+    const galleryPage = gallery;
+    const galleryVisible = gallery;
+    const galleryById = useMemo(() => {
+      const map = new Map();
+      for (const item of galleryPage) {
+        const id = String((item && item.taskId) || '');
+        if (id !== '' && !map.has(id)) map.set(id, item);
+      }
+      return map;
+    }, [galleryPage]);
     const galleryGroups = useMemo(
       () => (galleryGroup ? groupGalleryByTime(galleryPage) : []),
       [galleryPage, galleryGroup],
     );
     // 选中态按全量查：预览翻页或从任务记录跳过来时，目标可能不在当前页。
-    const galleryPick = gallery.find((item) => item.taskId === gallerySel);
+    const galleryPick = gallerySel === '' ? undefined : galleryById.get(gallerySel);
     const galleryMeta = galleryPick && galleryPick.meta && typeof galleryPick.meta === 'object' ? galleryPick.meta : null;
     const galleryFiltered = galleryQuery.trim() !== '' || galleryKind !== 'all'
       || gallerySource !== 'all' || galleryRange !== 'all';
     // 抽屉里生效了几项：按钮上直接显示，不点开也知道有筛选在起作用。
     const galleryFilterCount = (gallerySource !== 'all' ? 1 : 0) + (galleryRange !== 'all' ? 1 : 0)
       + (galleryGroup ? 1 : 0) + (galleryCanvas ? 1 : 0);
-
-    // 每个筛选项在「其它维度固定」时能筛出多少条。数量为 0 的选项直接禁用，
-    // 避免用户点出一个必然为空的结果页（原来的空页只说"换个关键词"，很挫败）。
-    const galleryFacets = useMemo(() => {
-      const list = Array.isArray(gallery) ? gallery : [];
-      const byKind = (items, kind) => filterGalleryItems(items, kind, '');
-      const bySource = (items, source) => gallerySourceFilter(items, source);
-      const byRange = (items, range) => galleryRangeFilter(items, range);
-
-      const forKind = bySource(byRange(list, galleryRange), gallerySource);
-      const kindCount = {all: forKind.length};
-      for (const kind of ['image', 'video']) kindCount[kind] = byKind(forKind, kind).length;
-
-      const forSource = byRange(byKind(list, galleryKind), galleryRange);
-      const sourceCount = {all: forSource.length};
-      for (const source of GALLERY_SOURCES) {
-        if (source === 'all') continue;
-        sourceCount[source] = bySource(forSource, source).length;
-      }
-
-      const forRange = bySource(byKind(list, galleryKind), gallerySource);
-      const rangeCount = {};
-      for (const range of GALLERY_RANGES) rangeCount[range] = byRange(forRange, range).length;
-
-      return {kindCount, sourceCount, rangeCount};
-    }, [gallery, galleryKind, gallerySource, galleryRange]);
 
     // 空结果时把"到底筛了什么"写清楚，并给一键重置。
     const galleryFilterSummary = [
@@ -4894,28 +6538,36 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       galleryCanvas ? '含画布产物' : '',
     ].filter((text) => text !== '').join(' · ');
 
-    // 换类型后原来的来源/时间可能一条都不剩：自动退回能出结果的那档，别让人对着空页猜。
+    /**
+     * 搜索防抖：输入值立刻上屏，过滤值 120ms 后跟上。
+     * 原来的写法是每敲一个字符就重排 + 重建整张网格，中文输入法连续输入时尤其卡。
+     * 清空搜索立刻生效（点了清除不该还要等 120ms）。
+     */
     useEffect(() => {
-      if (gallery.length === 0) return;
-      if (gallerySource !== 'all' && galleryFacets.sourceCount.all > 0
-        && galleryFacets.sourceCount[gallerySource] === 0) {
-        setGallerySource('all');
-        writeText(GALLERY_SOURCE_KEY, 'all');
-        notify('当前类型/时间下没有「' + GALLERY_SOURCE_LABEL[gallerySource] + '」，已切回全部来源');
+      if (galleryQueryInput === '') {
+        setGalleryQuery('');
+        setGalleryPageIndex(1);
+        return undefined;
       }
-    }, [galleryKind, gallery.length]);
+      const timer = setTimeout(() => {
+        setGalleryQuery(galleryQueryInput);
+        // 换了搜索词就该回到第一页：留在第 7 页看新结果等于什么都没搜到。
+        setGalleryPageIndex(1);
+      }, 250);
+      return () => clearTimeout(timer);
+    }, [galleryQueryInput]);
 
-    useEffect(() => {
-      if (gallery.length === 0) return;
-      if (galleryRange !== 'all' && galleryFacets.rangeCount.all > 0
-        && galleryFacets.rangeCount[galleryRange] === 0) {
-        setGalleryRange('all');
-        writeText(GALLERY_RANGE_KEY, 'all');
-        notify('当前类型/来源下「' + GALLERY_RANGE_LABEL[galleryRange] + '」没有产物，已切回全部时间');
-      }
-    }, [galleryKind, gallerySource, gallery.length]);
+    /**
+     * 筛选不再「自动纠正」：以前换类型后若来源 / 时间恰好为空，会偷偷把用户刚点的选择改回
+     * 「全部」再弹一句提示——点下去就被系统推翻，这正是割裂感的来源。
+     * 现在保留用户的选择，出口放到空态里的「移除这一个筛选」。
+     */
+    const gallerySearchPending = galleryQueryInput !== galleryQuery;
 
     function resetGalleryFilters() {
+      // 搜索也是筛选的一部分：重置要连它一起清，否则点完还是一片空。
+      setGalleryQueryInput('');
+      setGalleryQuery('');
       setGallerySource('all');
       writeText(GALLERY_SOURCE_KEY, 'all');
       setGalleryRange('all');
@@ -4925,8 +6577,66 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       setGalleryCanvas(false);
       writeFlag(GALLERY_CANVAS_KEY, false);
       setGallerySel('');
-      setGalleryShown(GALLERY_PAGE_SIZE);
+      setGalleryPageIndex(1);
     }
+    // 已选的 file 集合：格子判定从 O(n) 的 includes 变成 O(1)。
+    const galleryCheckedSet = useMemo(() => new Set(galleryChecked), [galleryChecked]);
+    const galleryVisibleFiles = useMemo(
+      () => new Set(galleryVisible.map((item) => (item && item.file) || '')),
+      [galleryVisible],
+    );
+    const galleryCheckedHidden = galleryChecked.reduce(
+      (count, file) => (galleryVisibleFiles.has(file) ? count : count + 1), 0,
+    );
+    const galleryAllSelected = galleryVisibleFiles.size > 0
+      && [...galleryVisibleFiles].every((file) => galleryCheckedSet.has(file));
+
+    /**
+     * 传给 GalleryCell 的回调必须引用稳定，否则 memo 每次都失效（60 格全重画）。
+     * 函数体通过 ref 取当前实现，闭包永远是最新那份（Shift 连选要读最新的 galleryVisible）。
+     */
+    const galleryHandlers = useRef({open: null, del: null, check: null});
+    galleryHandlers.current = {
+      open: openGalleryViewer,
+      del: removeGalleryItem,
+      check: toggleGalleryCheck,
+    };
+    const galleryCellOpen = useCallback((item) => galleryHandlers.current.open(item), []);
+    const galleryCellDelete = useCallback((item) => galleryHandlers.current.del(item), []);
+    const galleryCellCheck = useCallback((item, event) => galleryHandlers.current.check(item, event), []);
+
+    // 空结果时给「移除这一个筛选」的 chip：比一句笼统的「重置筛选」精确。
+    const galleryFilterChips = [
+      galleryQuery.trim() === '' ? null : {
+        key: 'q', label: '搜索「' + galleryQuery.trim() + '」',
+        clear: () => { setGalleryQueryInput(''); setGalleryQuery(''); },
+      },
+      galleryKind === 'all' ? null : {
+        key: 'k', label: '类型：' + (galleryKind === 'image' ? '图像' : '视频'),
+        clear: () => { setGalleryKind('all'); setGalleryPageIndex(1); },
+      },
+      gallerySource === 'all' ? null : {
+        key: 's', label: '来源：' + GALLERY_SOURCE_LABEL[gallerySource],
+        clear: () => { setGallerySource('all'); writeText(GALLERY_SOURCE_KEY, 'all'); },
+      },
+      galleryLink === 'all' ? null : {
+        key: 'l', label: '关联：' + GALLERY_LINK_LABEL[galleryLink],
+        clear: () => { setGalleryLink('all'); writeText(GALLERY_LINK_KEY, 'all'); setGalleryPageIndex(1); },
+      },
+      galleryRange === 'all' ? null : {
+        key: 'r', label: '时间：' + GALLERY_RANGE_LABEL[galleryRange],
+        clear: () => { setGalleryRange('all'); writeText(GALLERY_RANGE_KEY, 'all'); },
+      },
+      galleryCanvas ? {
+        key: 'c', label: '含画布产物',
+        clear: () => { setGalleryCanvas(false); writeFlag(GALLERY_CANVAS_KEY, false); setGalleryPageIndex(1); },
+      } : null,
+      galleryGroup ? {
+        key: 'g', label: '按时间分组',
+        clear: () => { setGalleryGroup(false); writeFlag(GALLERY_GROUP_KEY, false); },
+      } : null,
+    ].filter((chip) => chip !== null);
+
     const galleryNodes = [
       // 抽屉就在图库 tab 内部：跟底部面板自己的「收起/展开」按钮各管各的，互不覆盖。
       h('button', {
@@ -4937,29 +6647,62 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           setGalleryFolded(next);
           writeFlag(GALLERY_FOLD_KEY, next);
         },
-      }, (galleryFolded ? '▸ ' : '▾ ') + '图库 · ' + gallery.length + ' 项'
+      }, (galleryFolded ? '▸ ' : '▾ ') + '图库 · ' + galleryTotalAll + ' 项'
         + (galleryFiltered ? ' · 匹配 ' + galleryVisible.length : '')),
       galleryFolded ? null : h('div', {key: 'ghead', className: 'cfs-gtools'},
-        // 主行：只放高频操作。类型用分段控件，排序用下拉，低频筛选收进抽屉。
+        // 主行只放高频操作：类型 / 搜索 / 筛选 / 排序 / 刷新 / 计数。
         h('div', {key: 'grow1', className: 'cfs-grow'},
           h('div', {key: 'gseg', className: 'cfs-gseg', role: 'group', 'aria-label': '产物类型'},
             ...['all', 'image', 'video'].map((kind) => {
               const label = kind === 'all' ? '全部' : kind === 'image' ? '图像' : '视频';
-              const count = galleryFacets.kindCount[kind];
+              const count = (galleryFacets.kindCount && galleryFacets.kindCount[kind]) || 0;
               return h('button', {
                 key: kind,
                 type: 'button',
                 className: galleryKind === kind ? 'on' : '',
                 'aria-pressed': galleryKind === kind,
                 title: label + '：' + count + ' 项',
-                disabled: count === 0 && galleryKind !== kind,
-                onClick: () => { setGalleryKind(kind); setGallerySel(''); setGalleryShown(GALLERY_PAGE_SIZE); },
-              }, label);
+                onClick: () => { setGalleryKind(kind); setGalleryPageIndex(1); },
+              }, label, h('span', {key: 'n', className: 'cfs-gn'}, String(count)));
             })),
-          h('input', {key: 'gsearch', className: 'cfs-search cfs-gsearch', value: galleryQuery,
-            placeholder: '搜索 prompt / 配方 / 文件名…',
-            'aria-label': '搜索图库',
-            onChange: (event) => { setGalleryQuery(event.target.value); setGalleryShown(GALLERY_PAGE_SIZE); }}),
+          // 关联：未关联单独一栏（服务端 facets.linkCount 给计数，原因分布在 title 里）。
+          h('div', {key: 'glseg', className: 'cfs-gseg', role: 'group', 'aria-label': '关联状态'},
+            ...GALLERY_LINKS.map((value) => {
+              const count = (galleryFacets.linkCount && galleryFacets.linkCount[value]) || 0;
+              return h('button', {
+                key: 'l:' + value,
+                type: 'button',
+                className: galleryLink === value ? 'on' : '',
+                'aria-pressed': galleryLink === value,
+                title: GALLERY_LINK_LABEL[value] + '：' + count + ' 项',
+                onClick: () => {
+                  setGalleryLink(value);
+                  writeText(GALLERY_LINK_KEY, value);
+                  setGalleryPageIndex(1);
+                },
+              }, GALLERY_LINK_LABEL[value], h('span', {key: 'n', className: 'cfs-gn'}, String(count)));
+            })),
+          // 搜索：输入立刻上屏，过滤 120ms 后跟上；有内容时给清除按钮（Esc 同效）。
+          h('div', {key: 'gsearchwrap', className: 'cfs-gsearchwrap'},
+            h('input', {key: 'gsearch', type: 'search', className: 'cfs-search cfs-gsearch',
+              value: galleryQueryInput,
+              placeholder: '搜索 prompt / 配方 / 文件名…',
+              'aria-label': '搜索图库',
+              enterKeyHint: 'search',
+              onChange: (event) => { setGalleryQueryInput(event.target.value); setGalleryPageIndex(1); },
+              onKeyDown: (event) => {
+                if (event.key === 'Escape' && galleryQueryInput !== '') {
+                  event.stopPropagation();
+                  setGalleryQueryInput('');
+                  setGalleryQuery('');
+                }
+              }}),
+            galleryQueryInput === '' ? null : h('button', {key: 'gclear', type: 'button', className: 'cfs-gclear',
+              title: '清除搜索（Esc）', 'aria-label': '清除搜索',
+              onClick: () => { setGalleryQueryInput(''); setGalleryQuery(''); }}, '✕')),
+          gallerySearchPending
+            ? h('span', {key: 'gpending', className: 'cfs-tag', role: 'status'}, '筛选中…')
+            : null,
           h('button', {key: 'gfilt', type: 'button',
             className: 'cfs-btn' + (galleryFilterOpen || galleryFilterCount > 0 ? ' p' : ''),
             'aria-expanded': galleryFilterOpen,
@@ -4971,62 +6714,71 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             onChange: (event) => {
               setGallerySort(event.target.value);
               writeText(GALLERY_SORT_KEY, event.target.value);
-              setGalleryShown(GALLERY_PAGE_SIZE);
+              setGalleryPageIndex(1);
             }}, ...GALLERY_SORTS.map((sort) => h('option', {key: sort, value: sort}, GALLERY_SORT_LABEL[sort]))),
           h('button', {key: 'grefresh', type: 'button', className: 'cfs-btn', disabled: galleryBusy,
-            onClick: () => loadGallery(undefined, undefined, true)},
+            title: '重新扫描产物目录',
+            onClick: () => loadGallery({fresh: true})},
             galleryBusy ? '刷新中…' : '刷新'),
+          // 选择模式的唯一入口：点它就全选本页，格子随即长出勾选框。
+          gallerySelectMode
+            ? null
+            : h('button', {key: 'gsel', type: 'button', className: 'cfs-btn',
+              title: '进入选择模式并全选本页（' + galleryVisible.length + ' 项）',
+              onClick: enterGallerySelect}, '全选'),
           h('span', {key: 'gsp', className: 'cfs-sp'}),
           h('span', {key: 'gcount', className: 'cfs-tag'},
-            (galleryFiltered ? '匹配 ' + galleryVisible.length + ' / ' : '共 ') + gallery.length + ' 项'
-            + ' · 显示 ' + galleryPage.length)),
+            (galleryFiltered ? '匹配 ' + galleryTotal + ' / ' : '共 ') + galleryTotalAll + ' 项'
+            + ' · 本页 ' + galleryPage.length)),
+        // 刷新中但已有内容：顶部一条细进度，不清空、不遮挡、不跳滚动。
+        galleryBusy && galleryLoaded
+          ? h('div', {key: 'gbar', className: 'cfs-gbar', role: 'status', 'aria-label': '正在刷新图库'})
+          : null,
         galleryFilterOpen ? h('div', {key: 'gfilters', className: 'cfs-gfilters'},
           h('span', {key: 'lblsrc', className: 'cfs-gtaglbl'}, '来源'),
           ...GALLERY_SOURCES.map((source) => {
-            const count = galleryFacets.sourceCount[source];
+            const count = (galleryFacets.sourceCount && galleryFacets.sourceCount[source]) || 0;
             return h('button', {
               key: 'gsrc:' + source,
               className: 'cfs-btn' + (gallerySource === source ? ' p' : ''),
-              title: GALLERY_SOURCE_LABEL[source] + '：' + count + ' 项'
-                + (count === 0 ? '（当前类型/时间下没有）' : ''),
-              disabled: count === 0 && gallerySource !== source,
+              title: GALLERY_SOURCE_LABEL[source] + '：' + count + ' 项',
+              'aria-pressed': gallerySource === source,
               onClick: () => {
                 setGallerySource(source);
                 writeText(GALLERY_SOURCE_KEY, source);
-                setGallerySel('');
-                setGalleryShown(GALLERY_PAGE_SIZE);
+                setGalleryPageIndex(1);
               },
             }, GALLERY_SOURCE_LABEL[source], h('span', {key: 'n', className: 'cfs-gn'}, String(count)));
           }),
           h('button', {key: 'gcanvas', className: 'cfs-btn' + (galleryCanvas ? ' p' : ''),
+            'aria-pressed': galleryCanvas,
             title: '连同 ComfyUI output 目录一起列（画布提交的产物，没有参数侧车）',
             onClick: () => {
               const next = !galleryCanvas;
               setGalleryCanvas(next);
               writeFlag(GALLERY_CANVAS_KEY, next);
-              setGallerySel('');
-              loadGallery(undefined, next);
+              setGalleryPageIndex(1);
             }},
             '包含画布产物'),
           h('span', {key: 'sep1', className: 'cfs-gsep'}),
           h('span', {key: 'lblrange', className: 'cfs-gtaglbl'}, '时间'),
           ...GALLERY_RANGES.map((range) => {
-            const count = galleryFacets.rangeCount[range];
+            const count = (galleryFacets.rangeCount && galleryFacets.rangeCount[range]) || 0;
             return h('button', {
               key: 'grange:' + range,
               className: 'cfs-btn' + (galleryRange === range ? ' p' : ''),
-              title: GALLERY_RANGE_LABEL[range] + '：' + count + ' 项'
-                + (count === 0 ? '（当前类型/来源下没有）' : ''),
-              disabled: count === 0 && galleryRange !== range,
+              title: GALLERY_RANGE_LABEL[range] + '：' + count + ' 项',
+              'aria-pressed': galleryRange === range,
               onClick: () => {
                 setGalleryRange(range);
                 writeText(GALLERY_RANGE_KEY, range);
-                setGalleryShown(GALLERY_PAGE_SIZE);
+                setGalleryPageIndex(1);
               },
             }, GALLERY_RANGE_LABEL[range], h('span', {key: 'n', className: 'cfs-gn'}, String(count)));
           }),
           h('span', {key: 'sep2', className: 'cfs-gsep'}),
           h('button', {key: 'ggroup', className: 'cfs-btn' + (galleryGroup ? ' p' : ''),
+            'aria-pressed': galleryGroup,
             title: '按今天 / 最近 7 天 / 最近 30 天 / 更早 分组显示',
             onClick: () => {
               const next = !galleryGroup;
@@ -5037,46 +6789,123 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             ? h('button', {key: 'greset', className: 'cfs-btn', onClick: resetGalleryFilters}, '重置筛选')
             : null)
         : null),
-      galleryFolded ? null : (gallery.length === 0
-        ? h('div', {key: 'gempty', className: 'cfs-empty'},
-          galleryBusy ? '正在读图库…' : '图库是空的：生成一次后产物会出现在这里')
-        : galleryVisible.length === 0
-          ? h('div', {key: 'gnone', className: 'cfs-empty'},
-            h('div', {}, '没有符合当前筛选的产物'),
-            galleryFilterSummary === '' ? null
-              : h('div', {key: 'gwhy', className: 'cfs-gemptyhint'}, galleryFilterSummary),
-            h('button', {key: 'greset2', className: 'cfs-btn p', style: {marginTop: 6},
-              onClick: resetGalleryFilters}, '重置筛选'))
-          : h('div', {key: 'ggridwrap', className: 'cfs-gwrap'},
-            galleryGroup
-              ? galleryGroups.map((bucket) => h('div', {key: 'gb:' + bucket.key, className: 'cfs-gbucket'},
-                h('div', {className: 'cfs-gbhead'}, bucket.label + ' · ' + bucket.items.length + ' 项'),
-                h('div', {className: 'cfs-ggrid'},
-                  ...bucket.items.map((item) => h(GalleryCell, {
-                    key: item.taskId + ':' + item.file,
-                    item, selected: gallerySel === item.taskId,
-                    onOpen: openGalleryViewer,
-                    onDelete: removeGalleryItem,
-                  })))))
-              : h('div', {key: 'ggrid', className: 'cfs-ggrid'},
-                ...galleryPage.map((item) => h(GalleryCell, {
-                  key: item.taskId + ':' + item.file,
-                  item, selected: gallerySel === item.taskId,
-                  onOpen: openGalleryViewer,
-                  onDelete: removeGalleryItem,
-                }))),
-            galleryVisible.length > galleryPage.length
-              ? h('button', {key: 'gmore', className: 'cfs-btn cfs-gmore',
-                onClick: () => setGalleryShown(galleryShown + GALLERY_PAGE_SIZE)},
-                '显示更多（还有 ' + (galleryVisible.length - galleryPage.length) + ' 项）')
-              : null)),
+      // 四态：首次加载给骨架、失败给重试、空库给引导、筛空给「哪一项在挡路」。
+      galleryFolded ? null : (galleryError !== ''
+        ? h('div', {key: 'gerr', className: 'cfs-empty', role: 'alert'},
+          h('div', {}, '图库加载失败：' + galleryError),
+          h('button', {key: 'gretry', className: 'cfs-btn p', style: {marginTop: 6},
+            onClick: () => loadGallery({fresh: true})}, '重试'))
+        : galleryBusy && !galleryLoaded
+          ? h('div', {key: 'gskel', className: 'cfs-ggrid', 'aria-hidden': 'true'},
+            ...Array.from({length: 12}, (_, index) => h('div', {key: 'sk' + index, className: 'cfs-gskel'})))
+          : galleryTotalAll === 0
+            ? h('div', {key: 'gempty', className: 'cfs-empty'},
+              galleryBusy ? '正在读图库…' : '图库是空的：生成一次后产物会出现在这里')
+            : galleryVisible.length === 0
+              ? h('div', {key: 'gnone', className: 'cfs-empty'},
+                h('div', {}, '没有符合当前筛选的产物'),
+                galleryFilterSummary === '' ? null
+                  : h('div', {key: 'gwhy', className: 'cfs-gemptyhint'}, galleryFilterSummary),
+                h('div', {key: 'gchips', className: 'cfs-gchips'},
+                  ...galleryFilterChips.map((chip) => h('button', {
+                    key: 'c:' + chip.key,
+                    type: 'button',
+                    className: 'cfs-btn',
+                    title: '移除这个筛选条件',
+                    onClick: chip.clear,
+                  }, chip.label + ' ✕'))),
+                h('button', {key: 'greset2', className: 'cfs-btn p', style: {marginTop: 6},
+                  onClick: resetGalleryFilters}, '重置全部筛选'))
+              : h('div', {key: 'ggridwrap', className: 'cfs-gwrap'},
+                galleryGroup
+                  ? galleryGroups.map((bucket) => h('div', {key: 'gb:' + bucket.key, className: 'cfs-gbucket'},
+                    h('div', {className: 'cfs-gbhead'}, bucket.label + ' · ' + bucket.items.length + ' 项'),
+                    h('div', {className: 'cfs-ggrid', role: 'list'},
+                      ...bucket.items.map((item) => h(GalleryCell, {
+                        key: item.taskId + ':' + item.file,
+                        item,
+                        selected: gallerySel === item.taskId,
+                        checked: galleryCheckedSet.has(item.file),
+                        selectMode: gallerySelectMode,
+                        onOpen: galleryCellOpen,
+                        onDelete: galleryCellDelete,
+                        onCheck: galleryCellCheck,
+                      })))))
+                  : h('div', {key: 'ggrid', className: 'cfs-ggrid', role: 'list'},
+                    ...galleryPage.map((item) => h(GalleryCell, {
+                      key: item.taskId + ':' + item.file,
+                      item,
+                      selected: gallerySel === item.taskId,
+                      checked: galleryCheckedSet.has(item.file),
+                      selectMode: gallerySelectMode,
+                      onOpen: galleryCellOpen,
+                      onDelete: galleryCellDelete,
+                      onCheck: galleryCellCheck,
+                    }))),
+                // 分页条：后端分页之后，滚动加载换成了明确的翻页。
+                h('div', {key: 'gpager', className: 'cfs-pager', role: 'group', 'aria-label': '分页'},
+                  h('button', {key: 'prev', type: 'button', className: 'cfs-btn',
+                    disabled: galleryBusy || galleryPageIndex <= 1,
+                    title: '上一页',
+                    onClick: () => setGalleryPageIndex(Math.max(1, galleryPageIndex - 1))}, '‹ 上一页'),
+                  h('span', {key: 'pos', className: 'cfs-tag', 'aria-live': 'polite'},
+                    '第 ' + galleryPageIndex + ' / ' + galleryPages + ' 页 · 共 ' + galleryTotal + ' 项'),
+                  h('button', {key: 'next', type: 'button', className: 'cfs-btn',
+                    disabled: galleryBusy || galleryPageIndex >= galleryPages,
+                    title: '下一页',
+                    onClick: () => setGalleryPageIndex(Math.min(galleryPages, galleryPageIndex + 1))}, '下一页 ›'),
+                  h('span', {key: 'sp', className: 'cfs-sp'}),
+                  h('label', {key: 'size', className: 'cfs-tag'}, '每页 ',
+                    h('select', {className: 'cfs-select', value: String(galleryPageSize),
+                      'aria-label': '每页条数',
+                      onChange: (event) => {
+                        const next = Number(event.target.value);
+                        setGalleryPageSize(Number.isFinite(next) && next > 0 ? next : GALLERY_PAGE_SIZE);
+                        setGalleryPageIndex(1);
+                      }},
+                      ...[24, 48, 60, 96].map((n) => h('option', {key: n, value: String(n)}, String(n)))))))),
+      // 选择模式的操作条：进入模式就出现（哪怕一条没选），退出才算结束。
+      gallerySelectMode && !galleryFolded
+        ? h('div', {key: 'gbatchbar', className: 'cfs-gbatch', role: 'region', 'aria-label': '批量操作'},
+          h('span', {'aria-live': 'polite'},
+            galleryChecked.length === 0
+              ? '选择模式：点卡片任意位置即可选中'
+              : '已选 ' + galleryChecked.length + ' 条'
+                + (galleryCheckedHidden > 0 ? '（其中 ' + galleryCheckedHidden + ' 条不在本页）' : '')),
+          h('span', {className: 'cfs-sp'}),
+          h('button', {key: 'ball', type: 'button', className: 'cfs-btn',
+            title: galleryAllSelected ? '取消全选本页（' + galleryVisible.length + ' 项）' : '全选本页（' + galleryVisible.length + ' 项）',
+            onClick: toggleSelectAllVisible}, galleryAllSelected ? '取消全选' : '全选'),
+          h('button', {key: 'binv', type: 'button', className: 'cfs-btn',
+            title: '反选本页',
+            onClick: () => {
+              const visible = new Set(galleryVisible.map((item) => (item && item.file) || ''));
+              setGalleryChecked((prev) => {
+                const set = new Set(prev);
+                for (const file of visible) { if (set.has(file)) set.delete(file); else set.add(file); }
+                return [...set];
+              });
+            }}, '反选'),
+          h('button', {key: 'bdel', type: 'button', className: 'cfs-btn cfs-danger',
+            disabled: galleryChecked.length === 0,
+            title: galleryChecked.length === 0 ? '先选中要删的产物' : '删除勾选的产物（5 秒内可在提示条上撤销）',
+            onClick: () => {
+              const wanted = new Set(galleryChecked);
+              const onPage = gallery.filter((item) => wanted.has(item.file));
+              const offPage = galleryChecked.filter((file) => !galleryVisibleFiles.has(file));
+              removeGalleryItems(onPage, offPage);
+            }}, '删除 ' + galleryChecked.length + ' 条'),
+          h('button', {key: 'bclose', type: 'button', className: 'cfs-btn',
+            title: '退出选择模式（Esc）', onClick: exitGallerySelect}, '退出选择')) : null,
       galleryFolded || galleryPick === undefined ? null : h(GalleryPanel, {
         key: 'gpanel', pick: galleryPick, meta: galleryMeta,
         onReuse: reuseParams, onDefaults: defaultsFor, onOpenViewer: openGalleryViewer,
+        onRecover: recoverGalleryItem, recovering: galleryRecovering,
+        recovery: galleryRecovery[String((galleryPick && galleryPick.file) || '')] ?? null,
       }),
     ];
 
-    // 预览翻页序列 = 当前筛选后的顺序：看到什么顺序，←/→ 就走什么顺序。
+    // 预览翻页序列 = 当前页的顺序：分页之后 ←/→ 在页内循环，跨页请先用分页条翻。
     const galleryIndex = galleryView === null ? -1
       : galleryVisible.findIndex((item) => item.taskId === galleryView.taskId && item.file === galleryView.file);
 
@@ -5133,12 +6962,55 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       setGallerySel(next.taskId);
     }
 
+    /**
+     * 预览打开期间的四件事：锁住背后的滚动、把焦点关进浮层、键盘操作、关掉后还原焦点。
+     * 少任何一件，用键盘或触控板的人就会觉得「这个浮窗很毛」——背景在动、Tab 跑丢、Esc 找不到。
+     */
     useEffect(() => {
       if (galleryView === null) return undefined;
+      const previousOverflow = document.body.style.overflow;
+      const previousOverscroll = document.body.style.overscrollBehavior;
+      document.body.style.overflow = 'hidden';
+      document.body.style.overscrollBehavior = 'contain';
+      const box = galleryViewBoxRef.current;
+      const focusables = () => (box === null ? [] : Array.from(
+        box.querySelectorAll('button, a[href], video[controls], [tabindex]:not([tabindex="-1"])'),
+      )).filter((node) => !node.disabled);
+      const close = box === null ? null : box.querySelector('.cfs-gvclose');
+      if (close && typeof close.focus === 'function') close.focus();
+
       const onKeyDown = (event) => {
-        if (event.key === 'Escape') { closeGalleryView(); return; }
+        if (event.key === 'Escape') { event.preventDefault(); closeGalleryView(); return; }
         if (event.key === 'ArrowLeft') { event.preventDefault(); stepGallery(-1); return; }
         if (event.key === 'ArrowRight') { event.preventDefault(); stepGallery(1); return; }
+        if (event.key === 'Home') {
+          event.preventDefault();
+          if (galleryVisible.length > 0) { setGalleryView(galleryVisible[0]); setGallerySel(galleryVisible[0].taskId); }
+          return;
+        }
+        if (event.key === 'End') {
+          event.preventDefault();
+          if (galleryVisible.length > 0) {
+            const last = galleryVisible[galleryVisible.length - 1];
+            setGalleryView(last);
+            setGallerySel(last.taskId);
+          }
+          return;
+        }
+        // Delete 与格子上的 ✕ 走同一条「乐观删除 + 可撤销」路径；播放器里的删除键留给视频。
+        if ((event.key === 'Delete') && !(event.target && event.target.closest && event.target.closest('video'))) {
+          event.preventDefault();
+          removeGalleryItem(galleryView);
+          return;
+        }
+        if (event.key === 'Tab') {
+          const list = focusables();
+          if (list.length === 0) return;
+          const at = list.indexOf(document.activeElement);
+          if (event.shiftKey && (at <= 0)) { event.preventDefault(); list[list.length - 1].focus(); }
+          else if (!event.shiftKey && (at === list.length - 1 || at === -1)) { event.preventDefault(); list[0].focus(); }
+          return;
+        }
         if (event.key === 'Enter') {
           if (typeof galleryView.url === 'string' && galleryView.url !== '') {
             window.open(galleryView.url, '_blank', 'noopener');
@@ -5146,8 +7018,52 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         }
       };
       window.addEventListener('keydown', onKeyDown);
-      return () => window.removeEventListener('keydown', onKeyDown);
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        document.body.style.overflow = previousOverflow;
+        document.body.style.overscrollBehavior = previousOverscroll;
+        const back = galleryViewReturnRef.current;
+        if (back && typeof back.focus === 'function' && document.contains(back)) back.focus();
+      };
     }, [galleryView, galleryIndex, galleryVisible]);
+
+    /** 预加载前后各一张：按 ←/→ 时不用等网络，翻页手感才连得上。 */
+    useEffect(() => {
+      if (galleryView === null || galleryIndex < 0 || galleryVisible.length < 2) return;
+      for (const delta of [-1, 1]) {
+        const next = galleryVisible[(galleryIndex + delta + galleryVisible.length) % galleryVisible.length];
+        if (next && next.kind !== 'video' && typeof next.url === 'string' && next.url !== '') {
+          const image = new Image();
+          image.src = next.url;
+        }
+      }
+    }, [galleryView, galleryIndex, galleryVisible]);
+
+    /**
+     * 图库区域内的快捷键：Ctrl/Cmd+A 全选筛选结果、Esc 清空选择。
+     * 只在焦点落在图库内时生效，不抢宿主的全选与 Esc。
+     */
+    useEffect(() => {
+      if (galleryFolded) return undefined;
+      const onKeyDown = (event) => {
+        if (galleryView !== null) return;
+        const target = event.target;
+        if (!target || typeof target.closest !== 'function') return;
+        if (!target.closest('.cfs-gwrap, .cfs-gtools')) return;
+        if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) return;
+        if ((event.key === 'a' || event.key === 'A') && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          enterGallerySelect();
+          return;
+        }
+        if (event.key === 'Escape' && gallerySelectMode) {
+          event.preventDefault();
+          exitGallerySelect();
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [galleryFolded, galleryView, gallerySelectMode, galleryChecked.length, galleryVisible]);
 
     /* ------------------------- 模板/库 ------------------------- */
 
@@ -5176,11 +7092,17 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     };
 
     // 搜索时树头显示「匹配到多少条配方」，别拿全量数糊人。
+    // 按签名去重（不用 recipeCount：host 只把它记在同签名第一行，其余行是 0，会漏数）。
     const recipeShownCount = () => {
       let total = 0;
+      const seen = new Set();
       for (const node of workflowList) {
-        if ((Number(node.recipeCount) || 0) <= 0) continue;
-        total += (recipesBySig.get(node.signature) || []).filter(kidMatches).length;
+        const sig = node && typeof node.signature === 'string' ? node.signature : '';
+        if (sig !== '') {
+          if (seen.has(sig)) continue;
+          seen.add(sig);
+        }
+        total += (recipesBySig.get(sig) || []).filter(kidMatches).length;
       }
       return total;
     };
@@ -5253,6 +7175,11 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
               : null,
             liveCurrent && typeof liveCurrent.nodeClass === 'string' && liveCurrent.nodeClass !== ''
               ? h('span', {className: 'cfs-tag'}, liveCurrent.nodeClass)
+              : null,
+            // 模型初始化阶段的 tqdm 描述：加载时没有步数，这一句就是「还在动」的证据。
+            liveCurrent && liveCurrent.stage === 'loading'
+              && typeof liveCurrent.note === 'string' && liveCurrent.note !== ''
+              ? h('span', {className: 'cfs-tag'}, liveCurrent.note)
               : null)
           : null,
         brief === '' ? null : h('div', {className: 'cfs-qtext', title: queueTextBrief(info, 300)}, brief),
@@ -5268,6 +7195,10 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
     const queueNodes = [
       h('div', {key: 'qhead', className: 'cfs-qhead'},
         h('span', {className: 'cfs-tag'}, '运行 ' + queue.running.length + ' · 排队 ' + queue.pending.length),
+        live && live.queue && live.queue.stale === true
+          ? h('span', {className: 'cfs-tag', title: '长队列时 /queue 会读得慢；这一次没读回来，显示的是上一拍的排队数'},
+            '队列读数偏旧')
+          : null,
         live && typeof live.compact === 'string' && live.compact !== ''
           ? h('span', {className: 'cfs-tag cfs-qhint', title: live.compact}, live.compact)
           : null,
@@ -5307,10 +7238,27 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
       }, label + (on ? ' ●' : ' ○'));
     };
 
+    /**
+     * 网关那一格：在线照旧是只读状态灯，离线时换成按钮。
+     * 以前这里是死标签——网关没起时用户点它毫无反应，也没有别处能拉起来。
+     */
+    const gatewayTag = (inst) => {
+      const slot = inst && inst.gateway;
+      if (slot && slot.online) return instanceTag(inst, 'gateway', '网关');
+      const port = slot ? slot.port : 19488;
+      return h('button', {
+        type: 'button',
+        className: 'cfs-tag cfs-gwgo',
+        disabled: busy !== '',
+        title: '网关（' + port + '）未监听：点这里拉起常驻网关 qwen_gateway.py。网关在跑时「启动 ComfyUI」由它代劳——无控制台窗口，也不会随 DSH 重启被杀。',
+        onClick: startGatewayService,
+      }, busy === '启动网关…' ? '网关 启动中…' : '网关 ○ 点此启动');
+    };
+
     const statusText = status === undefined
       ? '连接中…'
       : status.online
-        ? '在线 · ' + status.baseUrl.replace('http://', '') + (status.comfy && status.comfy.version ? ' · ' + status.comfy.version : '')
+        ? '在线 · ' + String(status.baseUrl || '').replace('http://', '') + (status.comfy && status.comfy.version ? ' · ' + status.comfy.version : '')
         : '离线 · ' + ((status.config && status.config.candidates && status.config.candidates[0]) || '');
 
     const gpu = status && status.comfy && status.comfy.devices && status.comfy.devices[0];
@@ -5321,7 +7269,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         ? localGpu.freeMiB + '/' + localGpu.totalMiB + 'MB'
         : '';
 
-    return h('div', {className: 'cfs'},
+    return h('div', {className: 'cfs', 'data-theme': themeResolved},
       h('div', {className: 'cfs-top'},
         h('span', {className: 'cfs-dot' + (online ? ' on' : '')}),
         h('span', {className: 'cfs-tag'}, statusText),
@@ -5329,7 +7277,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         status && status.instances ? h('span', {className: 'cfs-inst'},
           instanceTag(status.instances, 'video', '视频'),
           instanceTag(status.instances, 'image', '图像'),
-          instanceTag(status.instances, 'gateway', '网关')) : null,
+          gatewayTag(status.instances)) : null,
         // 进度属于「正在跑的那一条」，所以进度条画在队列条目上；顶栏只留一个能跳过去的运行指示。
         live && live.current && live.current.source !== 'idle' && live.current.stage !== 'idle'
           ? h('button', {
@@ -5345,6 +7293,12 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         online ? h('button', {className: 'cfs-btn', onClick: stopVideo, disabled: busy !== '', title: '杀掉 8188 上的进程树并释放显存'}, '停止视频实例') : null,
         h('span', {className: 'cfs-mode'},
           h('span', {className: 'cfs-tag'}, '工作流（画布）')),
+        h('button', {
+          type: 'button',
+          className: 'cfs-btn cfs-theme',
+          onClick: cycleTheme,
+          title: '主题：自动（跟随系统）→ 暗色 → 亮色，点击切换',
+        }, themePref === 'auto' ? '主题·自动' : themePref === 'light' ? '主题·亮' : '主题·暗'),
         h('span', {className: 'cfs-sp'}),
         // 工作流工具条只在工作流模式渲染（创作模式下画布是隐藏的，运行会提交看不见的图）。
         h(GraphBar, {
@@ -5371,15 +7325,16 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             h('svg', {className: 'cfs-links', width: 100, height: 100, style: {overflow: 'visible'}},
               links.map((link) => h('path', {key: link.key, d: linkPath(link.from, link.to), fill: 'none',
                 stroke: link.color, strokeWidth: 1.8, opacity: 0.85})),
-              pendingFrom ? h('path', {d: linkPath(pendingFrom, pending.cursor), fill: 'none', stroke: '#a7e8c0',
+              pendingFrom ? h('path', {d: linkPath(pendingFrom, pending.cursor), fill: 'none', stroke: 'var(--cfs-link-pending)',
                 strokeWidth: 1.8, strokeDasharray: '5 4', opacity: 0.9}) : null,
-              pendingTo ? h('path', {d: linkPath(pending.cursor, pendingTo), fill: 'none', stroke: '#a7e8c0',
+              pendingTo ? h('path', {d: linkPath(pending.cursor, pendingTo), fill: 'none', stroke: 'var(--cfs-link-pending)',
                 strokeWidth: 1.8, strokeDasharray: '5 4', opacity: 0.9}) : null),
             Object.entries(workflow).map(([id, node]) => h(NodeCard, {
               key: id, id, node, def: nodes[node.class_type], selected: selected.includes(id),
               running: canvasRunningNode !== '' && canvasRunningNode === id,
               progress: canvasRunningNode !== '' && canvasRunningNode === id ? canvasLive.percent : undefined,
               outputs: canvasOutputs.get(id) || [],
+              mediaOf: slotMediaOfLocal,
               onPreview: (item) => setPreview(item),
               onSelect: select,
               onDragStart: onNodeDragStart,
@@ -5427,7 +7382,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
           h('button', {className: 'cfs-tab' + (tab === 'library' ? ' on' : ''), onClick: () => { setTab('library'); setShowBottom(true); loadLibrary(); }},
             '工作流 ' + workflowList.length + ' · 配方 ' + recipeList.length),
           h('button', {className: 'cfs-tab' + (tab === 'gallery' ? ' on' : ''),
-            onClick: () => { setTab('gallery'); setShowBottom(true); loadGallery(); }},
+            onClick: () => { setTab('gallery'); setShowBottom(true); }},
             '图库 ' + gallery.length),
           h('span', {className: 'cfs-sp'}),
           h('button', {className: 'cfs-btn', style: {padding: '1px 7px'}, onClick: () => setShowBottom(!showBottom)}, showBottom ? '收起' : '展开')),
@@ -5462,10 +7417,12 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
                   + ' 份配方没有归属工作流（旧数据或读不出节点图），暂不在树里显示')
                 : null,
               ...wfNodes.map((node) => {
-                // host 只把 recipeCount 记在「同签名的第一个工作流」上，其余行不重复展开同一组配方。
-                const kids = (Number(node.recipeCount) || 0) > 0
-                  ? (recipesBySig.get(node.signature) || []).filter(kidMatches)
-                  : [];
+                // host 只把 recipeCount 记在「同签名的第一个工作流」上，其余行读出来是 0——
+                // 但删除是按签名删的，所以数量与展开都要按签名兜底算，否则 UI 会写着「0 个配方」却删掉一整组。
+                // attachedAll 是这张图下的全量配方（删除按签名删整组，数量不能受搜索框影响）；
+                // kids 是搜索过滤后的展开列表——两者混用会让 confirm 写着「1 份」实际删掉 5 份。
+                const attachedAll = recipesBySig.get(node.signature) || [];
+                const kids = (Number(node.recipeCount) || 0) > 0 || attachedAll.length > 0 ? attachedAll.filter(kidMatches) : [];
                 const open = openGroups[node.id] === true;
                 return h('div', {key: 'wf:' + node.id, className: 'cfs-wgroup'},
                   h('div', {className: 'cfs-whead'},
@@ -5477,16 +7434,18 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
                     h('span', {className: 'cfs-wtitle', title: node.id}, node.name || node.id),
                     h('span', {className: 'cfs-badge dim'}, workflowSourceLabel(node.source)),
                     node.source === 'recipe-base'
-                      ? h('span', {className: 'cfs-tag', title: '这张图只存在于配方里：要删请删下面的配方'},
-                        '删配方才能删它') : null,
+                      ? h('span', {className: 'cfs-tag', title: '这张图没有独立的 .json，只存在于配方里：删它会连这组配方一起删'},
+                        '只存在于配方') : null,
                     node.source === 'template' && typeof node.origin === 'string' && node.origin !== ''
                       ? h('span', {className: 'cfs-tag'}, node.origin) : null,
                     h('span', {className: 'cfs-tag'}, kids.length + ' 个配方'),
                     h('span', {className: 'cfs-sp'}),
-                    node.source === 'library'
+                    node.source === 'library' || node.source === 'recipe-base'
                       ? h('button', {className: 'cfs-btn cfs-danger', style: {padding: '1px 6px'},
-                        title: '从工作流库删除这条记录（不碰磁盘文件）',
-                        onClick: () => removeEntry(node.id)}, '删除')
+                        title: node.source === 'recipe-base'
+                          ? '删除这组配方（这张图没有独立文件）'
+                          : '删除工作流，连同挂在它下面的配方',
+                        onClick: () => removeEntry(node, attachedAll.length)}, '删除')
                       : node.source === 'template'
                         ? h('button', {className: 'cfs-btn cfs-danger', style: {padding: '1px 6px'},
                           title: '删除磁盘上的这个 .json 工作流文件（不可恢复）',
@@ -5526,7 +7485,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
         onPointerCancel: onGvUp,
         onClick: (event) => { if (event.target === event.currentTarget) closeGalleryView(); },
       },
-        h('div', {className: 'cfs-gvbox',
+        h('div', {className: 'cfs-gvbox', ref: galleryViewBoxRef, tabIndex: -1,
           style: galleryViewPos === null ? undefined : {
             position: 'fixed',
             left: galleryViewPos.x + 'px',
@@ -5546,7 +7505,7 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
             typeof galleryView.size === 'number' && galleryView.size > 0
               ? h('span', {}, formatBytes(galleryView.size)) : null,
             galleryIndex >= 0
-              ? h('span', {}, '第 ' + (galleryIndex + 1) + ' / ' + galleryVisible.length + ' 张') : null,
+              ? h('span', {}, '第 ' + (galleryIndex + 1) + ' / ' + galleryVisible.length + ' 张（本页）') : null,
             h('span', {className: 'cfs-sp'}),
             h('button', {className: 'cfs-btn', title: '上一张（←）', onClick: () => stepGallery(-1)}, '‹ 上一张'),
             h('button', {className: 'cfs-btn', title: '下一张（→）', onClick: () => stepGallery(1)}, '下一张 ›'),
@@ -5555,13 +7514,14 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
               : h('button', {className: 'cfs-btn', title: '回到默认位置（屏幕下方）',
                 onClick: () => setGalleryViewPos(null)}, '复位'),
             h('a', {className: 'cfs-btn', href: galleryView.url, target: '_blank', rel: 'noreferrer'}, '打开原文件'),
-            h('button', {className: 'cfs-btn cfs-danger', title: '删除这条产物（文件与参数侧车）',
+            h('button', {className: 'cfs-btn cfs-danger', title: '删除这条产物（Delete 键同效，5 秒内可撤销）',
               onClick: () => removeGalleryItem(galleryView)}, '删除'),
             h('button', {className: 'cfs-btn',
               disabled: !(galleryView.meta && typeof galleryView.meta.recipe === 'string' && galleryView.meta.recipe !== ''),
               title: '按侧车里的参数回填到节点，再载入画布',
               onClick: () => { reuseParams(galleryView); closeGalleryView(); }}, '用这些参数再生成'),
-            h('button', {className: 'cfs-btn', onClick: () => closeGalleryView()}, '关闭 ✕')),
+            h('button', {className: 'cfs-btn cfs-gvclose', title: '关闭（Esc）',
+              onClick: () => closeGalleryView()}, '关闭 ✕')),
           h('div', {className: 'cfs-gvbody'},
             galleryView.kind === 'video'
               ? h('video', {className: 'cfs-gvvid', src: galleryView.url, controls: true, autoPlay: true,
@@ -5574,7 +7534,25 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
                   ? '画布产物没有参数侧车（ComfyUI 直接落盘），prompt / 尺寸 / 种子都无从回填。'
                   : '该产物生成于创作台之前，没有记录参数。')))),
 
-      toast ? h('div', {className: 'cfs-toast' + (toast.kind === 'err' ? ' err' : '')}, toast.message) : null);
+      // 提示条：删除后的撤销按钮就在这里（role 跟着语义走，读屏能听到「已删除」）。
+      toast ? h('div', {
+        key: 'toast',
+        className: 'cfs-toast' + (toast.kind === 'err' ? ' err' : '') + (toast.kind === 'undo' ? ' undo' : ''),
+        role: toast.kind === 'err' ? 'alert' : 'status',
+        'aria-live': toast.kind === 'err' ? 'assertive' : 'polite',
+      },
+        h('span', {key: 'm'}, toast.message),
+        toast.action === undefined ? null : h('button', {
+          key: 'a',
+          type: 'button',
+          className: 'cfs-btn',
+          onClick: () => {
+            const action = toast.action;
+            clearTimeout(toastTimer.current);
+            setToast(null);
+            action.onClick();
+          },
+        }, toast.action.label)) : null);
   }
 
   function Icon({size = 16}) {
@@ -5590,11 +7568,15 @@ position:relative;height:100%;min-height:0;display:flex;flex-direction:column;ba
   return {
     inject: ['slots'],
     __internals: {measure, portPoint, linkPath, layout, normalize, nodeRows, rowHeight, nextId, isWidget, hitsInBox,
+      slotMediaKind, mediaNameItem, ownMediaItem, slotMediaOf, MediaChip, NodeCard, GalleryCell, Widget,
       recipeFormValues, normalizeFieldValue, CreatorField, CreatorControl,
+      JsonTree, JsonTextTree, JsonTreeRow, jsonKind, kindLabel, isLinkRef, parseJsonText, stringifyJson,
+      countJsonNodes, jsonDepth, jsonWithChild, jsonWithoutChild, jsonAppendChild, cloneJson,
+      jsonRenameChild, jsonMoveChild, jsonConvertKind, jsonCollapsiblePaths, jsonPathKey,
       framesForSeconds, durationHint, loraNamesFromNodes, loraRefable, loraRefOf, serializeLoras,
       loraRowsFromParams, referenceShasFromParams, appendReference, serializeReferences, editModeAdjust,
       resolveSeed, referenceUrl, LoraField, ImagesField, LoraRefresh, GalleryPanel, GraphBar,
-      canvasShortcutAllowed, generateStatusText, draftStore, draftOf, dropDraft,
+      canvasShortcutAllowed, generateStatusText, draftStore, draftOf, dropDraft, Page,
       filterGalleryItems, galleryHaystack, clampSidebarWidth, clampBottomHeight, clampSize,
       readSize, writeSize, readFlag, writeFlag, dragNodes, trackPointer,
       jobIsRecipe, jobGroupOf, jobLabel, jobRecipeId, groupJobs, filterJobs, jobsPage, relativeTime,

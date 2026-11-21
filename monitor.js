@@ -19,7 +19,15 @@ export const TAIL_BYTES = 200 * 1024;
 const EVENT_KEEP = 20;
 const LINE_KEEP = 400;
 const FETCH_TIMEOUT_MS = 2500;
+/**
+ * /queue 的超时要单独给：它返回的每一条都带整张工作流（H3 一条就 40-80KB），
+ * 长队列时几十条就是几 MB —— 2.5 秒的通用超时必然超时，一超时队列被清空、
+ * 进度全没了，工具那边只能说「读不到 ComfyUI」。队列读取慢是正常的，不是离线。
+ */
+const QUEUE_TIMEOUT_MS = 15000;
 const GPU_TIMEOUT_MS = 3000;
+/** WS 静默多久才认为「事件被顶掉了」：模型加载阶段本来就可能一两分钟没有 progress。 */
+const WATCHDOG_QUIET_MS = 120_000;
 
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
 
@@ -83,6 +91,8 @@ const DONE_RE = /Prompt executed in ([\d.]+)\s*seconds?/;
 const INTERRUPT_RE = /Interrupting prompt ([0-9a-zA-Z-]+)/;
 const MODEL_RE = /Requested to load (\S+)/;
 const STAGED_RE = /Model (\S+) prepared for dynamic VRAM loading\.\s*([\d.]+)\s*MB Staged/;
+/** ComfyUI 每收到一个任务就打一行 'got prompt'（并发时会有很多行）。 */
+const GOT_PROMPT_RE = /(?:^|\s)got prompt\s*$/i;
 const ERROR_PATTERNS = [
   /Traceback \(most recent call last\)/,
   /CUDA out of memory/i,
@@ -102,7 +112,16 @@ export function parseLogLine(line) {
   if (text === '') return undefined;
 
   const progress = parseProgress(text);
-  if (progress !== undefined) return { kind: 'progress', text, detail: progress };
+  if (progress !== undefined) {
+    // tqdm 的描述段是加载阶段唯一的心跳：'… Model Initializing …' / '… Initialization complete!'
+    // 采样本身有步数，加载没有 —— 所以这两句比 step 更能回答「卡在哪」。
+    const note = /Initialization complete/i.test(text)
+      ? '模型初始化完成'
+      : /Model Initializ/i.test(text)
+        ? '模型初始化中'
+        : undefined;
+    return { kind: 'progress', text, detail: progress, note };
+  }
 
   const done = DONE_RE.exec(text);
   if (done !== null) return { kind: 'done', text, detail: done[1] + ' 秒' };
@@ -113,23 +132,42 @@ export function parseLogLine(line) {
     return { kind: 'interrupt', text, detail: '全局中断' };
   }
 
+  // ComfyUI 常打 '[ERROR] Output will be ignored'（节点输出类型不匹配，图照常跑完）。
+  // 把它当失败会让人以为任务挂了，而它连警告都算不上。
+  if (/\[ERROR\]\s*Output will be ignored/i.test(text)) return undefined;
   if (ERROR_PATTERNS.some((pattern) => pattern.test(text))) {
     return { kind: 'error', text, detail: text.slice(0, 200) };
   }
 
   const staged = STAGED_RE.exec(text);
-  if (staged !== null) return { kind: 'model-load', text, detail: staged[1] + ' · ' + staged[2] + 'MB' };
+  if (staged !== null) {
+    return {
+      kind: 'model-ready',
+      text,
+      detail: staged[1] + ' 已载入 ' + staged[2] + 'MB',
+      model: staged[1],
+      mb: Number(staged[2]),
+    };
+  }
   const model = MODEL_RE.exec(text);
-  if (model !== null) return { kind: 'model-load', text, detail: model[1] };
+  if (model !== null) return { kind: 'model-load', text, detail: '加载 ' + model[1], model: model[1] };
+  if (GOT_PROMPT_RE.test(text)) return { kind: 'queued', text, detail: 'ComfyUI 已接收任务', queued: true };
 
   return undefined;
 }
 
 /** 默认取数：只打 127.0.0.1，带超时，失败抛给 refresh 的 catch。 */
-function defaultFetchJson(port) {
+function defaultFetchJson(port, options = {}) {
+  const queueTimeout = Number.isFinite(options.queueTimeoutMs) && options.queueTimeoutMs > 0
+    ? Number(options.queueTimeoutMs)
+    : QUEUE_TIMEOUT_MS;
+  const timeout = Number.isFinite(options.fetchTimeoutMs) && options.fetchTimeoutMs > 0
+    ? Number(options.fetchTimeoutMs)
+    : FETCH_TIMEOUT_MS;
   return async (pathname) => {
+    const ms = pathname.startsWith('/queue') ? queueTimeout : timeout;
     const response = await fetch('http://127.0.0.1:' + String(port) + pathname, {
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(ms),
     });
     if (!response.ok) throw new Error('HTTP ' + String(response.status));
     return response.json();
@@ -207,7 +245,9 @@ export function createMonitor(options = {}) {
     ? Number(options.backoffMs)
     : 500;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
-  const fetchJson = typeof options.fetchJson === 'function' ? options.fetchJson : defaultFetchJson(port);
+  const fetchJson = typeof options.fetchJson === 'function'
+    ? options.fetchJson
+    : defaultFetchJson(port, { queueTimeoutMs: options.queueTimeoutMs, fetchTimeoutMs: options.fetchTimeoutMs });
   const gpuProbe = typeof options.gpuProbe === 'function' ? options.gpuProbe : defaultGpuProbe;
   const resolveRecipe = typeof options.resolveRecipe === 'function' ? options.resolveRecipe : undefined;
   const wsFactory = typeof options.wsFactory === 'function'
@@ -220,6 +260,26 @@ export function createMonitor(options = {}) {
     clientId: typeof options.clientId === 'string' && options.clientId !== '' ? options.clientId : undefined,
     online: undefined,
     queue: { running: 0, pending: 0, items: [], runningItem: undefined },
+    // 队列读数的健康度：长队列时 /queue 会慢甚至超时，这时保留上一份并标 stale，
+    // 比把队列清零、把进度全抹掉有用得多。
+    queueStale: false,
+    queueError: undefined,
+    queueMs: 0,
+    /** 当前这条 runningItem 是什么时候进入视野的（看门狗算静默起点）。 */
+    queueSinceAt: 0,
+    /*
+     * 加载阶段的状态：日志里是「Requested to load X」→「Model X prepared … N MB Staged」
+     * 两步，中间可能几十秒没有任何 tqdm。生图很快，所以用户最常卡在这里 ——
+     * 光有 stage:'loading' 说不清是「正在载哪个模型」还是「载完了在准备」。
+     */
+    loadingModel: undefined,
+    loadingAt: 0,
+    modelReadyAt: 0,
+    modelReadyMb: undefined,
+    lastQueuedAt: 0,
+    /** 最近一条 tqdm 描述（模型初始化中 / 初始化完成）：加载阶段唯一的心跳。 */
+    lastNote: undefined,
+    lastNoteAt: 0,
     promptGraphs: new Map(),
     stats: undefined,
     gpu: undefined,
@@ -236,6 +296,10 @@ export function createMonitor(options = {}) {
       socket: undefined, state: 'closed', manualClose: false,
       promptId: undefined, nodeId: undefined, progress: undefined,
       error: undefined, startAt: 0,
+      // 最近一次收到 executing / progress 的时刻：队列读不回来时靠它判断「WS 还在说话」。
+      lastEventAt: 0,
+      // 上一次看门狗重连的时刻：防止在「一直没事件」时每拍都重连。
+      lastReconnectAt: 0,
       // 已经跑完的节点产物（executed 事件里带的 output）：结构同 /history 的 outputs，
       // 运行中就能把图/视频挂到画布节点上，不必等整条 prompt 结束。
       outputs: {},
@@ -246,8 +310,41 @@ export function createMonitor(options = {}) {
     stopped: true,
   };
 
+  /** 把一条事件归到「加载 / 已载入 / 接收」三个状态位上；重复行也更新时刻。 */
+  function trackPhase(event, at) {
+    if (event.kind === 'model-load') {
+      state.loadingModel = String(event.model ?? event.detail ?? '').slice(0, 120);
+      state.loadingAt = at;
+      state.modelReadyAt = 0;
+      state.modelReadyMb = undefined;
+      state.lastModel = state.loadingModel;
+      return;
+    }
+    if (event.kind === 'model-ready') {
+      state.lastModel = String(event.model ?? state.lastModel ?? '').slice(0, 120);
+      state.modelReadyMb = Number.isFinite(event.mb) ? event.mb : undefined;
+      state.modelReadyAt = at;
+      state.loadingAt = 0;
+      return;
+    }
+    if (event.kind === 'queued') {
+      state.lastQueuedAt = at;
+      return;
+    }
+    if (event.kind === 'progress') {
+      // 有步数就说明已经进采样，加载阶段结束。
+      state.loadingAt = 0;
+      if (typeof event.note === 'string' && event.note !== '') {
+        state.lastNote = event.note;
+        state.lastNoteAt = at;
+      }
+    }
+  }
+
   function pushEvent(event, stamp) {
     const at = Number.isFinite(stamp) ? stamp : now();
+    // 状态跟踪放在去重之前：同一行重复出现也代表「还停在这一步」，时间要跟着走。
+    trackPhase(event, at);
     const last = state.events[state.events.length - 1];
     if (last !== undefined && last.kind === event.kind && last.text === event.text) {
       last.at = at;
@@ -262,7 +359,7 @@ export function createMonitor(options = {}) {
     };
     state.events.push(record);
     if (state.events.length > EVENT_KEEP) state.events.shift();
-    if (event.kind === 'model-load') state.lastModel = String(event.detail ?? event.text).slice(0, 120);
+    // lastModel 由 trackPhase 记（它拿得到模型名本身，而不是「加载 X」这句话）。
     if (event.kind === 'error') state.lastError = String(event.detail ?? event.text).slice(0, 200);
   }
 
@@ -309,7 +406,26 @@ export function createMonitor(options = {}) {
   }
 
   /** 只读末尾 tailBytes：首次 seek 到 size-tailBytes，之后只读新增部分。 */
-  async function pullTail() {
+  let tailInFlight;
+
+  /**
+   * 并发调用复用同一次读取。
+   *
+   * 两个坑都要避开：
+   *   1. 两路按同一个 offset 各读一遍，同一批日志事件会被计入两次（幽灵进度）；
+   *   2. 用「在飞就 return」把后来的调用直接丢掉 —— 那么 await refresh() 的调用方
+   *      （面板 / comfy_monitor）可能拿到一份根本没读日志的快照，表现就是
+   *      「模型加载信息没有」。复用 promise 两边都对。
+   */
+  function pullTail() {
+    if (tailInFlight !== undefined) return tailInFlight;
+    tailInFlight = pullTailOnce().finally(() => {
+      tailInFlight = undefined;
+    });
+    return tailInFlight;
+  }
+
+  async function pullTailOnce() {
     const path = await pickLog();
     if (path === undefined) return;
     if (path !== state.tail.path) {
@@ -362,7 +478,9 @@ export function createMonitor(options = {}) {
     const running = Array.isArray(raw?.queue_running) ? raw.queue_running : [];
     const pending = Array.isArray(raw?.queue_pending) ? raw.queue_pending : [];
     state.promptGraphs.clear();
-    for (const entry of [...running, ...pending]) {
+    // 只有「正在跑」的那条需要节点图（executing 事件只带 node id，类名要回图里查）。
+    // 排队中的图以前也全塞进 Map：长队列时这是白占几十 MB 内存、每次 refresh 还要遍历一遍。
+    for (const entry of running) {
       if (!Array.isArray(entry)) continue;
       const promptId = typeof entry[1] === 'string' ? entry[1] : undefined;
       const graph = entry[2];
@@ -379,19 +497,46 @@ export function createMonitor(options = {}) {
     };
   }
 
+  /**
+   * 两个端点分开判定：/system_stats 很轻，是「实例还在不在」的判据；
+   * /queue 很重（每条都带整张图），长队列时慢或超时**不等于离线**。
+   * 以前的写法把两者塞进一个 try，/queue 一超时就把 online 打成 false 并把队列清零，
+   * 于是「工具查不到进度」—— 明明实例在跑、任务在排队。
+   */
   async function pullQueue() {
-    try {
-      const [queue, stats] = await Promise.all([fetchJson('/queue'), fetchJson('/system_stats')]);
-      state.queue = normalizeQueue(queue);
-      state.stats = stats !== null && typeof stats === 'object' ? stats : undefined;
-      state.online = true;
-    } catch {
-      // 读不到就如实说读不到：留着上一次的「运行中」比说不知道更误导。
-      state.online = false;
-      state.stats = undefined;
-      state.queue = { running: 0, pending: 0, items: [], runningItem: undefined };
-      state.promptGraphs.clear();
+    const started = now();
+    const [queueResult, statsResult] = await Promise.allSettled([
+      fetchJson('/queue'),
+      fetchJson('/system_stats'),
+    ]);
+
+    if (queueResult.status === 'fulfilled') {
+      const previousId = state.queue.runningItem === undefined ? '' : String(state.queue.runningItem.promptId ?? '');
+      const nextQueue = normalizeQueue(queueResult.value);
+      const nextId = nextQueue.runningItem === undefined ? '' : String(nextQueue.runningItem.promptId ?? '');
+      // 换了一条运行中的任务就重置「它是什么时候开始被看见的」：看门狗用它算静默时长。
+      if (nextId !== previousId) state.queueSinceAt = now();
+      state.queue = nextQueue;
+      state.queueStale = false;
+      state.queueError = undefined;
+      state.queueMs = Math.max(0, Math.round(now() - started));
+    } else {
+      // 保留上一份队列：慢一拍的读数仍比「队列未知」有用；同时标记 stale 让调用方知道。
+      state.queueStale = true;
+      state.queueError = queueResult.reason instanceof Error ? queueResult.reason.message : String(queueResult.reason);
+      // 失败也要记耗时：否则 pollDelay() 一直按上次成功的读数决定节奏，
+      // 连续超时时仍然每 2 秒打一次 /queue，等于把事件循环让给一个读不回来的请求。
+      state.queueMs = Math.max(0, Math.round(now() - started));
     }
+
+    if (statsResult.status === 'fulfilled') {
+      state.stats = statsResult.value !== null && typeof statsResult.value === 'object' ? statsResult.value : undefined;
+      state.online = true;
+      return;
+    }
+    state.stats = undefined;
+    // 状态都读不到才算离线；只丢 /queue 时实例是活的，队列按上一份 stale 展示。
+    state.online = queueResult.status === 'fulfilled';
   }
 
   async function pullGpu() {
@@ -407,7 +552,27 @@ export function createMonitor(options = {}) {
     await Promise.all([pullQueue(), pullTail(), pullGpu()]);
   }
 
+  /**
+   * WS 看门狗：ComfyUI 的 sockets 是一张以 client_id 为键的字典（server.py），
+   * 别的进程用同一个 id 连上来会把我们顶下去 —— 而且**不会关掉我们的 socket**，
+   * 于是 onclose 不触发、重连逻辑不启动，表现就是「应用在跑，但进度永远停住」。
+   * 判据：队列说本进程的任务在跑，WS 却连续两分钟一条事件都没有 → 强制重连一次，
+   * ComfyUI 会在连接建立时补发当前 executing 节点。
+   */
+  function watchdog() {
+    const running = state.queue.runningItem;
+    if (running === undefined || state.queueStale === true) return;
+    if (typeof running.clientId !== 'string' || running.clientId !== state.clientId) return;
+    if (state.ws.state !== 'open') return;
+    const anchor = Math.max(state.ws.lastEventAt, state.queueSinceAt);
+    if (anchor === 0 || now() - anchor < WATCHDOG_QUIET_MS) return;
+    if (now() - state.ws.lastReconnectAt < WATCHDOG_QUIET_MS) return;
+    state.ws.lastReconnectAt = now();
+    connectWs();
+  }
+
   function pump() {
+    watchdog();
     if (state.pumping !== undefined) return state.pumping;
     state.pumping = refresh()
       .catch(() => undefined)
@@ -439,6 +604,7 @@ export function createMonitor(options = {}) {
     const data = message.data !== null && typeof message.data === 'object' ? message.data : {};
     try {
       if (message.type === 'executing') {
+        state.ws.lastEventAt = now();
         const promptId = typeof data.prompt_id === 'string' ? data.prompt_id : undefined;
         if (promptId !== undefined && promptId !== state.ws.promptId) {
           state.ws.promptId = promptId;
@@ -454,6 +620,7 @@ export function createMonitor(options = {}) {
           if (state.ws.startAt === 0) state.ws.startAt = now();
         }
       } else if (message.type === 'progress') {
+        state.ws.lastEventAt = now();
         const promptId = typeof data.prompt_id === 'string' ? data.prompt_id : undefined;
         if (promptId !== undefined && promptId !== state.ws.promptId) {
           state.ws.promptId = promptId;
@@ -464,6 +631,13 @@ export function createMonitor(options = {}) {
           total: Number.isFinite(Number(data.max)) ? Number(data.max) : undefined,
           node: data.node === undefined ? undefined : String(data.node),
         };
+        // 节点高亮不能只靠 executing：ComfyUI 的 executing / progress 都只发给「提交时的
+        // client_id」，WS 只要晚连一瞬就再也收不到那条 executing，但 progress 是每步都发的。
+        // 只认 executing 时，节点少的任务（典型是 H3 视频）就完全没有高亮。
+        const progressNode = data.display_node !== undefined && data.display_node !== null
+          ? data.display_node
+          : data.node;
+        if (progressNode !== undefined && progressNode !== null) state.ws.nodeId = String(progressNode);
         if (state.ws.startAt === 0) state.ws.startAt = now();
       } else if (message.type === 'executed') {
         // ComfyUI 每跑完一个节点就推一条：{node_id, output}。这是运行中唯一可靠的产物来源
@@ -558,16 +732,32 @@ export function createMonitor(options = {}) {
     if (!state.stopped) connectWs();
   }
 
+  /**
+   * 下一拍的间隔：/queue 读得越慢，就拉得越稀。
+   * 长队列时每 2 秒解析几 MB JSON，等于把事件循环让给监控自己 —— 面板的请求反而排不上队。
+   */
+  function pollDelay() {
+    const readMs = Number.isFinite(state.queueMs) ? state.queueMs : 0;
+    if (readMs > 1200) return Math.min(Math.max(pollMs * 4, 8_000), 15_000);
+    if (readMs > 600) return Math.min(Math.max(pollMs * 2, 4_000), 8_000);
+    return pollMs;
+  }
+
+  function schedulePoll() {
+    if (state.stopped || pollMs <= 0) return;
+    if (state.timers.poll !== undefined) clearTimeout(state.timers.poll);
+    const timer = setTimeout(() => {
+      void pump().finally(() => schedulePoll());
+    }, pollDelay());
+    timer?.unref?.();
+    state.timers.poll = timer;
+  }
+
   function start() {
     if (!state.stopped) return api;
     state.stopped = false;
     connectWs();
-    if (pollMs > 0) {
-      state.timers.poll = setInterval(() => {
-        void pump();
-      }, pollMs);
-      state.timers.poll?.unref?.();
-    }
+    schedulePoll();
     void pump();
     return api;
   }
@@ -575,7 +765,7 @@ export function createMonitor(options = {}) {
   function stop() {
     state.stopped = true;
     if (state.timers.poll !== undefined) {
-      clearInterval(state.timers.poll);
+      clearTimeout(state.timers.poll);
       state.timers.poll = undefined;
     }
     if (state.timers.reconnect !== undefined) {
@@ -588,13 +778,43 @@ export function createMonitor(options = {}) {
 
   function deriveStage(running, wsStep) {
     if (!running) return 'idle';
+    if (Number.isFinite(wsStep) && wsStep > 0) return 'sampling';
+    // 采样每步可能隔十几秒，中间还穿插别的任务的 'got prompt'。
+    // 用「最近一次 tqdm 有多新」判断，比「最后一条事件是什么」稳得多。
+    if (state.lastProgressAt > 0 && now() - state.lastProgressAt < 30_000) return 'sampling';
+    const last = state.events[state.events.length - 1];
+    if (last !== undefined && (last.kind === 'done' || last.kind === 'interrupt')) return 'idle';
     const lastLine = state.lines.length > 0 ? state.lines[state.lines.length - 1] : '';
     if (/decod/i.test(lastLine)) return 'decoding';
-    if (Number.isFinite(wsStep) && wsStep > 0) return 'sampling';
-    const last = state.events[state.events.length - 1];
-    if (last !== undefined && last.kind === 'progress') return 'sampling';
-    if (last !== undefined && (last.kind === 'done' || last.kind === 'interrupt')) return 'idle';
     return 'loading';
+  }
+
+  /**
+   * 一句话说清现在卡在哪：加载哪个模型、载了多久、还是已经在采样。
+   * 生图任务只有十几秒，用户需要的正是这一段 —— 光一个 stage:'loading' 不够。
+   */
+  function phaseTextOf(stage, step, totalSteps) {
+    if (stage === 'sampling') {
+      if (Number.isFinite(step) && Number.isFinite(totalSteps) && totalSteps > 0) {
+        return '采样 ' + String(step) + '/' + String(totalSteps) + ' 步';
+      }
+      return '采样中';
+    }
+    if (stage === 'decoding') return 'VAE 解码';
+    if (stage === 'loading') {
+      if (state.loadingAt > 0 && state.loadingModel !== undefined) {
+        const sec = Math.max(0, Math.round((now() - state.loadingAt) / 1000));
+        return '正在加载 ' + state.loadingModel + '（已 ' + String(sec) + ' 秒）';
+      }
+      if (state.modelReadyAt > 0 && state.lastModel !== undefined) {
+        const sec = Math.max(0, Math.round((now() - state.modelReadyAt) / 1000));
+        return '模型 ' + state.lastModel + ' 已载入'
+          + (Number.isFinite(state.modelReadyMb) ? '（' + String(state.modelReadyMb) + 'MB）' : '')
+          + '，准备采样（已 ' + String(sec) + ' 秒）';
+      }
+      return '加载 / 准备中';
+    }
+    return undefined;
   }
 
   function vramSnapshot() {
@@ -627,9 +847,50 @@ export function createMonitor(options = {}) {
     return { usedMiB, freeMiB, totalMiB, usedPct: totalMiB > 0 ? Math.round((usedMiB / totalMiB) * 100) : undefined };
   }
 
+  /**
+   * 队列里没有 runningItem 时的兜底：WS 还在说话（30 秒内收到过 executing / progress）
+   * 就按 WS 报进度。
+   *
+   * 为什么需要：/queue 返回的是「每条都带整张图」的大响应，长队列首读就可能超时。
+   * 以前只看队列，队列一慢就等于没有进度 —— 明明 ComfyUI 正在跑、WS 正在推步数。
+   */
+  function wsOnlySnapshot() {
+    const ws = state.ws;
+    const id = ws.promptId;
+    if (id === undefined || ws.lastEventAt === 0) return undefined;
+    if (now() - ws.lastEventAt > 30_000) return undefined;
+    if (ws.progress === undefined && ws.nodeId === undefined) return undefined;
+    const step = ws.progress?.step;
+    const total = ws.progress?.total;
+    const elapsedSec = ws.startAt > 0 ? Math.round(((now() - ws.startAt) / 1000) * 10) / 10 : undefined;
+    const secPerIt = Number.isFinite(step) && step > 0 && elapsedSec !== undefined
+      ? Math.round((elapsedSec / step) * 100) / 100
+      : undefined;
+    return {
+      promptId: id,
+      outputs: ws.outputs,
+      source: 'ws',
+      nodeId: ws.nodeId,
+      nodeClass: nodeClassOf(ws.promptId, ws.nodeId),
+      step,
+      totalSteps: total,
+      percent: Number.isFinite(step) && Number.isFinite(total) && total > 0 ? Math.round((step / total) * 100) : undefined,
+      elapsedSec,
+      etaSec: secPerIt !== undefined && Number.isFinite(total) ? Math.round(secPerIt * Math.max(0, total - step)) : undefined,
+      secPerIt,
+      stage: deriveStage(true, step),
+      // 队列读数缺失，前端的「排队数」这段不完整 —— 说出来，不假装。
+      queueUnknown: true,
+    };
+  }
+
   function currentSnapshot() {
     const runningItem = state.queue.runningItem;
-    if (runningItem === undefined) return { source: 'idle', stage: 'idle' };
+    // 队列读数是上一拍的（/queue 超时）：那份 runningItem 可能早就跑完了。
+    // 只有 WS 还在说话才继续报进度，否则如实说空闲 —— 这正是「任务结束了却一直显示运行中」
+    // 的反向误导，跟「查不到进度」一样坏。
+    if (state.queueStale === true) return wsOnlySnapshot() ?? { source: 'idle', stage: 'idle' };
+    if (runningItem === undefined) return wsOnlySnapshot() ?? { source: 'idle', stage: 'idle' };
     const queuedClientId = runningItem.clientId;
     // clientId 对不上 = 这个任务不是本进程提交的，executing / progress 不会发给我们。
     const mismatch = queuedClientId !== undefined && state.clientId !== undefined && queuedClientId !== state.clientId;
@@ -699,7 +960,7 @@ export function createMonitor(options = {}) {
       logAgeSec: ageSec(state.logUpdatedAt),
       progressAgeSec: ageSec(state.lastProgressAt === 0 ? undefined : state.lastProgressAt),
     };
-    recent.stalled = state.queue.running > 0 && state.currentStage === 'idle';
+    recent.stalled = state.queue.running > 0 && state.currentStage === 'idle' && state.queueStale !== true;
     return recent;
   }
 
@@ -708,6 +969,15 @@ export function createMonitor(options = {}) {
     try {
       const current = currentSnapshot();
       state.currentStage = current.stage;
+      // 「卡在哪」的答案就在这几个字段里：加载哪个模型、已多久、有没有 tqdm 心跳。
+      const currentWithPhase = {
+        ...current,
+        phaseText: phaseTextOf(current.stage, current.step, current.totalSteps),
+        model: state.lastModel,
+        modelMb: state.modelReadyMb,
+        // note 只在加载阶段有意义：进采样后那句「模型初始化完成」留在界面上只是噪声。
+        note: current.stage === 'loading' ? state.lastNote : undefined,
+      };
       // 契约：返回值不含 undefined 键、不含非有限数（宿主严格校验，一个 undefined 就整条拒收）。
       // 「没有这个值」一律表达成「键不存在」或 null，而不是 undefined。
       return dropUndefined({
@@ -717,9 +987,14 @@ export function createMonitor(options = {}) {
           running: state.queue.running,
           pending: state.queue.pending,
           remaining: state.queue.pending,
+          // 读数是否最新：true 表示这一次 /queue 没读回来，下面这份是上一拍留下的。
+          stale: state.queueStale === true,
+          readMs: Number.isFinite(state.queueMs) ? state.queueMs : 0,
+          // 为什么没读回来：只给「stale=true」等于让调用方猜。
+          error: state.queueError,
           items: state.queue.items.map((item) => ({ ...item })),
         },
-        current,
+        current: currentWithPhase,
         vram: vramSnapshot(),
         ram: ramSnapshot(),
         gpu: state.gpu === undefined ? {} : { ...state.gpu },
@@ -778,7 +1053,8 @@ export function summarize(snapshot, options = {}) {
   const items = Array.isArray(snapshot.queue?.items) ? snapshot.queue.items : [];
   // 队列里有任务，但证据说没东西在执行：这是「卡住了吗」最该被说清楚的形态，
   // 不能退回一句「空闲」（真机上任务被打断后队列项常常还挂着）。
-  if (snapshot.queue?.running > 0 && current.stage === 'idle' && current.source !== 'idle') {
+  // 队列读数 stale 时不能下「任务停了」的结论：那份 running 可能已经是上一拍的。
+  if (snapshot.queue?.running > 0 && snapshot.queue?.stale !== true && current.stage === 'idle' && current.source !== 'idle') {
     const age = Number(snapshot.recent?.logAgeSec);
     const ageText = Number.isFinite(age)
       ? (age >= 60 ? String(Math.round(age / 60)) + ' 分钟' : String(age) + ' 秒')
@@ -793,13 +1069,19 @@ export function summarize(snapshot, options = {}) {
       + '没有新输出（' + why + '）：这条任务多半已停止，取消后重新提交即可 · ' + memory;
   }
   if (current.source === 'idle' || current.stage === 'idle') {
-    const queueText = items.length === 0 ? '队列为空' : '队列 ' + String(items.length) + ' 个任务';
+    const base = items.length === 0 ? '队列为空' : '队列 ' + String(items.length) + ' 个任务';
+    // 队列读得慢/超时（长队列常见）时把这件事说出来：面板与工具都不该假装读数是最新的。
+    const queueText = snapshot.queue?.stale === true ? base + '（上一次读取没回来，这是上一拍的数据）' : base;
     return '空闲 · ' + queueText + ' · ' + memory;
   }
   const name = typeof current.recipe === 'string' && current.recipe !== ''
     ? current.recipe
     : (typeof current.promptId === 'string' ? current.promptId.slice(0, 8) : '任务');
-  const stageText = (STAGE_TEXT[current.stage] ?? '执行') + (current.source === 'log' ? '（日志）' : '');
+  // 加载 / 解码阶段没有步数，phaseText 才是那句人话（采样阶段另有 progressText，不重复拼）。
+  const phaseWording = (current.stage === 'loading' || current.stage === 'decoding')
+    && typeof current.phaseText === 'string' && current.phaseText !== '';
+  const stageText = (phaseWording ? current.phaseText : (STAGE_TEXT[current.stage] ?? '执行'))
+    + (current.source === 'log' ? '（日志）' : '');
   let progressText;
   if (Number.isFinite(current.step) && Number.isFinite(current.totalSteps) && current.totalSteps > 0) {
     progressText = String(current.step) + '/' + String(current.totalSteps) + ' 步（'
@@ -812,6 +1094,7 @@ export function summarize(snapshot, options = {}) {
   const parts = [name + ' · ' + stageText + ' ' + progressText, memory];
   const eta = etaText(current.etaSec);
   if (eta !== '') parts.push(eta);
+  if (snapshot.queue?.stale === true) parts.push('队列读得慢，这份排队数是上一拍的');
   const line = parts.join(' · ');
   if (options.hint !== true) return line;
   return line + '；' + hintLine(snapshot);
@@ -836,7 +1119,9 @@ export function compactLine(snapshot) {
   const percent = Number.isFinite(current.percent) ? Math.round(current.percent) + '%' : '';
   const stepText = Number.isFinite(current.step) && Number.isFinite(current.totalSteps)
     ? String(current.step) + '/' + String(current.totalSteps) + ' 步 ' + percent
-    : (current.stage === 'loading' ? '加载模型' : '进行中 ' + percent);
+    : (typeof current.phaseText === 'string' && current.phaseText !== ''
+      ? current.phaseText
+      : (current.stage === 'loading' ? '加载模型' : '进行中 ' + percent));
   const vram = snapshot.vram ?? {};
   const ram = snapshot.ram ?? {};
   return stepText
@@ -859,7 +1144,12 @@ export function monitorReply(snapshot, options = {}) {
   const summary = summarize(snapshot);
   const hint = options.watchHint === true ? hintLine(snapshot) : undefined;
   return dropUndefined({
-    status: snapshot.online === false ? 'offline' : (snapshot.current.source === 'idle' ? 'idle' : 'running'),
+    // 队列读数陈旧且 WS 也没动静时，不能报 running：那条任务很可能已经结束了。
+    status: snapshot.online === false
+      ? 'offline'
+      : (snapshot.current.source === 'idle'
+        ? (snapshot.queue?.stale === true && snapshot.queue?.running > 0 ? 'unknown' : 'idle')
+        : 'running'),
     online: snapshot.online,
     baseUrl: `http://127.0.0.1:${snapshot.port}`,
     message: hint === undefined ? summary : `${summary}；${hint}`,

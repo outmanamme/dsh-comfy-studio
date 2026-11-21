@@ -1,0 +1,28 @@
+/* 渲染兜底：面板崩了也不把 main slot 打成白屏 */
+.cfs-crash{padding:18px;align-items:flex-start;justify-content:flex-start}
+.cfs-crashbox{display:flex;flex-direction:column;gap:7px;max-width:620px;padding:14px;
+  border:1px solid var(--cfs-warn);border-radius:var(--cfs-r);background:var(--cfs-surface-2)}
+.cfs-crashbox b{color:var(--cfs-warn)}
+.cfs-crashmsg{font-family:var(--cfs-font-mono);font-size:var(--cfs-fs-2);color:var(--cfs-text-soft);
+  word-break:break-word;white-space:pre-wrap;max-height:30vh;overflow:auto}
+.cfs-thumb{max-width:min(360px,100%);max-height:260px;border-radius:var(--cfs-r);border:1px solid var(--cfs-border-strong);display:block}
+/* 视频按宽高比给足宽度：框太小的时候，原生 controls 会占掉大半个画面 */
+.cfs-vid{width:min(560px,100%);height:auto;min-width:280px;border-radius:var(--cfs-r);background:var(--cfs-bg-deep)}
+.cfs-toast{position:absolute;left:50%;bottom:var(--cfs-space-5);transform:translateX(-50%);background:var(--cfs-surface-2);
+  border:1px solid var(--cfs-accent-dim);color:var(--cfs-accent-text);padding:7px 14px;border-radius:var(--cfs-r);font-size:var(--cfs-fs-2);
+  box-shadow:0 8px 24px rgba(0,0,0,.6);max-width:min(70%,640px);z-index:20;white-space:pre-wrap;
+  display:flex;align-items:center;gap:8px}
+/* 删除后的撤销按钮：小、贴右、不抢文案 */
+.cfs-toast .cfs-btn{flex:none;padding:2px 8px;font-size:var(--cfs-fs-1);border-radius:var(--cfs-r)}
+.cfs-toast.undo{border-color:var(--cfs-accent-strong)}
+.cfs-toast.err{border-color:var(--cfs-danger);color:var(--cfs-danger-text);background:var(--cfs-danger-wash)}
+.cfs-empty{padding:14px;text-align:center;color:var(--cfs-text-faint);font-size:var(--cfs-fs-2);line-height:1.6}
+.cfs-zoom{position:absolute;right:10px;bottom:10px;display:flex;gap:4px;z-index:5}
+.cfs-hint{position:absolute;left:12px;top:10px;font-size:var(--cfs-fs-1);color:var(--cfs-text-faint);z-index:3;
+  pointer-events:none;line-height:1.6}
+.cfs-mode{display:inline-flex;gap:2px;padding:2px;background:var(--cfs-well);border:1px solid var(--cfs-border);
+  border-radius:var(--cfs-r);flex:none}
+.cfs-mode button{background:none;border:none;color:var(--cfs-text-dim);font:inherit;font-size:var(--cfs-fs-2);
+  padding:3px 10px;border-radius:var(--cfs-r);cursor:pointer;font-family:inherit}
+.cfs-mode button:hover{color:var(--cfs-accent-strong)}
+.cfs-mode button.on{background:var(--cfs-accent-wash);color:var(--cfs-accent);font-weight:600}

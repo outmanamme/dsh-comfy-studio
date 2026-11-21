@@ -61,8 +61,8 @@ const h3Ui = deriveUi(h3);
 const h3Fields = fieldMap(h3Ui);
 
 // ── 1. 类型集合 ────────────────────────────────────────────────
-check('FIELD_TYPES 是规格里的 9 个 token', () => {
-  assert.deepEqual(FIELD_TYPES, ['textarea', 'text', 'int', 'float', 'bool', 'select', 'seed', 'loras', 'images']);
+check('FIELD_TYPES 是规格里的 10 个 token（json = 级联树）', () => {
+  assert.deepEqual(FIELD_TYPES, ['textarea', 'text', 'int', 'float', 'bool', 'select', 'seed', 'loras', 'images', 'json']);
 });
 
 // ── 2. qwen-turbo：有 params 的常规配方 ────────────────────────

@@ -9,11 +9,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-// react lives in the DSH profile, not in this package.
+// react 优先取本包的 devDependency：profile 里那份是**孤儿包**（不在任何 lockfile 里），
+// 一次 pnpm install 就会被 prune 掉，脚本随即不可运行。宿主运行时仍然用自己注入的
+// React（产物里 React 是 external），这里只是 SSR 断言需要一份 react-dom/server。
+const LOCAL_MODULES = fileURLToPath(new URL('../node_modules', import.meta.url));
 const PROFILE = process.env.COMFY_STUDIO_PROFILE || 'C:/Users/xuping/.dsh/profiles/desktop';
-const PATHS = [PROFILE + '/node_modules'];
+const PATHS = [LOCAL_MODULES, PROFILE + '/node_modules'];
 function load(id) {
   return require(require.resolve(id, { paths: PATHS }));
 }

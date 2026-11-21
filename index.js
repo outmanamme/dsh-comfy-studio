@@ -9,18 +9,18 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { PassThrough, Readable, Writable } from 'node:stream';
 
 import {
   ComfyError,
   STATE_DIR,
   compactObjectInfo,
-  deleteLibrary,
   discoverBase,
   freeModels,
   freeSettings,
   guessContentType,
+  hostToken,
   listJobs,
   listLibrary,
   makeClient,
@@ -30,6 +30,8 @@ import {
   rememberJob,
   requireBase,
   promptStatusLabel,
+  queuePosition,
+  STUDIO_CLIENT_ID,
   resolveConnection,
   resolvePromptStatus,
   resolveRefs,
@@ -40,6 +42,7 @@ import {
   closeStudioLog,
   lastSubmit,
   releaseService,
+  startGateway,
   startService,
   stripEditorFields,
   updateJob,
@@ -48,12 +51,55 @@ import {
   writeJson,
 } from './comfy.js';
 import { baseWorkflowName, groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
-import { deleteGalleryItem, scanGallery, writeMeta } from './gallery.js';
-import { compactLine, createMonitor, monitorReply } from './monitor.js';
-import { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
+import { deleteOneRecipe, deleteWorkflowWithRecipes } from './studio-deletion.js';
+import { GALLERY_MAX_LIMIT, deleteGalleryItem, deleteGalleryItems, isGalleryMedia, isInsideGallery, linkCounts, queryGallery, scanGallery, writeMeta } from './gallery.js';
+import { recoverWorkflow } from './recover.js';
+import { submitTracked } from './submit.js';
+import { deleteOutputs, deleteRun } from './deletion.js';
+import { promptIdsWithOutputs } from './outputs.js';
+import { createMonitor, monitorReply } from './monitor.js';
+import { isTerminalStatus, listRuns, listStaleRuns, markLost, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
 import { deriveUi, normalizeUi } from './recipe-ui.js';
 import { h3Prepare, h3Validate } from './recipe-h3.js';
 import { qwenPrepare, qwenValidate } from './recipe-qwen.js';
+
+/**
+ * M3-A：16 个工具的 schema 唯一来源是 src/server/tools/registry.ts（构建进 dist/server.js）。
+ *
+ * 这里用**动态 import + 顶层 await** 取它，而不是静态 import：
+ *   - 静态 import 一旦失败（产物没构建、宿主不允许 node:sqlite、路径不对），整个插件
+ *     模块都加载不起来 —— 面板、路由、技能一起消失，只剩下一条看不懂的加载错误；
+ *   - 动态 import 失败只让工具回退到本文件的内联定义（toolSet()），其余功能照常。
+ *
+ * 执行体不搬：createToolSet 收的是 runtime 表，这里把 legacyRunMap() 原样喂进去，
+ * 于是 schema 单源、业务逻辑仍只有一份（工具层按方案 §3.7 只做薄封装）。
+ */
+const runtimeModule = await import('./dist/server.js').catch(() => undefined);
+/** 工具注册表（M3-A）：schema 单源，见 src/server/tools/registry.ts。 */
+const createToolSetFromRegistry = typeof runtimeModule?.createToolSet === 'function'
+  ? runtimeModule.createToolSet
+  : undefined;
+/** Koa 装配器（M3-B）：CFS_USE_KOA=1 时用它替换 toFetchDispatch，见 src/server/entry.ts。 */
+const createKoaFetchHandlersFromRegistry = typeof runtimeModule?.createKoaFetchHandlers === 'function'
+  ? runtimeModule.createKoaFetchHandlers
+  : undefined;
+
+/**
+ * 运行时装配诊断：M3 的切换是**开关式**的（CFS_USE_KOA / registry 回退），出问题时
+ * 最费时间的一步是「到底走了哪条路径」。这两个值在装配时被真实改写，不靠猜。
+ */
+const assemblyState = { http: 'dispatch', tools: 'inline' };
+
+/** 当前装配形态：http=koa|dispatch，tools=registry|inline；available 说明产物是否带对应能力。 */
+export function runtimeDiagnostics() {
+  return {
+    http: assemblyState.http,
+    tools: assemblyState.tools,
+    registryAvailable: createToolSetFromRegistry !== undefined,
+    koaAvailable: createKoaFetchHandlersFromRegistry !== undefined,
+    koaSwitch: process.env.CFS_USE_KOA === '1',
+  };
+}
 
 /**
  * 配方钩子按 provider 串起来：H3 只认带 h3 元数据的视频配方，Qwen 只认带 qwen
@@ -137,7 +183,8 @@ function monitorNow() {
     monitorHandle.monitor = createMonitor({
       port,
       logPaths: monitorLogPaths(),
-      clientId: record?.clientId,
+      // 兜底也必须是同一个身份：第一次提交前监控就以它连上，之后不必再重连。
+      clientId: record?.clientId ?? STUDIO_CLIENT_ID,
       resolveRecipe: (promptId) => recipeIndex().get(promptId),
     });
     monitorHandle.monitor.start();
@@ -167,9 +214,14 @@ function stopMonitor() {
 /** 轮询节奏与上限（spec C）：2 秒一次，最多 60 分钟，连续 3 次传输失败就放弃。 */
 const RUN_POLL = {
   intervalMs: 2_000,
+  // 长队列里几十条记录要合并产物，每 2 秒打一次 /history 会把 ComfyUI 拖慢；
+  // 跑得越久的记录越不急，按年龄退避到 8 / 15 秒。
+  slowIntervalMs: 8_000,
+  idleIntervalMs: 15_000,
   timeoutMs: 60 * 60 * 1000,
   maxFailures: 3,
   // 一次 push 十几条时，上限太小会让后面的记录永远停在 queued（拿不到 /history 合并）。
+  // 超出的不再丢弃，进 waiting 队列，前面的记录一停表就补位。
   maxPollers: 24,
   keep: 500,
 };
@@ -178,7 +230,20 @@ const RUN_POLL = {
 async function fetchHistoryEntry(promptId) {
   const { client } = await connect(false);
   if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
-  return await client.history(promptId);
+  // 单条 /history 最多等 10 秒：客户端默认 30 秒，一条卡住就会把整轮对账
+  // （预算 8 秒）和 reconcileHandle.running 一起占死，期间别的触发全部被复用掉。
+  let timer;
+  try {
+    return await Promise.race([
+      client.history(promptId),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('读 /history 超时（10 秒）')), 10_000);
+        timer?.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
@@ -194,19 +259,73 @@ export function createRunTracker(options = {}) {
   const fetchHistory = typeof options.fetchHistory === 'function' ? options.fetchHistory : fetchHistoryEntry;
   const onDone = typeof options.onDone === 'function'
     ? options.onDone
-    : () => { try { pruneRuns(stateDir, { keep: RUN_POLL.keep }); } catch { /* 剪枝失败不影响记录 */ } };
+    : () => {
+      try {
+        // 有产物的记录不参与 keep 计数、只瘦身：剪掉它们会让图库里的产物永久变成孤儿。
+        pruneRuns(stateDir, { keep: RUN_POLL.keep, protectedIds: promptIdsWithOutputs(stateDir) });
+      } catch { /* 剪枝失败不影响记录 */ }
+    };
 
   const pollers = new Map();
+  /** 超过 maxPollers 时在这里排队等补位：以前是直接丢掉，那些记录就永远停在 queued。 */
+  const waiting = [];
+
+  /**
+   * 下一拍什么时候来：跑得越久越不急。
+   * 2 秒是一开始要的（用户盯着条），15 秒是长队列时的上限（几十条记录一起打 /history 没意义）。
+   */
+  function intervalFor(entry) {
+    const slow = Number.isFinite(options.slowIntervalMs) && options.slowIntervalMs > 0
+      ? options.slowIntervalMs
+      : RUN_POLL.slowIntervalMs;
+    const idle = Number.isFinite(options.idleIntervalMs) && options.idleIntervalMs > 0
+      ? options.idleIntervalMs
+      : RUN_POLL.idleIntervalMs;
+    const age = Date.now() - entry.startedAt;
+    if (age < 60_000) return intervalMs;
+    if (age < 10 * 60_000) return Math.max(intervalMs, slow);
+    return Math.max(intervalMs, idle);
+  }
+
+  /** 用一次性的 setTimeout 串起下一拍：间隔能随任务年龄变，setInterval 做不到。 */
+  function schedule(promptId) {
+    const entry = pollers.get(promptId);
+    if (entry === undefined) return;
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    const timer = setTimeout(() => {
+      void tick(promptId).finally(() => {
+        if (pollers.has(promptId)) schedule(promptId);
+      });
+    }, intervalFor(entry));
+    timer?.unref?.();
+    entry.timer = timer;
+  }
+
+  /** 有空位就把 waiting 里最老的一条提上来。 */
+  function promote() {
+    while (waiting.length > 0 && pollers.size < maxPollers) {
+      const next = waiting.shift();
+      if (next === undefined || pollers.has(next)) continue;
+      start(next);
+    }
+  }
 
   function stop(promptId) {
     const entry = pollers.get(promptId);
+    if (entry !== undefined) {
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      pollers.delete(promptId);
+    }
+    // 清掉等待位：显式停下（取消 / 清空队列）的任务不该在补位时又活过来。
+    const at = waiting.indexOf(String(promptId ?? ''));
+    if (at >= 0) waiting.splice(at, 1);
     if (entry === undefined) return false;
-    if (entry.timer !== undefined) clearInterval(entry.timer);
-    pollers.delete(promptId);
+    promote();
     return true;
   }
 
   function stopAll() {
+    waiting.length = 0;
     for (const promptId of [...pollers.keys()]) stop(promptId);
   }
 
@@ -216,15 +335,10 @@ export function createRunTracker(options = {}) {
    */
   function abandon(promptId, reason) {
     stop(promptId);
-    try {
-      const run = readRun(stateDir, promptId);
-      if (run !== undefined && (run.status === 'queued' || run.status === 'running')) {
-        updateRun(stateDir, promptId, { status: 'running' });
-      }
-    } catch {
-      /* 状态改写失败就算了，反正记录还在 */
-    }
-    console.warn(`[comfy-studio] 运行记录 ${promptId} ${reason}，停止追踪，状态保留 running。`);
+    // 状态一个字都不改：abandon 只代表「本进程不再盯这条」，既不等于失败，也不等于开始跑。
+    // 以前把 queued 直接写成 running，长队列里会与周期对账互相拉扯（对账改回 queued、
+    // 超时又改回 running），面板上于是长期显示「运行中」而任务其实还在排队。
+    console.warn(`[comfy-studio] 运行记录 ${promptId} ${reason}，停止追踪，状态保持原样。`);
   }
 
   async function tick(promptId) {
@@ -232,7 +346,7 @@ export function createRunTracker(options = {}) {
     if (entry === undefined) return;
     if (Date.now() - entry.startedAt > timeoutMs) {
       // 超时放弃：状态留在 running，不编造完成。
-      abandon(promptId, `超过 ${Math.round(timeoutMs / 60000)} 分钟仍未进 /history`);
+      abandon(promptId, `提交后超过 ${Math.round(timeoutMs / 60000)} 分钟仍未进 /history`);
       return;
     }
     let history;
@@ -255,27 +369,185 @@ export function createRunTracker(options = {}) {
     try { onDone(promptId); } catch { /* 剪枝/回调失败不影响记录 */ }
   }
 
+  /**
+   * 一条记录「已经等了多久」的起点：优先用记录自己的提交时间。
+   * 用 track 的那一刻做起点会把排队时长算漏 —— 长队列里一条任务可能先排 50 分钟、
+   * 再跑 8 分钟，「60 分钟还没进 history」就该从提交算起。
+   */
+  function startedAtOf(promptId) {
+    try {
+      const run = readRun(stateDir, promptId);
+      const ms = Date.parse(run?.at ?? '');
+      if (Number.isFinite(ms)) return ms;
+    } catch {
+      /* 读不到就用现在 */
+    }
+    return Date.now();
+  }
+
+  function start(id) {
+    if (pollers.has(id)) return;
+    const entry = { failures: 0, startedAt: startedAtOf(id), timer: undefined };
+    pollers.set(id, entry);
+    schedule(id);
+  }
+
+  /**
+   * 盯上一条记录。满了就进 waiting 排队，**不丢**：
+   * 丢掉的记录没有任何东西会再把它从 queued 推到终态，面板上就永远是一条假排队。
+   */
   function track(promptId) {
     const id = String(promptId ?? '');
     if (id === '') return false;
     if (pollers.has(id)) return true;
+    if (waiting.includes(id)) return true;
     if (pollers.size >= maxPollers) {
-      console.warn(`[comfy-studio] 运行轮询器已满（${maxPollers}），${id.slice(0, 8)} 的产物只能等下次进队列/手动刷新再合并。`);
+      waiting.push(id);
       return false;
     }
-    const entry = { failures: 0, startedAt: Date.now(), timer: undefined };
-    const timer = setInterval(() => { void tick(id); }, intervalMs);
-    timer?.unref?.();
-    entry.timer = timer;
-    pollers.set(id, entry);
+    start(id);
     return true;
   }
 
-  return { track, stop, stopAll, active: () => [...pollers.keys()] };
+  return {
+    track,
+    stop,
+    stopAll,
+    active: () => [...pollers.keys()],
+    waiting: () => [...waiting],
+  };
 }
 
 /** 插件自己用的那一个轮询器：与进程同寿，dispose 时 stopAll。 */
 const runTracker = createRunTracker();
+
+/* ------------------------------------------------------------------ *
+ * 对账：把「队列里没有、/history 里也没有」的记录判成 lost
+ *
+ * 为什么必须有它：runs/*.json 是落盘的，ComfyUI 的队列与 /history 都在内存里。
+ * DSH 一重启，内存里的轮询器全丢；ComfyUI 若也重启过，那条记录就再没有任何东西
+ * 会把它从 queued/running 推到终态 —— 面板「运行记录」里于是永远挂着一堆假排队。
+ * 这里每次触发都做一次三态核对：
+ *   在队列里 → 按队列修正状态，并重新盯上；
+ *   有历史   → 合并产物；
+ *   都没有   → 判 lost 并写清原因（不再是「排队中」）。
+ * ------------------------------------------------------------------ */
+
+const RECONCILE = {
+  /** 两次对账的最小间隔：面板每 3 秒轮询 /monitor，不能每拍都去扫一遍记录。 */
+  minIntervalMs: 30_000,
+  /** 刚提交的记录给一段宽限：它可能还在 /prompt 的返回路上，尚未进 /queue。 */
+  graceMs: 45_000,
+  /** 单轮对账的时间预算：超了就留到下一轮，绝不因为对账把接口拖住。 */
+  budgetMs: 8_000,
+  /** 一次最多核对多少条：只有 open 状态的记录会被检查，这里再给个上限兜底。 */
+  maxChecks: 60,
+};
+
+const reconcileHandle = { at: 0, running: undefined, last: undefined };
+
+async function reconcileWork() {
+  let client;
+  try {
+    const connected = await connect(false);
+    client = connected.client;
+  } catch {
+    return { status: 'offline', reason: '读不到 ComfyUI 连接配置' };
+  }
+  if (client === undefined) return { status: 'offline', reason: 'ComfyUI 未运行' };
+  let queue;
+  try {
+    queue = await client.queue();
+  } catch (error) {
+    return { status: 'offline', reason: '读 /queue 失败：' + (error instanceof Error ? error.message : String(error)) };
+  }
+
+  // 队列是服务端唯一权威的「还活着」的证据：先记录每条的任务状态。
+  const live = new Map();
+  for (const entry of Array.isArray(queue?.queue_running) ? queue.queue_running : []) {
+    if (typeof entry?.[1] === 'string' && entry[1] !== '') live.set(entry[1], 'running');
+  }
+  for (const entry of Array.isArray(queue?.queue_pending) ? queue.queue_pending : []) {
+    if (typeof entry?.[1] === 'string' && entry[1] !== '' && !live.has(entry[1])) live.set(entry[1], 'queued');
+  }
+
+  const stale = listStaleRuns(STATE_DIR, { limit: RECONCILE.maxChecks });
+  const started = Date.now();
+  const result = { status: 'ok', checked: 0, resumed: 0, recovered: 0, lost: 0, skipped: 0, live: live.size };
+
+  for (const run of stale) {
+    const id = run !== null && typeof run === 'object' && typeof run.promptId === 'string' ? run.promptId : '';
+    if (id === '') continue;
+    result.checked += 1;
+
+    const liveStatus = live.get(id);
+    if (liveStatus !== undefined) {
+      if (run.status !== liveStatus) {
+        try { updateRun(STATE_DIR, id, { status: liveStatus }); } catch { /* 写不进去就下一轮 */ }
+      }
+      // 重启后轮询器是空的：还活着的任务必须重新盯上，否则产物永远不会合并。
+      runTracker.track(id);
+      result.resumed += 1;
+      continue;
+    }
+
+    const ageMs = Date.now() - Date.parse(run.at ?? run.updatedAt ?? '');
+    if (Number.isFinite(ageMs) && ageMs < RECONCILE.graceMs) {
+      result.skipped += 1;
+      continue;
+    }
+    if (Date.now() - started > RECONCILE.budgetMs) {
+      result.skipped += 1;
+      continue;
+    }
+
+    let history;
+    try {
+      history = await fetchHistoryEntry(id);
+    } catch {
+      // 读不到不是「任务不存在」的证据：这一轮跳过，下一轮再说。
+      result.skipped += 1;
+      continue;
+    }
+    if (history !== undefined && history !== null) {
+      recordHistory(STATE_DIR, id, history);
+      runTracker.track(id); // 可能还差最后一步收敛，让它自己补齐
+      result.recovered += 1;
+      continue;
+    }
+    markLost(STATE_DIR, id, { reason: 'ComfyUI 的队列与历史里都没有这条任务（实例重启或队列被清空）' });
+    runTracker.stop(id);
+    result.lost += 1;
+  }
+
+  return result;
+}
+
+/**
+ * 对账入口：30 秒节流，同一时刻只跑一轮，永不抛。
+ * 对账是旁路 —— /runs 不能因为 ComfyUI 慢就变成 500。
+ */
+export async function reconcileRuns(options = {}) {
+  if (reconcileHandle.running !== undefined) return reconcileHandle.running;
+  const now = Date.now();
+  if (options.force !== true && now - reconcileHandle.at < RECONCILE.minIntervalMs) {
+    return reconcileHandle.last ?? { status: 'skipped' };
+  }
+  reconcileHandle.at = now;
+  reconcileHandle.running = reconcileWork()
+    .catch((error) => ({ status: 'error', reason: error instanceof Error ? error.message : String(error) }))
+    .then((result) => {
+      reconcileHandle.last = { ...result, at: new Date().toISOString() };
+      reconcileHandle.running = undefined;
+      // 只在真的动了记录时打一行：静默的对账不该每 30 秒刷一次日志。
+      if (result.status === 'ok' && (result.lost > 0 || result.recovered > 0 || result.resumed > 0)) {
+        console.info('[comfy-studio] 对账：检查 ' + String(result.checked) + ' 条，回到队列 ' + String(result.resumed)
+          + '，合并历史 ' + String(result.recovered) + '，判失效 ' + String(result.lost) + '，跳过 ' + String(result.skipped));
+      }
+      return reconcileHandle.last;
+    });
+  return reconcileHandle.running;
+}
 
 /**
  * 一条运行记录的开始：落盘 + 盯上它的 /history。
@@ -285,6 +557,9 @@ function startRunRecord(input) {
   try {
     const run = recordSubmit(STATE_DIR, input);
     runTracker.track(run.promptId);
+    // 提交用的 clientId 只有监控知道（ComfyUI 的 executing / progress 是单播给它的）。
+    // 每次提交都对齐一次：图像与视频走的是同一条路，谁都不该缺节点高亮。
+    try { monitorNow(); } catch { /* 监控起不来不影响记录 */ }
     return run;
   } catch (error) {
     console.warn('[comfy-studio] 运行记录写入失败（已提交的任务不受影响）：' + (error instanceof Error ? error.message : String(error)));
@@ -305,7 +580,7 @@ function captureClient(client, onSubmitted) {
       if (typeof value !== 'function') return value;
       if (prop !== 'submit') return value.bind(target);
       return async (workflow, options = {}) => {
-        const clientId = typeof options.clientId === 'string' && options.clientId !== '' ? options.clientId : randomUUID();
+        const clientId = typeof options.clientId === 'string' && options.clientId !== '' ? options.clientId : STUDIO_CLIENT_ID;
         const queued = await value.call(target, workflow, { ...options, clientId });
         try { onSubmitted({ workflow, promptId: queued.promptId, clientId }); } catch { /* 记录不打断运行 */ }
         return queued;
@@ -317,6 +592,118 @@ function captureClient(client, onSubmitted) {
 /* ------------------------------------------------------------------ *
  * HTTP plumbing
  * ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ *
+ * 面板票据（认证面 1）
+ *
+ * 目标不是"防外人"，而是"让每次控制都留下一条任务记录"：写操作必须带票据，
+ * 而票据只能从 DSH 页面或工具拿到。媒体走签名 URL（<img> 带不了 header）。
+ *
+ * 强度要说清楚：票据挡得住"本机其它进程顺手 curl"，挡不住"能读 DSH 页面内存的攻击者"。
+ * 真正的强制点在 8188 的 dsh_guard（宿主 token）与 19488 的双凭证。
+ * ------------------------------------------------------------------ */
+
+const TICKET_TTL_MS = 12 * 3600_000;
+/** 不需要票据的路径：状态查询与媒体读取（媒体另有签名 URL 加强）。 */
+const PUBLIC_SUFFIXES = new Set(['status', 'output', 'view', 'ticket']);
+
+export function issueTicket(claims = {}) {
+  const payload = Buffer.from(JSON.stringify({
+    v: 1,
+    kind: typeof claims.kind === 'string' ? claims.kind : 'ui',
+    scope: Array.isArray(claims.scope) && claims.scope.length > 0 ? claims.scope : ['read', 'write'],
+    jti: randomBytes(8).toString('hex'),
+    iat: Date.now(),
+    exp: Date.now() + TICKET_TTL_MS,
+  })).toString('base64url');
+  const mac = createHmac('sha256', hostToken()).update(payload).digest('base64url');
+  return payload + '.' + mac;
+}
+
+export function verifyTicket(ticket, need) {
+  const raw = typeof ticket === 'string' ? ticket.trim() : '';
+  const at = raw.lastIndexOf('.');
+  if (at <= 0) return undefined;
+  const payload = raw.slice(0, at);
+  const mac = raw.slice(at + 1);
+  if (mac === '') return undefined;
+  const expect = createHmac('sha256', hostToken()).update(payload).digest('base64url');
+  const given = Buffer.from(mac);
+  const wanted = Buffer.from(expect);
+  if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) return undefined;
+  let claims;
+  try {
+    claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return undefined;
+  }
+  if (claims === null || typeof claims !== 'object' || Array.isArray(claims)) return undefined;
+  if (!Number.isFinite(claims.exp) || claims.exp < Date.now()) return undefined;
+  if (need !== undefined && !(Array.isArray(claims.scope) && claims.scope.includes(need))) return undefined;
+  return claims;
+}
+
+/** 媒体签名 URL：id + 过期时间一起签，地址不可枚举、不可伪造。 */
+export function signMediaUrl(id, ttlMs) {
+  const ttl = Number.isFinite(ttlMs) ? ttlMs : 7 * 24 * 3600_000;
+  const exp = Date.now() + ttl;
+  const sig = createHmac('sha256', hostToken()).update(String(id) + '|' + exp).digest('base64url').slice(0, 32);
+  return PREFIX + 'output?id=' + encodeURIComponent(String(id)) + '&exp=' + exp + '&sig=' + sig;
+}
+
+/** 校验媒体签名；缺参数回 'absent'，不匹配回 'invalid'，通过回 'ok'。 */
+export function verifyMediaSig(id, exp, sig) {
+  if (exp === undefined || exp === null || sig === undefined || sig === null || String(exp) === '' || String(sig) === '') return 'absent';
+  const at = Number(exp);
+  if (!Number.isFinite(at) || at < Date.now()) return 'invalid';
+  const expect = createHmac('sha256', hostToken()).update(String(id) + '|' + at).digest('base64url').slice(0, 32);
+  const given = Buffer.from(String(sig));
+  const wanted = Buffer.from(expect);
+  if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) return 'invalid';
+  return 'ok';
+}
+
+/** authMode：enforce（默认）/ warn / off。warn 只告警不拦，便于排障。 */
+function authModeOf() {
+  try {
+    const own = JSON.parse(readFileSync(join(STATE_DIR, 'config.json'), 'utf8'));
+    const mode = String(own?.authMode ?? '').trim().toLowerCase();
+    return mode === 'off' || mode === 'warn' ? mode : 'enforce';
+  } catch {
+    return 'enforce';
+  }
+}
+
+/** 从 node req 或 fetch Request 上取 header（两种形态都在用）。 */
+function headerOf(req, name) {
+  const headers = req !== null && typeof req === 'object' ? req.headers : undefined;
+  if (headers === undefined || headers === null) return '';
+  if (typeof headers.get === 'function') {
+    const value = headers.get(name);
+    return typeof value === 'string' ? value : '';
+  }
+  const value = headers[name] ?? headers[String(name).toLowerCase()];
+  return typeof value === 'string' ? value : '';
+}
+
+const TICKET_401 = { error: '缺少有效票据：面板操作请从 DSH 页面发起（工具调用不受影响）；也可以 GET /api/comfy-studio/ticket 取一张。' };
+
+/**
+ * GET ticket —— 取一张面板票据。
+ *
+ * 只认 loopback Host：这不是身份（本机进程都能伪造），是"别把票据发给外部来源"的防呆。
+ * DSH 页面若拿到 index-inject 注入的 __CFS_TICKET__，根本不需要调这里。
+ */
+async function handleTicket(req, res) {
+  const host = headerOf(req, 'host').toLowerCase();
+  const loopback = host === '' || host.startsWith('127.0.0.1') || host.startsWith('localhost') || host.startsWith('[::1]');
+  if (!loopback) throw new ComfyError('票据只发给本机面板：' + host, 403);
+  sendJson(res, 200, {
+    ticket: issueTicket({ kind: 'ui', scope: ['read', 'write'] }),
+    ttlMs: TICKET_TTL_MS,
+    authMode: authModeOf(),
+  });
+}
 
 function sendJson(res, status, body) {
   const text = JSON.stringify(body);
@@ -475,6 +862,51 @@ class CaptureResponse extends Writable {
 }
 
 /**
+ * 流式版本的 CaptureResponse：多一个「头部就绪」信号（M5-SSE）。
+ *
+ * 旧类的 Response 只能等 handler 结算之后再取（toFetchRoute 里 await handler），
+ * 长连接永远结算不了，于是 SSE 一个字节也发不出去。这里把 headReady 提前到
+ * writeHead / 首次 write / end 任一时刻，fetch 就能先交 Response、再让 handler 继续写。
+ */
+class StreamingCaptureResponse extends CaptureResponse {
+  constructor() {
+    super();
+    this.headSettled = false;
+    this.headReady = new Promise((resolve) => {
+      this.resolveHead = resolve;
+    });
+  }
+
+  settleHead(empty) {
+    if (this.headSettled) return;
+    this.headSettled = true;
+    const status = Number.isInteger(this.statusCode) && this.statusCode >= 200 && this.statusCode <= 599 ? this.statusCode : 200;
+    const headers = new Headers();
+    for (const [key, value] of this.headerMap) headers.set(key, value);
+    this.resolveHead({ status, headers, empty });
+  }
+
+  writeHead(status, headers) {
+    const result = super.writeHead(status, headers);
+    this.settleHead(false);
+    return result;
+  }
+
+  _write(chunk, encoding, callback) {
+    // handler 没写头就直接写体（极少数）：按 node 的默认 200 处理。
+    if (!this.headWritten) this.headWritten = true;
+    this.settleHead(false);
+    return super._write(chunk, encoding, callback);
+  }
+
+  _final(callback) {
+    // 既没写头也没写体 = 空响应（204 语义），交给 toStreamingFetchRoute 回 null body。
+    this.settleHead(!this.headWritten);
+    return super._final(callback);
+  }
+}
+
+/**
  * 一条 ROUTES 表项 -> 一个 connection.fetch 路由的 fetch 函数。
  * 方法检查与错误映射跟原来的 webServer 包装逐字对齐：
  *   - 方法不符 -> 405 JSON（原包装就有的行为，不能因为换注册表就丢）
@@ -510,6 +942,48 @@ function toFetchRoute(handler, method) {
   };
 }
 
+/**
+ * 流式版本的 toFetchRoute（M5-SSE）：与它**只差两处**，其余（405、错误映射、abort 传导）
+ * 逐条复用，避免两条出口在错误语义上漂移：
+ *   1. 不 await handler：SSE 的 handler 装完定时器就返回，但即使它挂住也不能卡住 Response；
+ *   2. 不等 handler 结算：头部一就绪就交 Response，body 是 handler 正在写的真流。
+ */
+export function toStreamingFetchRoute(handler, method) {
+  return async (request) => {
+    if ((request.method ?? 'GET').toUpperCase() !== method) {
+      return jsonResponse(405, { error: `只支持 ${method}` });
+    }
+    const res = new StreamingCaptureResponse();
+    if (request.signal !== undefined && typeof request.signal.addEventListener === 'function') {
+      request.signal.addEventListener('abort', () => {
+        if (!res.destroyed) res.destroy();
+      }, { once: true });
+    }
+    // 不 await：长连接 handler 要一直挂着写帧，await 它等于永久挂起。
+    void Promise.resolve(handler(toNodeRequest(request), res)).catch((error) => {
+      if (res.destroyed) return;
+      if (error && typeof error === 'object' && 'report' in error) {
+        sendJson(res, error.status ?? 400, { error: error.message, report: error.report });
+      } else {
+        fail(res, error);
+      }
+      if (!res.writableEnded) res.end();
+    });
+
+    // 消费者取消（reader.cancel / 连接断开）会 destroy bodyStream：反过来收掉 handler，
+    // 否则 res.on('close') 永远等不到，定时器就留在宿主里。
+    res.bodyStream.once('close', () => {
+      if (!res.writableEnded && !res.destroyed) res.destroy();
+    });
+
+    const info = await res.headReady;
+    if (info.empty || info.status === 204 || info.status === 304) {
+      return new Response(null, { status: info.status, headers: info.headers });
+    }
+    return new Response(Readable.toWeb(res.bodyStream), { status: info.status, headers: info.headers });
+  };
+}
+
 /* ------------------------------------------------------------------ *
  * Route registration
  * ------------------------------------------------------------------ */
@@ -521,8 +995,45 @@ async function connect(force = false) {
   return { base, config, client };
 }
 
+/**
+ * 节点 schema 缓存（M5-B）：内存 → node_schema 表 → 8188。
+ *
+ * 为什么要持久化：/object_info 是 MB 级的，重启宿主后原来那份内存缓存就没了，
+ * 面板一打开就要再下一遍。落库之后冷启动直接命中。
+ * 取不到产物（dist 缺失 / 库打不开）时返回 null，nodeSchema 回落到本文件原有的内存缓存，
+ * 于是 SQLite 出问题也不会把节点面板拖死。
+ */
+let nodeSchemaCache = null;
+function schemaCacheWithStorage() {
+  if (nodeSchemaCache !== null) return nodeSchemaCache;
+  if (typeof runtimeModule?.NodeSchemaCache !== 'function' || typeof runtimeModule?.createDbSchemaStorage !== 'function') {
+    return null;
+  }
+  try {
+    nodeSchemaCache = new runtimeModule.NodeSchemaCache({
+      storage: runtimeModule.createDbSchemaStorage(runtimeModule.storage().db),
+      // 与旧实现的 240s 保持一致：缓存窗口是行为契约，不是性能参数。
+      ttlMs: 240_000,
+    });
+    return nodeSchemaCache;
+  } catch {
+    nodeSchemaCache = null;
+    return null;
+  }
+}
+
 /** Live node schema, cached for a few minutes because /object_info is multi-MB. */
 async function nodeSchema(client, force = false) {
+  const cache = schemaCacheWithStorage();
+  if (cache !== null) {
+    try {
+      // force 语义与旧实现一致：跳过已有缓存，重新取一份并覆盖持久化记录。
+      if (force) cache.invalidate(client.base);
+      return await cache.get(client.base, () => client.objectInfo());
+    } catch {
+      // 落回内存路径：持久化层坏了不该影响出图/建图。
+    }
+  }
   const now = Date.now();
   if (!force && schemaCache.nodes && schemaCache.base === client.base && now - schemaCache.at < 240_000) {
     return schemaCache.nodes;
@@ -538,6 +1049,8 @@ async function nodeSchema(client, force = false) {
  * ------------------------------------------------------------------ */
 
 async function handleStatus(req, res) {
+  // 后台对账：面板开着就会持续收敛，不必等用户点「刷新」。
+  void reconcileRuns();
   let connected;
   try {
     connected = await connect(params(req).get('refresh') === '1');
@@ -597,6 +1110,8 @@ async function handleStatus(req, res) {
     },
     config: { port: config.port, gatewayPort: config.gatewayPort, studioDir: config.studioDir },
     instances: instances(config),
+    // 对账是可观测的：面板/脚本不必等「记录看起来不对」才发现它没在跑。
+    runs: { reconcile: reconcileHandle.last ?? null },
   });
 }
 
@@ -614,6 +1129,17 @@ async function handleStart(req, res) {
     return;
   }
   sendJson(res, 503, { ok: false, error: result.message, ...result, gpu });
+}
+
+/**
+ * 拉起常驻网关（19488）。面板顶栏「网关 ○」离线时点击就是走这里：
+ * 网关在跑就复用，没在跑就 spawn qwen_gateway.py 并轮询到监听为止。
+ */
+async function handleGatewayStart(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const { config } = await connect(false);
+  const result = await startGateway(config);
+  sendJson(res, result.ok ? 200 : 503, result);
 }
 
 async function handleRelease(req, res) {
@@ -676,10 +1202,12 @@ function adoptQueueSnapshot(list, status) {
         record = readRun(STATE_DIR, promptId);
       }
       if (record === undefined) continue;
-      const terminal = record.status === 'done' || record.status === 'error'
-        || record.status === 'cancelled' || record.status === 'canceled';
+      // 终态保护：done / error / cancelled / lost 一律不再被队列降级。
+      // 以前这里自写了一份不含 lost 的列表，于是被判死的记录一旦在过期队列快照里露出
+      // 又被改回 queued —— 徽标说「排队」，详情里却还挂着「已失效」的理由。
+      const terminal = isTerminalStatus(record.status);
       if (record.status !== status && !terminal) {
-        updateRun(STATE_DIR, promptId, { status });
+        updateRun(STATE_DIR, promptId, { status, lostReason: null, error: null });
       }
     } catch {
       /* 快照是旁路，写不进去不影响队列查询 */
@@ -688,6 +1216,7 @@ function adoptQueueSnapshot(list, status) {
 }
 
 async function handleQueue(req, res) {
+  void reconcileRuns();
   const { client } = await connect(false);
   if (client === undefined) {
     sendJson(res, 200, { online: false, running: [], pending: [] });
@@ -764,12 +1293,33 @@ async function handlePrompt(req, res) {
     return;
   }
   const promptId = typeof body.promptId === 'string' && /^[a-zA-Z0-9-]{6,64}$/.test(body.promptId) ? body.promptId : randomUUID();
-  // clientId 由我们自己发：运行记录要写下「这次提交用的是哪个 client」（ComfyUI 只把
-  // executing / progress 单播给这个 id），submit 内部就不必再随机一个出来。
-  const clientId = randomUUID();
-  let queued;
+  // clientId 用插件自己的固定身份：ComfyUI 只把 executing / progress 单播给这个 id，
+  // 随机一个就等于让监控认不出这次提交（队列越长、前面正在跑的那条越看不到进度）。
+  const clientId = STUDIO_CLIENT_ID;
+  // 面板提交也走唯一入口：先落记录 + planned 占位，再入队。
+  // 以前是"先提交、成功后才 startRunRecord"，一旦进程在两步之间挂掉，这次任务就是无主产物。
+  let outcome;
   try {
-    queued = await client.submit(workflow, { promptId, front: body.front === true, clientId });
+    outcome = await submitTracked({
+      workflow,
+      origin: 'ui',
+      source: 'canvas',
+      promptId,
+      clientId,
+      front: body.front === true,
+      waitSeconds: 0,
+    }, {
+      client,
+      stateDir: STATE_DIR,
+      onBeforeSubmit: (run) => rememberJob({
+        promptId: run.promptId,
+        at: run.at,
+        workflowName: typeof body.name === 'string' ? body.name : '',
+        nodeCount: Object.keys(workflow).length,
+        libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
+        ...jobShape(body),
+      }),
+    });
   } catch (error) {
     // ComfyUI 的 400 带 node_errors：把「哪个节点哪个字段」翻成人能读的清单。
     const nodeErrors = error?.body?.node_errors;
@@ -790,23 +1340,13 @@ async function handlePrompt(req, res) {
     }
     throw error;
   }
-  rememberJob({
-    promptId: queued.promptId,
-    number: queued.number,
-    at: new Date().toISOString(),
-    workflowName: typeof body.name === 'string' ? body.name : '',
-    nodeCount: Object.keys(workflow).length,
-    libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
-    ...jobShape(body),
+  sendJson(res, 200, {
+    ok: true,
+    promptId: outcome.promptId,
+    number: outcome.number,
+    warnings: report.warnings,
+    nodeErrors: outcome.nodeErrors,
   });
-  // 画布提交：工作流就在手上，直接落一份运行记录并盯上它的 /history。
-  startRunRecord({
-    promptId: queued.promptId,
-    source: 'canvas',
-    workflow,
-    clientId,
-  });
-  sendJson(res, 200, { ok: true, promptId: queued.promptId, number: queued.number, warnings: report.warnings, nodeErrors: queued.nodeErrors });
 }
 
 async function handleCancel(req, res) {
@@ -920,8 +1460,15 @@ async function handleLibrarySave(req, res) {
 async function handleLibraryDelete(req, res) {
   if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
   const body = (await readBody(req, 64 * 1024)) ?? {};
-  if (typeof body.id !== 'string') throw new ComfyError('缺少 id', 400);
-  sendJson(res, 200, { ok: true, ...deleteLibrary(body.id) });
+  if (typeof body.id !== 'string' || body.id.trim() === '') throw new ComfyError('缺少 id', 400);
+  sendJson(res, 200, { ok: true, ...deleteWorkflowWithRecipes(body.id, { recipes: body.recipes }) });
+}
+
+async function handleRecipeDelete(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req, 64 * 1024)) ?? {};
+  if (typeof body.id !== 'string' || body.id.trim() === '') throw new ComfyError('缺少 id', 400);
+  sendJson(res, 200, { ok: true, ...deleteOneRecipe(body.id) });
 }
 
 /**
@@ -1264,12 +1811,53 @@ function parseRange(text, size) {
   return { start, end: Math.min(end, size - 1) };
 }
 
+/**
+ * 缩略图（M5-D1）：给 /output?w= 用。
+ *
+ * 三条不变量：
+ *   1. 只在**验签 + id 白名单之后**调用（调用点在 handleOutput 里），w 不参与签名计算，
+ *      所以老图库 URL 一个都不会失效；
+ *   2. 生成不出来（ffmpeg 缺失 / 源不是图片视频 / 失败）一律返回 undefined，
+ *      调用方回退原图 —— 缩略图是加速手段，不是新故障点；
+ *   3. 缓存键带宽度：thumbPathFor 只认 id，同一 id 换宽度必须换槽位，否则 320 与 640 互相覆盖。
+ */
+async function ensureThumbForOutput(id, sourcePath, width) {
+  const ensure = runtimeModule?.ensureThumb;
+  if (typeof ensure !== 'function') return undefined;
+  try {
+    const result = await ensure({ stateDir: STATE_DIR, id: id + '-w' + width, sourcePath, width });
+    if (result === null || typeof result !== 'object') return undefined;
+    return result.kind === 'ready' && typeof result.path === 'string' ? result : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 图库缩略图地址（M5-D1 的前端出口）。
+ *
+ * 只给自家的 /output 地址追加 w=<width>：签名只绑 id+exp，w 不进签名，所以既有 URL 一个都不失效。
+ * 返回 undefined 时序列化会丢掉该字段 —— 老调用方拿到的响应与加这个字段之前逐字节一致。
+ */
+function thumbUrlOf(url, width = 320) {
+  if (typeof url !== 'string' || url === '') return undefined;
+  if (!url.includes('/api/comfy-studio/output')) return undefined;
+  if (/([?&])w=/.test(url)) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'w=' + width;
+}
+
 /** 按 taskId 直接回放落盘产物；视频必须支持 Range，否则进度条拖不动。 */
 async function handleOutput(req, res) {
   const query = params(req);
   const taskId = String(query.get('id') ?? '').trim();
   const dirs = outputDirs();
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(taskId)) {
+  // 带签名地址时先验签：地址里的 id + 过期时间一起签，改一个字节就打不开。
+  if (verifyMediaSig(taskId, query.get('exp'), query.get('sig')) === 'invalid') {
+    sendJson(res, 403, { error: '媒体签名无效或已过期：从图库重新打开这条产物即可' });
+    return;
+  }
+  // v2 命名含下划线与短横线、中间产物还带 .mid，白名单要放行点号；长度按 96 给足。
+  if (!/^[A-Za-z0-9._-]{1,96}$/.test(taskId)) {
     sendJson(res, 400, { error: `id 不合法：${taskId === '' ? '（空）' : taskId}`, checked: dirs });
     return;
   }
@@ -1278,6 +1866,25 @@ async function handleOutput(req, res) {
     // 404 的 body 写清查过哪些目录，省得人对着空响应猜是不是路径不对。
     sendJson(res, 404, { error: `找不到任务 ${taskId} 的产物`, checked: found.dirs });
     return;
+  }
+  // 缩略图：w 存在才走这条分支，且只在验签/id 白名单/findOutput 都过了之后。
+  // 缩略图很小，不切 Range（整块发 + 长缓存），原图路径一行未改。
+  const widthRaw = (query.get('w') ?? '').trim();
+  if (widthRaw !== '') {
+    const width = Number(widthRaw);
+    if (Number.isFinite(width) && width > 0) {
+      const thumb = await ensureThumbForOutput(taskId, found.file, Math.min(Math.trunc(width), 1600));
+      if (thumb !== undefined) {
+        res.writeHead(200, {
+          'content-type': 'image/webp',
+          'content-length': String(thumb.bytes),
+          'cache-control': 'private, max-age=86400',
+          'x-cfs-thumb': thumb.cached === true ? 'hit' : 'miss',
+        });
+        createReadStream(thumb.path).pipe(res);
+        return;
+      }
+    }
   }
   const total = found.size;
   const requested = req.headers?.range;
@@ -1547,7 +2154,13 @@ const GALLERY_DEFAULT_LIMIT = 200;
 /* ---------- 图库扫描缓存：目录签名没变、且没超过 TTL，就直接回上一次的结果 ---------- */
 
 /** 一次扫描要「每文件一次 statSync + 一次侧车 readFileSync」，反复刷新时不必每次重扫磁盘。 */
-const GALLERY_CACHE_TTL_MS = 1000;
+// 30 秒：缓存的是「整库扫描结果」，翻页不该每次重扫磁盘；目录 mtime 一变（新增/删除）
+// 签名就对不上，照样会重扫，所以放宽 TTL 不会让图库变旧。刷新按钮走 ?fresh=1 立即清空。
+const GALLERY_CACHE_TTL_MS = 30_000;
+/** 一次扫描最多收多少条：上限只防极端目录，正常图库远小于它。 */
+const GALLERY_SCAN_CAP = 2000;
+/** 画布产物单独封顶：那是 ComfyUI 的 output 目录，动辄上 GB 原图。 */
+const GALLERY_CANVAS_SCAN_CAP = 400;
 const galleryCache = new Map(); // key -> { at, sig, value }
 
 /** 目录 mtime 签名：新增/删除文件都会改父目录 mtime，够用作失效信号。 */
@@ -1579,68 +2192,341 @@ function canvasOutputDir() {
   }
 }
 
-/** GET gallery?kind=&limit=&canvas=1 —— 图库 tab：扫 outputs/{images,videos} 与 .meta 侧车。 */
-async function handleGallery(req, res) {
-  const query = params(req);
+/** 枚举型查询参数：空值走默认，非法值 400（静默忽略会让人对着不一致的结果猜）。 */
+function enumParam(query, name, allowed, fallback) {
+  const raw = (query.get(name) ?? '').trim();
+  if (raw === '') return fallback;
+  if (!allowed.includes(raw)) throw new ComfyError(name + ' 只能是 ' + allowed.join(' / ') + '，收到 ' + raw, 400);
+  return raw;
+}
+
+/** 正整数查询参数。 */
+function positiveIntParam(query, name, fallback, max) {
+  const raw = (query.get(name) ?? '').trim();
+  if (raw === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1 || !Number.isInteger(parsed)) {
+    throw new ComfyError(name + ' 需要是正整数，收到 ' + raw, 400);
+  }
+  return max === undefined ? parsed : Math.min(parsed, max);
+}
+
+/**
+ * GET gallery?page=&limit=&kind=&source=&range=&q=&sort=&canvas=1&fresh=1
+ *
+ * 过滤 / 排序 / 分页都在这里做，前端只拿「当前页 + 总数 + facets」：
+ * 以前一次回 200 条全量，前端要为每个产物建 vdom、解码缩略图，几百条就卡成幻灯片。
+ * 现在前端每页只要 60 条，翻页只是换一页数据。
+ */
+/**
+ * 解析图库查询参数（与执行分离，便于离线断言）。
+ * 非法值一律 400：静默忽略会让人对着不一致的结果猜自己错在哪。
+ * @param {URLSearchParams} query
+ * @returns {{page: number, limit: number, kind: string, source: string, range: string,
+ *   sort: string, needle: string, includeCanvas: boolean, fresh: boolean}}
+ */
+export function parseGalleryParams(query) {
   const rawLimit = (query.get('limit') ?? '').trim();
   let limit = GALLERY_DEFAULT_LIMIT;
   if (rawLimit !== '') {
     const parsed = Number(rawLimit);
     if (!Number.isFinite(parsed) || parsed < 0) throw new ComfyError(`limit 需要是不小于 0 的数字，收到 ${rawLimit}`, 400);
-    limit = Math.trunc(parsed);
+    // 上限在解析层就夹住：一次几百条又会把前端拖回「渲染整页缩略图」的老问题。
+    limit = Math.min(GALLERY_MAX_LIMIT, Math.trunc(parsed));
   }
   // canvas=1 是 opt-in：不带这个参数时 scanGallery 收到的 canvasDir 是 undefined，
   // 结果与加这个开关之前逐字节一致（host-smoke 的 65 项用例就是这条基线）。
   const canvasRaw = (query.get('canvas') ?? '').trim().toLowerCase();
-  const includeCanvas = canvasRaw === '1' || canvasRaw === 'true' || canvasRaw === 'yes';
-  // fresh=1 是「用户点了刷新」：先清缓存再扫，避免刚生成的产物被 1 秒缓存挡住。
   const freshRaw = (query.get('fresh') ?? '').trim().toLowerCase();
-  if (freshRaw === '1' || freshRaw === 'true') clearGalleryCache();
-  const kind = kindParam(query);
+  return {
+    page: positiveIntParam(query, 'page', 1),
+    limit,
+    // 前端「全部」按老约定根本不发 kind；这里顺带接受 all，避免别的调用方踩同一个坑。
+    kind: enumParam(query, 'kind', ['all', 'image', 'video'], 'all'),
+    source: enumParam(query, 'source', ['all', 'recipe', 'canvas', 'nometa'], 'all'),
+    range: enumParam(query, 'range', ['all', 'today', '7d', '30d'], 'all'),
+    sort: enumParam(query, 'sort', ['new', 'old', 'sizeDesc', 'sizeAsc'], 'new'),
+    needle: (query.get('q') ?? '').trim(),
+    // 关联状态：未关联栏就是 link=unlinked 的一次查询；promptId 用来「看这个任务产出了哪些图」。
+    link: enumParam(query, 'link', ['all', 'linked', 'unlinked'], 'all'),
+    promptId: (query.get('promptId') ?? '').trim(),
+    includeCanvas: canvasRaw === '1' || canvasRaw === 'true' || canvasRaw === 'yes',
+    fresh: freshRaw === '1' || freshRaw === 'true',
+  };
+}
+
+async function handleGallery(req, res) {
+  const query = params(req);
+  const parsed = parseGalleryParams(query);
+  const { page, limit, kind, source, range, sort, needle, link, promptId, includeCanvas } = parsed;
+  if (parsed.fresh) clearGalleryCache();
+
+  // M5-D2：DB 查询路径（开关）。为什么默认关：DB 比磁盘扫描**更完整** ——
+  // media 表里有 122 条任务子目录产物（images/<promptId>/x.png），legacy 的 scanGallery
+  // 只扫两层看不到它们。所以打开它不是「等价替换」，而是一次有意的行为升级。
+  // 服务对 source/range/link/sort 的非默认值、以及 canvas=1 会自报 supported=false，
+  // 这里如实回退 legacy —— 绝不静默丢掉过滤条件。
+  if (process.env.CFS_GALLERY_DB === '1' && includeCanvas !== true) {
+    const queryFromDb = runtimeModule?.queryGalleryFromDb;
+    if (typeof queryFromDb === 'function') {
+      try {
+        const fromDb = queryFromDb(runtimeModule.storage().db, {
+          needle, kind, source, range, sort, link, promptId, page, limit,
+        });
+        if (fromDb !== null && typeof fromDb === 'object' && fromDb.supported === true) {
+          // 与 legacy 响应逐字节同形：四个自描述键（supported/unsupportedFilters/searchMode/elapsedMs）
+          // 只用于排障，不下发给面板。
+          const { supported, unsupportedFilters, searchMode, elapsedMs, ...body } = fromDb;
+          sendJson(res, 200, body);
+          return;
+        }
+      } catch {
+        // 库没开 / 表缺失 / 查询抛错：一律落回 legacy 扫盘，图库不能因为 DB 而空白。
+      }
+    }
+  }
   const metaDir = join(OUTPUT_DIR, '.meta');
   const canvasDir = includeCanvas ? canvasOutputDir() : undefined;
-  // 缓存键必须含 limit：host-smoke 的「65 项全可见 / limit=60 只回 60」两条用例共用同一份夹具。
-  const cacheKey = [limit, kind ?? '', includeCanvas, canvasDir ?? ''].join('|');
+
+  // 缓存的是「扫描结果」，与分页/过滤无关：翻页、换筛选都不该重扫磁盘。
+  const cacheKey = ['scan', includeCanvas, canvasDir ?? ''].join('|');
   const sig = [
     galleryDirSig(join(OUTPUT_DIR, 'images')),
     galleryDirSig(join(OUTPUT_DIR, 'videos')),
     galleryDirSig(metaDir),
     galleryDirSig(canvasDir),
+    // runs 也进签名：删掉/新增一条任务记录会改变条目的 link，缓存必须跟着失效。
+    galleryDirSig(join(STATE_DIR, 'runs')),
   ].join(':');
   const cached = galleryCache.get(cacheKey);
-  let items;
+  let scanned;
   if (cached !== undefined && cached.sig === sig && Date.now() - cached.at < GALLERY_CACHE_TTL_MS) {
-    items = cached.value;
+    scanned = cached.value;
   } else {
-    items = scanGallery({ outputsDir: OUTPUT_DIR, metaDir, limit, kind, canvasDir }).items;
-    galleryCache.set(cacheKey, { at: Date.now(), sig, value: items });
+    scanned = scanGallery({
+      outputsDir: OUTPUT_DIR,
+      metaDir,
+      runsDir: join(STATE_DIR, 'runs'),
+      limit: GALLERY_SCAN_CAP,
+      canvasDir,
+      // 画布目录能有上 GB、上千个原图：这里仍按老口径封顶 400，分页负责把它切成页，
+      // 不是把上限抬高——一次扫 2000 个几 MB 的 mp4 只会把后端也拖慢。
+      canvasLimit: GALLERY_CANVAS_SCAN_CAP,
+    }).items;
+    galleryCache.set(cacheKey, { at: Date.now(), sig, value: scanned });
   }
+
+  const result = queryGallery(scanned, {
+    kind: kind ?? 'all',
+    source,
+    range,
+    sort,
+    link,
+    promptId,
+    query: needle,
+    page,
+    limit,
+  });
   // 播放地址一律用 stem 重算：handleOutput 的白名单不含点号，且按 stem 匹配落盘文件。
   // gallery.js 的 taskId 对非 uuid 文件名会保留扩展名（那是侧车键，必须与文件名对齐），
   // 直接拿它拼 url 会让「手工放进 outputs 的图」点开就是 400。
+  const items = result.items.map((item) => {
+    if (item.source === 'canvas') return item;
+    const url = outputUrl(item.file);
+    const thumbUrl = thumbUrlOf(url);
+    // thumbUrl 只在自家的 /output 地址上出现；生成不出来时后端自动回退原图，
+    // 所以前端把「有就用、没有就退回 url」当成唯一规则，不需要知道 ffmpeg 在不在。
+    return thumbUrl === undefined ? { ...item, url } : { ...item, url, thumbUrl };
+  });
   sendJson(res, 200, {
-    items: items.map((item) => (item.source === 'canvas' ? item : { ...item, url: outputUrl(item.file) })),
+    items,
+    page: result.page,
+    pages: result.pages,
+    limit: result.limit,
+    total: result.total,
+    // totalAll 是「本次扫描到的全部产物数」，用来显示「共 N 项 / 匹配 M 项」。
+    totalAll: scanned.length,
+    facets: result.facets,
+    // links 是全量的关联汇总（不受分页影响），面板用它渲染「未关联 N」徽标与原因分布。
+    links: linkCounts(scanned),
+    source,
+    range,
+    sort,
+    link,
   });
 }
 
 /**
- * POST gallery/delete —— 删一条图库产物（媒体文件 + 侧车）。
- * 只接受 file / taskId 两个字段；越界路径与非媒体扩展名一律 400，见 gallery.js。
+ * POST gallery/delete —— 删图库产物（媒体文件 + 侧车）。
+ *
+ * 两种形状：
+ *   {file, taskId}                  单条，老调用方保持原样
+ *   {files: [{file, taskId}, ...]}  批量，最多 1000 条，逐条报告成败
+ * 越界路径与非媒体扩展名：单条 400；批量收进 failed 数组，不中断其余条目。见 gallery.js。
+ */
+/** 回收站保留天数：config.json 的 trashDays，缺省 7；0 表示硬删。 */
+function trashDaysOf() {
+  try {
+    const own = JSON.parse(readFileSync(join(STATE_DIR, 'config.json'), 'utf8'));
+    const days = Number(own?.trashDays);
+    return Number.isFinite(days) && days >= 0 ? Math.trunc(days) : 7;
+  } catch {
+    return 7;
+  }
+}
+
+/** 取消一条还在跑/排队的任务：停追踪 + interrupt + 从队列删。 */
+async function cancelRun(promptId) {
+  runTracker.stop(promptId);
+  const { client } = await connect(false);
+  if (client === undefined) return { ok: true, skipped: 'ComfyUI 未运行' };
+  let interrupted = false;
+  try {
+    await client.interrupt(promptId);
+    interrupted = true;
+  } catch { /* 任务可能已经跑完 */ }
+  try { await client.deleteQueueItems([promptId]); } catch { /* 队列里没有就算了 */ }
+  return { ok: true, interrupted };
+}
+
+/**
+ * POST gallery/delete —— 删图库产物。
+ *
+ * 两种形状（保持不变）：
+ *   {file, taskId}                  单条
+ *   {files: [{file, taskId}, ...]}  批量，最多 1000 条，逐条报告成败
+ *
+ * 与老实现的差别（这才是本次任务的要点）：删除走 deletion.js，于是
+ *   ① 回收站（trashDays>0 时进 outputs/.trash/<date>/，可找回）；
+ *   ② 批末统一结算——该任务的产物归零时，对应的运行记录一起删（runsDropped 里回报）。
+ * 安全边界不变：路径必须落在图库目录内、扩展名必须是媒体。
  */
 async function handleGalleryDelete(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
   const body = (await readBody(req)) ?? {};
-  const file = typeof body.file === 'string' ? body.file.trim() : '';
-  if (file === '') throw new ComfyError('缺少 file（产物绝对路径）', 400);
-  const result = deleteGalleryItem({
-    file,
-    taskId: typeof body.taskId === 'string' ? body.taskId : '',
-    outputsDir: OUTPUT_DIR,
-    metaDir: join(OUTPUT_DIR, '.meta'),
-    canvasDir: canvasOutputDir(),
+  const canvasDir = canvasOutputDir();
+  const single = Array.isArray(body.files)
+    ? undefined
+    : (typeof body.file === 'string' ? body.file.trim() : '');
+  const rawItems = Array.isArray(body.files)
+    ? body.files
+    : (single === '' ? [] : [{ file: single, taskId: typeof body.taskId === 'string' ? body.taskId : '' }]);
+  if (rawItems.length === 0) {
+    throw new ComfyError(Array.isArray(body.files) ? 'files 是空数组：没有要删的产物' : '缺少 file（产物绝对路径）或 files（批量）', 400);
+  }
+  if (rawItems.length > 1000) {
+    throw new ComfyError('一次最多删除 1000 条，收到 ' + rawItems.length + ' 条：请分批删', 400);
+  }
+  const accepted = [];
+  const rejected = [];
+  for (const raw of rawItems) {
+    const entry = raw !== null && typeof raw === 'object' ? raw : {};
+    const file = typeof entry.file === 'string' ? entry.file.trim() : '';
+    if (file === '') {
+      rejected.push({ file: '', error: '缺少 file（产物绝对路径）' });
+      continue;
+    }
+    if (!isInsideGallery(file, { outputsDir: OUTPUT_DIR, canvasDir })) {
+      rejected.push({ file, error: '拒绝删除图库目录之外的文件：' + file });
+      continue;
+    }
+    if (!isGalleryMedia(file)) {
+      rejected.push({ file, error: '拒绝删除非媒体文件：' + file });
+      continue;
+    }
+    accepted.push({ file });
+  }
+  // 单条且被拒：保持老的 400 语义；批量保持「逐条报告成败」。
+  if (single !== undefined && accepted.length === 0 && rejected.length > 0) {
+    throw new ComfyError(rejected[0].error, 400);
+  }
+  const result = await deleteOutputs({
+    stateDir: STATE_DIR,
+    items: accepted,
+    trigger: 'ui:output',
+    trashDays: trashDaysOf(),
+    cancel: cancelRun,
   });
   // 删完清了缓存：下一次 GET gallery 立刻反映真实磁盘，不会返回刚删掉的那条。
   clearGalleryCache();
-  sendJson(res, 200, { ok: true, deleted: result.deleted, metaDeleted: result.metaDeleted });
+  const failed = [...rejected, ...result.failed];
+  sendJson(res, 200, {
+    ok: true,
+    deleted: result.deleted,
+    failed,
+    // metaDeleted 用真实删掉的侧车数（deletion.js 回报），不再拿媒体数顶替。
+    metaDeleted: Number.isFinite(result.metaDeleted) ? result.metaDeleted : 0,
+    deletedCount: result.deleted.length,
+    failedCount: failed.length,
+    // 本次删除顺带清掉的运行记录（产物归零的任务）。
+    runsDropped: result.runsDropped,
+  });
+}
+
+/**
+ * POST runs/delete {id} —— 删一条运行记录，连同它名下的全部产物（含中间产物与 temp）。
+ *
+ * 顺序由 deletion.js 保证：先 tombstone 清单、再动文件、最后删记录。
+ * open 状态先 cancel；cancel 失败返回 409 并如实说「等它停下再删一次」。
+ */
+async function handleRunDelete(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req)) ?? {};
+  const id = typeof body.id === 'string' ? body.id.trim() : '';
+  if (id === '') throw new ComfyError('需要 id：要删哪一条运行记录', 400);
+  const result = await deleteRun({
+    stateDir: STATE_DIR,
+    promptId: id,
+    trigger: 'ui:run',
+    trashDays: trashDaysOf(),
+    cancel: cancelRun,
+  });
+  clearGalleryCache();
+  if (result.pending === true) {
+    throw new ComfyError('任务还在跑，取消没成功：' + result.errors.join('；') + '。记录已挂起，等它停下后再删一次。', 409);
+  }
+  sendJson(res, 200, { ok: true, ...result });
+}
+
+/**
+ * POST gallery/recover —— 从一条产物反查它背后的节点图 / 配方。
+ *
+ * 图库里没有参数侧车的条目（画布提交的产物、创作台之前的产物）靠这条链路救回来：
+ * 运行记录（画布任务也在里面，带完整 API 图）→ PNG 内嵌的 prompt → 侧车的配方与参数。
+ * 反查不到就如实回 ok:false + 一句原因，不编造工作流。见图 recover.js。
+ */
+async function handleGalleryRecover(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req)) ?? {};
+  const file = typeof body.file === 'string' ? body.file.trim() : '';
+  if (file === '') throw new ComfyError('缺少 file（产物绝对路径）', 400);
+  const canvasDir = canvasOutputDir();
+  // 与删除同一套口径：只读图库目录里的媒体文件。反查要扫文件内容，
+  // 放开路径就等于给了「拿任意绝对路径让宿主同步读」的入口。
+  if (!isInsideGallery(file, { outputsDir: OUTPUT_DIR, canvasDir })) {
+    throw new ComfyError('拒绝反查图库目录之外的文件：' + file, 400);
+  }
+  if (!isGalleryMedia(file)) throw new ComfyError('拒绝反查非媒体文件：' + file, 400);
+  const result = recoverWorkflow({
+    file,
+    taskId: typeof body.taskId === 'string' ? body.taskId : '',
+    metaDir: join(OUTPUT_DIR, '.meta'),
+    stateDir: STATE_DIR,
+    canvasDir,
+  });
+  if (result === null) {
+    sendJson(res, 200, {
+      ok: false,
+      workflow: null,
+      recipe: null,
+      params: null,
+      promptId: null,
+      source: null,
+      note: '这条产物没有可反查的记录：既没有运行记录，PNG 里也没有内嵌 prompt。',
+    });
+    return;
+  }
+  sendJson(res, 200, { ok: true, ...result });
 }
 
 /** <outputs>/images/<stem>.<ext> → /api/comfy-studio/output?id=<stem>；stem 不合白名单就原样交给 /output 去拒。 */
@@ -1663,6 +2549,19 @@ function sleep(ms) {
 }
 
 /**
+ * 一份监控快照的响应体：GET monitor（轮询）与 GET monitor/stream（SSE 帧）共用这一份。
+ *
+ * status / summary / compact 都由 monitorReply 算，前端与脚本不必各自推导。
+ * 两条出口共用同一份字段集之后，面板从 3 秒轮询切到 EventSource 时解析代码一行都不用改。
+ */
+async function monitorPayload(monitor) {
+  await monitor.refresh();
+  const snapshot = monitor.snapshot();
+  const reply = monitorReply(snapshot);
+  return { ...snapshot, status: reply.status, summary: reply.summary, compact: reply.compact };
+}
+
+/**
  * GET monitor —— 面板顶栏 / 外部脚本共用的一份实时快照。
  * sample_ms 与工具参数同义：先等这么久再读，上限 5 秒（再长就只是在等一个 tqdm 刷新）。
  */
@@ -1675,11 +2574,136 @@ async function handleMonitor(req, res) {
     if (!Number.isFinite(parsed) || parsed < 0) throw new ComfyError(`sample_ms 需要是不小于 0 的数字，收到 ${raw}`, 400);
     wait = Math.min(Math.trunc(parsed), 5000);
   }
+  void reconcileRuns();
   const monitor = monitorNow();
   if (wait > 0) await sleep(wait);
-  await monitor.refresh();
-  const snapshot = monitor.snapshot();
-  sendJson(res, 200, { ...snapshot, summary: summarize(snapshot), compact: compactLine(snapshot) });
+  sendJson(res, 200, await monitorPayload(monitor));
+}
+
+/* ------------------------------------------------------------------ *
+ * 监控流（M5-SSE）：GET monitor/stream
+ * ------------------------------------------------------------------ */
+
+/** 帧间隔：与面板原来的 3 秒轮询一致 —— 换传输层不该顺带改观感。 */
+export const MONITOR_STREAM_POLL_MS = 3000;
+/**
+ * 心跳间隔：15 秒，也就是每 5 帧插一行 `: ping` 注释帧。
+ * 中间层（反代 / VPN / 宿主 keep-alive）对静默长连接的超时普遍在 30-60 秒；
+ * 5 帧一次足够早，又不会把一条空闲连接写成流量。
+ */
+export const MONITOR_STREAM_HEARTBEAT_MS = 15000;
+/**
+ * 走流式出口的 path（suffix 形态，与 ROUTES 第二列同形）。
+ * entry.ts 的 streamingPaths 与 index.js 的 dispatch 分流共用这一份，两处不会各说各话。
+ */
+export const STREAMING_SUFFIXES = new Set(['monitor/stream']);
+
+/**
+ * 流式 handler 的可观测状态：活连接数与已发帧数。
+ *
+ * 为什么要暴露：SSE 的定时器是**服务端资源**，客户端走了却没收干净时，从外部只会看到
+ * 白烧的 ComfyUI 请求。E2E 靠这两个数验证「断开即停」，宿主排障时也能一眼看出
+ * 「面板说有两条连接，其实早该关了」。
+ */
+const monitorStreamState = { active: 0, frames: 0 };
+
+/** 当前活连接数与累计帧数（frames 只增不减，比较时看差分）。 */
+export function monitorStreamStats() {
+  return { active: monitorStreamState.active, frames: monitorStreamState.frames };
+}
+
+/** env 覆盖（测试注入更短的周期用）：空值 / 非法 / 过小一律回落到默认常量。 */
+function envMs(name, fallback, min) {
+  const raw = String(process.env[name] ?? '').trim();
+  if (raw === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return Math.trunc(parsed);
+}
+
+function monitorStreamTiming() {
+  return {
+    pollMs: envMs('CFS_MONITOR_STREAM_POLL_MS', MONITOR_STREAM_POLL_MS, 10),
+    heartbeatMs: envMs('CFS_MONITOR_STREAM_HEARTBEAT_MS', MONITOR_STREAM_HEARTBEAT_MS, 10),
+  };
+}
+
+/**
+ * GET monitor/stream —— 把一次性快照换成一条长连接（Server-Sent Events）。
+ *
+ * 三个约束决定了形状：
+ *   1. **首帧立刻发**：EventSource 在 onopen 之后才认定连接可用，等第一个周期（3s）再发，
+ *      面板顶栏就是三秒空白。所以先 emitFrame() 一次，再挂 setInterval；
+ *   2. **帧与 GET monitor 同形**：两条出口共用 monitorPayload()，前端不必写两套解析；
+ *   3. **断开即停**：req/res 任一 close 就 clearInterval。SSE 泄漏的定时器不会报错，
+ *      只会安静地每 3 秒把 ComfyUI 查一遍 —— 这正是最难从外部发现的那种浪费。
+ *
+ * 单帧取数失败不断流：发一条 event: error，下一拍照常。一条读不到 /queue 的连接
+ * 对面板仍然有用（vram、日志那几条线照样在推进）。
+ */
+async function handleMonitorStream(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const { pollMs, heartbeatMs } = monitorStreamTiming();
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    // no-transform：别让中间层压缩/改写分块 —— 一旦被攒成一个大块，边写边发就失去意义。
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    // nginx 默认缓冲上游响应：没有这条，帧会攒到连接关闭才一次性吐出来。
+    'x-accel-buffering': 'no',
+  });
+
+  const monitor = monitorNow();
+  // 首帧前对一次账（与 GET monitor 一致）；之后每帧不再重扫运行记录，避免 3 秒一次全量扫盘。
+  void reconcileRuns();
+  monitorStreamState.active += 1;
+
+  let stopped = false;
+  let inFlight = false;
+  let pollTimer;
+  let pingTimer;
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (pollTimer !== undefined) clearInterval(pollTimer);
+    if (pingTimer !== undefined) clearInterval(pingTimer);
+    pollTimer = undefined;
+    pingTimer = undefined;
+    monitorStreamState.active = Math.max(0, monitorStreamState.active - 1);
+  };
+
+  const write = (chunk) => {
+    if (stopped || res.writableEnded || res.destroyed) return;
+    res.write(chunk);
+  };
+
+  const emitFrame = async () => {
+    // 上一帧还没取完就跳过这一拍：不排队（refresh 比周期慢时，排队只会把延迟越堆越大）。
+    if (stopped || inFlight) return;
+    inFlight = true;
+    try {
+      const payload = await monitorPayload(monitor);
+      if (stopped) return;
+      monitorStreamState.frames += 1;
+      write('event: monitor\ndata: ' + JSON.stringify(payload) + '\n\n');
+    } catch (error) {
+      if (stopped) return;
+      write('event: error\ndata: ' + JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) + '\n\n');
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  // 首帧立刻发，再挂定时器：客户端连上就能看到 status/summary，不用等一个周期。
+  void emitFrame();
+  pollTimer = setInterval(() => { void emitFrame(); }, pollMs);
+  pingTimer = setInterval(() => write(': ping\n\n'), heartbeatMs);
+
+  // 断开即停：两条 close 都挂。真 HTTP 下 req 先 close，Fetch 出口下 res 被 destroy。
+  req.on('close', stop);
+  res.on('close', stop);
+  res.on('error', stop);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1702,6 +2726,8 @@ async function handleRuns(req, res) {
     limit = Number(rawLimit);
     if (!Number.isFinite(limit) || limit < 0) throw new ComfyError(`limit 需要是不小于 0 的数字，收到 ${rawLimit}`, 400);
   }
+  // 点开「运行记录」时值得多等一小会儿：对账跑完，失效的条目才会当场变成「已失效」。
+  await Promise.race([reconcileRuns(), sleep(1500)]);
   sendJson(res, 200, listRuns(STATE_DIR, {
     limit,
     status: optionalQuery(query, 'status'),
@@ -1719,10 +2745,17 @@ async function handleRun(req, res) {
   sendJson(res, 200, run);
 }
 
-const ROUTES = [
+/**
+ * 路由表（M3 起对外导出）：Koa 传输层按这张表装配，不复制任何一条路由定义。
+ * 加 export 之外没有改动任何一行 handler 逻辑。
+ */
+export const ROUTES = [
   ['GET', 'status', handleStatus],
   ['GET', 'monitor', handleMonitor],
+  // monitor/stream 是**新 path**，自成一組（ROUTES 按 path 分组，它不是 monitor 的第二个方法）。
+  ['GET', 'monitor/stream', handleMonitorStream],
   ['POST', 'start', handleStart],
+  ['POST', 'gateway/start', handleGatewayStart],
   ['POST', 'release', handleRelease],
   ['GET', 'nodes', handleNodes],
   ['GET', 'queue', handleQueue],
@@ -1742,12 +2775,16 @@ const ROUTES = [
   ['POST', 'recipe', handleRecipe],
   ['POST', 'recipe/run', handleRecipeRun],
   ['POST', 'recipe/save', handleRecipeSave],
+  ['POST', 'recipe/delete', handleRecipeDelete],
   ['GET', 'gallery', handleGallery],
   ['POST', 'gallery/delete', handleGalleryDelete],
+  ['POST', 'gallery/recover', handleGalleryRecover],
   ['GET', 'jobs', handleJobs],
   ['GET', 'output', handleOutput],
   ['GET', 'runs', handleRuns],
   ['GET', 'run', handleRun],
+  ['POST', 'runs/delete', handleRunDelete],
+  ['GET', 'ticket', handleTicket],
 ];
 
 /** 诊断探针：只证明「路由注册成功且请求到达插件」，不读配置、不碰 ComfyUI。 */
@@ -1769,13 +2806,29 @@ function groupRoutesByPath() {
   return grouped;
 }
 
-/** 一条 path 上的多方法分派：未声明的方法仍回 405，与逐条注册时的行为一致。 */
-function toFetchDispatch(handlers) {
+/**
+ * 一条 path 上的多方法分派：未声明的方法仍回 405，与逐条注册时的行为一致。
+ * 票据校验放在这里：一条 path 一个入口，26 条路由不必各自写一遍。
+ */
+function toFetchDispatch(handlers, suffix) {
   const routes = new Map();
-  for (const [method, handler] of handlers) routes.set(method, toFetchRoute(handler, method));
+  // 默认配置（未设 CFS_USE_KOA）走的就是这条：流式 path 必须在这里也换成流式出口，
+  // 否则新路由在默认配置下会「等 handler 结算」——一条永不到来的结算。
+  const toRoute = STREAMING_SUFFIXES.has(String(suffix ?? '')) ? toStreamingFetchRoute : toFetchRoute;
+  for (const [method, handler] of handlers) routes.set(method, toRoute(handler, method));
+  const guarded = !PUBLIC_SUFFIXES.has(String(suffix ?? ''));
   return async (request) => {
     const route = routes.get((request.method ?? 'GET').toUpperCase());
     if (route === undefined) return jsonResponse(405, { error: '只支持 ' + [...routes.keys()].join(' / ') });
+    // 每请求求值：authMode 是排障开关，改配置不该要求重载插件。
+    const mode = authModeOf();
+    if (guarded && mode !== 'off') {
+      const claims = verifyTicket(headerOf(request, 'x-cfs-ticket'), 'write');
+      if (claims === undefined) {
+        if (mode !== 'warn') return jsonResponse(401, TICKET_401);
+        console.warn('[comfy-studio] 无票请求（authMode=warn，已放行）：' + String(suffix));
+      }
+    }
     return route(request);
   };
 }
@@ -1843,6 +2896,38 @@ function registerHttp(owner, connection = owner.get('connection')) {
   registerProbe(owner);
   const registry = connection?.fetch;
   if (registry !== undefined && typeof registry.register === 'function') {
+    // M3-B：入口整体换 Koa。开关默认关——不设 CFS_USE_KOA=1 就还是今天的行为。
+    // 装配器缺失或抛错时静默回退旧 dispatch：切换传输层不该让面板整片 401。
+    if (process.env.CFS_USE_KOA === '1' && createKoaFetchHandlersFromRegistry !== undefined) {
+      let koaRoutes;
+      try {
+        koaRoutes = createKoaFetchHandlersFromRegistry({
+          routes: ROUTES,
+          // 旧实现固定按 'write' 校验（toFetchDispatch），这里保持同一语义。
+          verifyTicket: (ticket) => verifyTicket(ticket, 'write'),
+          publicSuffixes: PUBLIC_SUFFIXES,
+          // PREFIX 带尾斜杠（'/api/comfy-studio/'），装配器要的是不带尾斜杠的挂载前缀。
+          prefix: PREFIX.replace(/\/+$/, ''),
+          authMode: authModeOf,
+          // 流式出口：命中集合的 path 走真 ReadableStream，其余 31 条仍是缓冲路径。
+          streamingPaths: STREAMING_SUFFIXES,
+        });
+      } catch (error) {
+        warnRegister('comfy-studio koa assembly（已回退旧 dispatch）', error);
+        koaRoutes = undefined;
+      }
+      if (Array.isArray(koaRoutes) && koaRoutes.length > 0) {
+        assemblyState.http = 'koa';
+        for (const route of koaRoutes) {
+          registerRoute(
+            owner,
+            () => registry.register({ ...route, requestBody: 'buffered' }),
+            'comfy-studio koa route ' + route.path,
+          );
+        }
+        return;
+      }
+    }
     // connection 的 exact 路由表只按 **path** 去重（rpc-host.ts:245-249），不认 method：
     // GET/POST 同路径的 queue 与 library 各注册一次时，第二条抛重复并整条丢失。
     // 所以按 path 合并成一条、methods 给全，请求进来再按方法分派。
@@ -1856,7 +2941,7 @@ function registerHttp(owner, connection = owner.get('connection')) {
             // 统一 buffered：handler 一律先读完整 body 再解析，与 node 形态逐字等价；
             // 上限由宿主的 maxRequestBodyBytes（默认 300MiB）兜住。
             requestBody: 'buffered',
-            fetch: toFetchDispatch(handlers),
+            fetch: toFetchDispatch(handlers, path.slice(PREFIX.length)),
           }),
         'comfy-studio fetch route ' + path,
       );
@@ -1866,6 +2951,7 @@ function registerHttp(owner, connection = owner.get('connection')) {
   const server = owner.get('webServer');
   for (const [method, suffix, handler] of ROUTES) {
     const path = PREFIX + suffix;
+    const guarded = !PUBLIC_SUFFIXES.has(suffix);
     registerRoute(
       owner,
       () =>
@@ -1876,6 +2962,14 @@ function registerHttp(owner, connection = owner.get('connection')) {
             if ((req.method ?? 'GET').toUpperCase() !== method) {
               sendJson(res, 405, { error: `只支持 ${method}` });
               return;
+            }
+            const mode = authModeOf();
+            if (guarded && mode !== 'off') {
+              const claims = verifyTicket(headerOf(req, 'x-cfs-ticket'), 'write');
+              if (claims === undefined && mode !== 'warn') {
+                sendJson(res, 401, TICKET_401);
+                return;
+              }
             }
             try {
               await handler(req, res);
@@ -1897,11 +2991,98 @@ function registerHttp(owner, connection = owner.get('connection')) {
  * Agent tools
  * ------------------------------------------------------------------ */
 
+/**
+ * 取消后立刻收口的工具结果。dsh 的取消是协作式的：工具体一旦开始，注册表只会把
+ * signal abort，不会抛弃已经启动的 promise（packages/core/tools/src/pipeline.ts
+ * 的「Cancellation never abandons the body」）。这套工具里最长的等待是启动服务与
+ * 排队出片，最长可达 20 分钟；不在这里收口，用户点「终止」之后要一直等到那段等待
+ * 自然结束，界面上就是「终止没反应」。
+ */
+function cancelledToolResult(name) {
+  return {
+    status: 'cancelled',
+    message: name + ' 已按停止请求中断：后台工作没有被丢下（服务照样启动、任务照样出片），用 comfy_status 或 comfy_monitor 跟进即可。',
+  };
+}
+
+/**
+ * 把 exec.signal 接到工具体上：信号一到立刻返回 cancelled，后台 promise 继续跑。
+ * 取消只决定「这次调用还占不占用会话」，不撤销已经发生的副作用。
+ */
+function withToolCancellation(name, run, args, exec) {
+  const signal = exec?.signal;
+  const work = Promise.resolve().then(() => run(args, exec));
+  if (signal === undefined || typeof signal.addEventListener !== 'function') return work;
+  if (signal.aborted) return work;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    const onAbort = () => settle(resolve, cancelledToolResult(name));
+    signal.addEventListener('abort', onAbort, { once: true });
+    // work 始终挂着 settle：取消之后它自己结算（含失败）也不会变成 unhandled rejection。
+    work.then((value) => settle(resolve, value), (error) => settle(reject, error));
+  });
+}
+
+/**
+ * 宿主（@deepseek-ai/dsh-api-gateway 的 visitJsonValue）只接收 lossless JSON：
+ * undefined、NaN、Infinity、-0、稀疏数组、非普通原型对象、Symbol 键、循环引用全部判非法，
+ * 而且只要有**一个**字段踩中，整次工具调用就抛 "not lossless JSON" —— 图已经在磁盘上了，
+ * 模型却拿不到结果。工具返回值只回给模型（HTTP 路由与面板不经过这里），所以统一在
+ * tool() 出口收口：保语义地把不可序列化的值折叠掉，而不是 stringify 整份结果。
+ */
+export function toLosslessJson(value, ancestors = new Set()) {
+  if (value === null) return null;
+  const type = typeof value;
+  if (type === 'string' || type === 'boolean') return value;
+  // -0 与 JSON 的 0 语义不可区分，折成 0；NaN / Infinity 没有 JSON 表示，落 null。
+  if (type === 'number') return Number.isFinite(value) ? (Object.is(value, -0) ? 0 : value) : null;
+  // undefined / function / symbol / bigint：没有 JSON 表示，交给调用方按「无此字段」处理。
+  if (type !== 'object') return undefined;
+  // 循环引用整枝丢弃：宁可少一个字段，也不返回一张带洞的图。
+  if (ancestors.has(value)) return undefined;
+  ancestors.add(value);
+  try {
+    if (value instanceof Date) {
+      const time = value.getTime();
+      return Number.isFinite(time) ? value.toISOString() : null;
+    }
+    if (value instanceof Error) {
+      const plain = { name: value.name, message: value.message };
+      if (typeof value.code === 'string' || typeof value.code === 'number') plain.code = value.code;
+      return plain;
+    }
+    if (ArrayBuffer.isView(value)) return `<${value.constructor?.name ?? 'binary'} ${value.byteLength}B>`;
+    if (Array.isArray(value)) {
+      // 数组长度即契约：空洞补 null，不删索引（删了会让下游对位失败）。
+      return Array.from({ length: value.length }, (_, index) => {
+        const item = toLosslessJson(value[index], ancestors);
+        return item === undefined ? null : item;
+      });
+    }
+    if (value instanceof Map) return toLosslessJson(Object.fromEntries(value), ancestors);
+    if (value instanceof Set) return toLosslessJson([...value], ancestors);
+    const out = {};
+    for (const key of Object.keys(value)) {
+      const item = toLosslessJson(value[key], ancestors);
+      if (item !== undefined) out[key] = item;
+    }
+    return out;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
 function tool(def) {
   // outputProperties 只给需要的工具追加输出字段：共享 schema 里多一个键，
   // 就等于向模型声明「所有工具都会返回它」，那是假契约（comfy_free 的 unloaded 三键就是这样漏出去的）。
   const { name: toolName, description, properties = {}, required = [], timeoutMs = 120000, outputProperties = {}, run } = def;
-  return {
+  const definition = {
     name: toolName,
     description,
     parameters: { type: 'object', properties, required, additionalProperties: false },
@@ -1938,8 +3119,16 @@ function tool(def) {
         return [{ type: 'text', text: lines.join('\n') }];
       },
     },
-    execute: run,
+    // 出口统一净化：见 toLosslessJson 的注释。取消收口的 cancelledToolResult 也一并过一遍，
+    // 免得以后再往工具返回值里加一个可选字段就整次调用失败。
+    execute: (args, exec) => Promise.resolve(withToolCancellation(toolName, run, args, exec))
+      .then((result) => (result === undefined ? result : toLosslessJson(result))),
   };
+  // M3：把 tool() 的**入参原件**挂成不可枚举属性。registry.ts 侧据此取裸 run 与
+  // schema 原件（legacyRunMap），不必把 16 个工具的业务逻辑复制第二份。
+  // 不可枚举：ctx.tools.register 看到的仍是原来的六个字段，序列化/校验都看不见它。
+  Object.defineProperty(definition, '__spec', { value: def, enumerable: false, configurable: true });
+  return definition;
 }
 
 /** Copy a produced file into ~/.dsh/comfy-studio/outputs so the path outlives history. */
@@ -1965,37 +3154,58 @@ async function runAndCollect(body, options = {}) {
   if (client === undefined) throw new ComfyError('ComfyUI 未运行：先调用 comfy_start_service，或在本面板点「启动 ComfyUI」', 503);
   const { workflow, report } = await prepareWorkflow(body, client);
   if (body.validateOnly === true) return { status: report.ok ? 'valid' : 'invalid', report, workflow };
-  const promptId = randomUUID();
-  // clientId 自己发：运行记录要写下这次用的 client，submit 内部就不必再随机一个。
-  const clientId = randomUUID();
-  const queued = await client.submit(workflow, { promptId, clientId });
-  rememberJob({
-    promptId: queued.promptId,
-    number: queued.number,
-    at: new Date().toISOString(),
-    workflowName: typeof body.name === 'string' ? body.name : '',
-    nodeCount: Object.keys(workflow).length,
-    libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
-    ...jobShape(body),
+  // 画布通道也走唯一提交入口：记录 / planned 占位 / 产物落盘 / 侧车全由 submitTracked 负责。
+  // 于是 comfy_run 的产物第一次能被图库看见——以前它们落在 outputs/<promptId>/ 里，没人扫那个目录。
+  const outcome = await submitTracked({
+    workflow,
+    origin: options.origin === 'ui' || options.origin === 'gateway' ? options.origin : 'tool',
+    source: 'canvas',
+    ticketRef: typeof options.ticketRef === 'string' ? options.ticketRef : undefined,
+    waitSeconds: options.waitSeconds === 0
+      ? 0
+      : Math.max(5, Number.isFinite(options.waitSeconds) ? options.waitSeconds : 60),
+    returnPendingWhenAhead: true,
+  }, {
+    client,
+    stateDir: STATE_DIR,
+    queuePosition,
+    waitForPrompt,
+    onBeforeSubmit: (run) => rememberJob({
+      promptId: run.promptId,
+      at: run.at,
+      workflowName: typeof body.name === 'string' ? body.name : '',
+      nodeCount: Object.keys(workflow).length,
+      libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
+      ...jobShape(body),
+    }),
   });
-  // comfy_run 与 comfy_build 提交的画布任务同属画布来源：工作流就在手上，照样落记录。
-  if (body.validateOnly !== true) {
-    startRunRecord({ promptId: queued.promptId, source: 'canvas', workflow, clientId });
+  const promptId = outcome.promptId;
+  if (outcome.status === 'queued') {
+    return {
+      status: 'queued',
+      promptId,
+      queuePosition: outcome.queuePosition,
+      queuedAhead: outcome.queuedAhead,
+      waiting: false,
+      report,
+    };
   }
-  if (options.waitSeconds === 0) {
-    return { status: 'queued', promptId: queued.promptId, report };
-  }
-  const result = await waitForPrompt(client, queued.promptId, { timeoutMs: Math.max(5, options.waitSeconds ?? 60) * 1000 });
-  const saved = [];
-  for (const file of result.files ?? []) {
-    const path = await saveOutput(client, queued.promptId, file);
-    saved.push({ ...file, path });
-  }
+  const saved = (Array.isArray(outcome.outputs) ? outcome.outputs : []).map((slot) => ({
+    nodeId: slot.nodeId,
+    key: slot.mid === true ? 'temp' : 'output',
+    filename: slot.filename,
+    subfolder: slot.subfolder,
+    type: slot.type,
+    kind: slot.kind,
+    // 签名 URL：<img> 带不了 header，地址里的 id+过期时间一起签，图库与 IM 都能直接打开。
+    url: slot.state === 'ready' ? signMediaUrl(slot.id) : PREFIX + 'output?id=' + encodeURIComponent(slot.id),
+    path: slot.file,
+  }));
   // 产物路径要到运行结束才知道：补写进同一条记录（不是新记一条），任务记录的详情因此
   // 能直接给缩略图，也不用回去问 ComfyUI 的 /history——它重启过就没有了。
   const jobFiles = saved.map((item) => item.path).filter((path) => typeof path === 'string' && path !== '');
-  if (jobFiles.length > 0) updateJob(queued.promptId, { files: jobFiles });
-  return { status: result.status, promptId: queued.promptId, files: saved, error: result.error, report };
+  if (jobFiles.length > 0) updateJob(promptId, { files: jobFiles });
+  return { status: outcome.status, promptId, files: saved, error: outcome.error, report };
 }
 
 /**
@@ -2009,7 +3219,12 @@ export function recipeRunInput(args = {}) {
   return merged;
 }
 
-function toolSet() {
+/**
+ * 16 个工具的**裸定义**（含 run），tool() 负责包装成宿主认得的花括号形状。
+ * 这样拆开是为了让 M3 的 src/server/tools/registry.ts 能复用同一批 run 实现
+ * （`legacyRunMap()`），而不必把业务逻辑复制一份。
+ */
+export function toolSet() {
   return [
     tool({
       name: 'comfy_status',
@@ -2120,6 +3335,8 @@ function toolSet() {
             message: where + '：' + files.length + ' 个产物',
           };
         }
+        // 工具也会被用来「看进度」：顺手对账，长队列里失效的排队项下一次就消失了。
+        void reconcileRuns();
         const requested = Number.isInteger(args.sample_ms) && args.sample_ms > 0 ? Math.min(args.sample_ms, 5000) : 0;
         const monitor = monitorNow();
         // sample_ms 是「等一下让新进度落盘」，不是「多刷几次」：刷新只有一次，且有 2.5s 超时。
@@ -2299,12 +3516,12 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_run',
-      description: '提交工作流到 ComfyUI 队列并等待结果。可用 workflow 直接提交，或用 library_id 提交已保存的工作流。返回 prompt_id、状态与产物（本地路径 + 预览链接）。这里提交的是「工作流本体」（临时改图/调试用）；常规出图出片优先 comfy_recipe_run —— 配方 = 某个工作流 + 预置参数。',
+      description: '提交工作流到 ComfyUI 队列并取回结果。可用 workflow 直接提交，或用 library_id 提交已保存的工作流。返回 prompt_id、状态与产物（本地路径 + 预览链接）。只有任务已经在跑或排在队首时才等 wait_seconds；前面还有别的任务时立即返回 status=queued + queue_position（长队列里干等几十分钟没有意义，凭 prompt_id 用 comfy_monitor 追）。这里提交的是「工作流本体」（临时改图/调试用）；常规出图出片优先 comfy_recipe_run —— 配方 = 某个工作流 + 预置参数。',
       properties: {
         workflow: { type: 'object', description: 'API 格式工作流。' },
         library_id: { type: 'string', description: '已保存工作流的 id，二选一。' },
         name: { type: 'string', description: '本次运行的名字，写进任务记录。' },
-        wait_seconds: { type: 'integer', description: '等待结果的秒数，0 表示只提交不等待，默认 90。' },
+        wait_seconds: { type: 'integer', description: '只对「已经在跑 / 排在队首」的任务生效的等待秒数，0 表示只提交不等待，默认 90；任务排在别人后面时不等待，直接返回 prompt_id 与队列位置。' },
       },
       timeoutMs: 300000,
       run: async (args) => {
@@ -2325,10 +3542,14 @@ function toolSet() {
           const url = `/api/comfy-studio/view?filename=${encodeURIComponent(file.filename)}&subfolder=${encodeURIComponent(file.subfolder ?? '')}&type=${encodeURIComponent(file.type ?? 'output')}`;
           return file.kind === 'image' ? `![${file.filename}](${url})` : `[${file.filename}](${url})`;
         });
+        const queuedAhead = Number.isInteger(result.queuedAhead) ? result.queuedAhead : 0;
         return {
           status: result.status,
           prompt_id: result.promptId,
           files,
+          // 排队早退时把位置说清楚：调用方要的是「它在队里第几」，不是一句「已入队」。
+          // 没有排队位置就不带这个键：值是 undefined 会让宿主把整次调用判成 not lossless JSON。
+          ...(Number.isInteger(result.queuePosition) ? { queue_position: result.queuePosition } : {}),
           errors: result.error ? [result.error] : [],
           warnings: result.report?.warnings ?? [],
           message:
@@ -2337,7 +3558,9 @@ function toolSet() {
               : result.status === 'timeout'
                 ? `已提交但尚未完成（超时），用 comfy_monitor 带 prompt_id ${result.promptId} 继续查`
                 : result.status === 'queued'
-                  ? `已入队 prompt_id=${result.promptId}`
+                  ? (queuedAhead > 0
+                    ? `已入队 prompt_id=${result.promptId}，前面还有 ${queuedAhead} 个任务（队列第 ${queuedAhead + 1} 位）：没有在这里挂着等，跑到了再用 comfy_monitor 带 prompt_id 查，或稍后重新取产物`
+                    : `已入队 prompt_id=${result.promptId}`)
                   : `状态 ${result.status}${result.error ? `：${result.error}` : ''}`,
         };
       },
@@ -2431,12 +3654,25 @@ function toolSet() {
     }),
     tool({
       name: 'comfy_workflow_delete',
-      description: '从工作流库删除一个工作流（只删库里的条目，不影响已生成的媒体）。只删「本体」：挂在它下面的配方不会被一起删（配方自带节点图，仍能运行），只是失去归属。',
-      properties: { id: { type: 'string' } },
+      description: '删除一个工作流，并默认把挂在它下面的配方一起删掉（配方是它的下一级，本体没了就成孤儿）。id 用 comfy_workflow_list 返回的 id：库条目连库文件一起删；recipe-base（id 形如 wf-<签名>，图只存在于配方里）删的就是那组配方。传 recipes:"keep" 时只删工作流本体、配方留在磁盘上（失去归属但仍能直接运行）。只删工作流与配方文件，已生成的图片/视频不受影响；模板来源的 .json 不在这里删（走模板删除）。',
+      properties: {
+        id: { type: 'string', description: '工作流 id：库条目 id，或 wf-<签名> / 裸签名。' },
+        recipes: { type: 'string', enum: ['delete', 'keep'], description: 'delete（默认）连配方一起删；keep 只删工作流本体。' },
+      },
       required: ['id'],
+      // 只有删除工具返回这些键（配方明细、同签名条目数），别往共享 schema 里塞假契约。
+      outputProperties: {
+        id: { type: 'string' },
+        signature: { type: 'string' },
+        workflowDeleted: { type: 'boolean' },
+        partial: { type: 'boolean' },
+        recipes: { type: 'object' },
+        siblingsRemaining: { type: 'integer' },
+      },
       run: async (args) => {
-        deleteLibrary(args.id);
-        return { status: 'ok', id: args.id, message: `已删除工作流 ${args.id}` };
+        const result = deleteWorkflowWithRecipes(args.id, { recipes: args.recipes });
+        // partial：有配方删不掉，工作流本体故意留着——status 说实话，别让调用方以为已清干净。
+        return { status: result.partial === true ? 'partial' : 'ok', ...result };
       },
     }),
     tool({
@@ -2452,7 +3688,7 @@ function toolSet() {
         const errors = Array.isArray(loaded.errors) ? loaded.errors : [];
         const rawWanted = typeof args.workflowId === 'string' ? args.workflowId.trim() : '';
         // 支持三种写法：wf-<签名>、裸签名、工作流 id（模板 / 库 / 配方 base）。
-        let wantedWf = rawWanted.replace(/^wf-/, '');
+        let wantedWf = rawWanted.replace(/^wf-/i, '').toLowerCase();
         if (rawWanted !== '' && !/^[0-9a-f]{12}$/.test(wantedWf)) {
           try {
             const found = readWorkflow(rawWanted);
@@ -2476,6 +3712,23 @@ function toolSet() {
           errors,
           message: `配方 ${items.length} 份${errors.length > 0 ? `；${errors.length} 个文件读不出来` : ''}`,
         };
+      },
+    }),
+    tool({
+      name: 'comfy_recipe_delete',
+      description: '删除单份配方（image / video 两个目录都会找；id 来自 comfy_recipe_list，不是配方名）。配方文件与它自带的 ui 一起消失，已生成的媒体不受影响。要把一张图下面的配方全部清掉（连工作流本体）就用 comfy_workflow_delete。',
+      properties: { id: { type: 'string', description: '配方 id（comfy_recipe_list 返回的 id）。' } },
+      required: ['id'],
+      // 删除回执的形状：id / kind / deleted / path 只有这一族工具会出现。
+      outputProperties: {
+        id: { type: 'string' },
+        kind: { type: 'string' },
+        deleted: { type: 'boolean' },
+        path: { type: 'string' },
+      },
+      run: async (args) => {
+        const removed = deleteOneRecipe(args.id);
+        return { status: 'ok', ...removed };
       },
     }),
     tool({
@@ -2522,7 +3775,7 @@ function toolSet() {
         recipe: { type: 'string', description: '配方 id；也可以把配方对象 JSON.stringify 后传进来。' },
         workflowId: { type: 'string', description: '可选：断言这份配方确实基于该工作流（wf-<签名> 或签名），不匹配直接报错。' },
         params: { type: 'object', description: '要写进工作流的参数，键名对应配方的 bind；没传的参数沿用工作流默认值。wait_seconds 也可以放在这里。' },
-        wait_seconds: { type: 'integer', description: '等待结果的秒数，默认图像 600、视频 1800；传多少就等多少（不设下限）。' },
+        wait_seconds: { type: 'integer', description: '等待结果的秒数，默认图像 600、视频 1800。只对「已经在跑 / 排在队首」的任务生效：前面还有别的任务时立即返回 status=queued + queue_position，不占用会话空等。' },
       },
       required: ['recipe'],
       timeoutMs: 1800000,
@@ -2588,15 +3841,27 @@ function toolSet() {
         // 超时未完成：任务已入队，必须把 prompt_id 交出去，否则调用方只拿到一个错误、丢了唯一凭据。
         if (result.pending === true) {
           const label0 = typeof recipe === 'string' ? recipe : recipe.id ?? '（对象）';
+          const ahead = Number.isInteger(result.queuedAhead) ? result.queuedAhead : 0;
           return {
             status: 'queued',
             prompt_id: result.taskId,
             taskId: result.taskId,
-            kind: (typeof recipe === 'object' ? recipe?.output?.type : undefined) ?? undefined,
+            // 字符串配方没有 output 元数据：宁可不带 kind，也不留一个 undefined 键。
+            ...(typeof recipe === 'object' && typeof recipe?.output?.type === 'string' ? { kind: recipe.output.type } : {}),
             submittedAt: result.submittedAt,
-            waitedMs: result.timeoutMs,
-            message: `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_monitor 带 prompt_id 继续查，或直接看实时进度。`,
-            items: [{ taskId: result.taskId, pending: true, timeoutMs: result.timeoutMs }],
+            ...(Number.isInteger(result.queuePosition) ? { queue_position: result.queuePosition } : {}),
+            waitedMs: ahead > 0 ? 0 : result.timeoutMs,
+            message: ahead > 0
+              // 排队早退：不是超时，是「还没轮到，等下去没意义」。
+              ? `配方 ${label0} 已入队，前面还有 ${ahead} 个任务（队列第 ${ahead + 1} 位）：没有在这里挂着等，跑到了再用 comfy_monitor 带 prompt_id 查，或直接看实时进度。`
+              : `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_monitor 带 prompt_id 继续查，或直接看实时进度。`,
+            items: [{
+              taskId: result.taskId,
+              pending: true,
+              timeoutMs: result.timeoutMs,
+              ...(Number.isInteger(result.queuePosition) ? { queue_position: result.queuePosition } : {}),
+              ...(ahead > 0 ? { queued_ahead: ahead } : {}),
+            }],
           };
         }
         const elapsed = Number(((Date.now() - startedMs) / 1000).toFixed(1));
@@ -2628,7 +3893,8 @@ function toolSet() {
           files: [result.filePath, result.playbackUrl, preview],
           sha256: result.sha256,
           elapsed,
-          warnings: result.warnings,
+          // runRecipe 只有成功路径会带 warnings，pending / 旧配方都没有：缺就空数组。
+          warnings: Array.isArray(result.warnings) ? result.warnings : [],
           items: [{ ...result, kind }],
           message,
         };
@@ -2637,6 +3903,13 @@ function toolSet() {
       },
     }),
   ];
+}
+
+/** 工具名 → 裸 run（M3 的 registry 用它在 TS 侧装配，不复制业务逻辑）。 */
+export function legacyRunMap() {
+  const map = new Map();
+  for (const definition of toolSet()) map.set(definition.name, definition.__spec.run);
+  return map;
 }
 
 /** `{nodes:[{id,class_type,inputs}], links:[{from:"3:0", to:"5.prompt"}]}` → API format. */
@@ -2675,9 +3948,30 @@ export function specToWorkflow(spec) {
  *
  * 重载重叠时旧实例的注册要等它的 disposer 跑完才释放，所以失败项退一个 tick 再补一次。
  */
+/**
+ * 注册用的工具集合：优先 registry（schema 单源），失败回退内联定义。
+ * 两条路径的执行体完全相同（runs 都是 legacyRunMap() 的同一批函数），差别只在 schema
+ * 从哪儿来；回退分支一并 warn，免得构建产物缺失时悄悄跑旧定义。
+ */
+function activeToolSet() {
+  if (createToolSetFromRegistry === undefined) {
+    assemblyState.tools = 'inline';
+    return toolSet();
+  }
+  try {
+    const definitions = createToolSetFromRegistry({ runtime: Object.fromEntries(legacyRunMap()) });
+    assemblyState.tools = 'registry';
+    return definitions;
+  } catch (error) {
+    warnRegister('comfy-studio tool registry（已回退内联 toolSet）', error);
+    assemblyState.tools = 'inline';
+    return toolSet();
+  }
+}
+
 function registerTools(ctx) {
   const retry = [];
-  for (const definition of toolSet()) {
+  for (const definition of activeToolSet()) {
     try {
       ctx.tools.register(definition);
     } catch (error) {
@@ -2698,6 +3992,25 @@ function registerTools(ctx) {
   timer?.unref?.();
 }
 
+/** 把面板票据注入 index 页面：DSH 的 index 已过 BrowserAuth，cookie 与这支票同一条通道下发。 */
+function injectTicket(ctx) {
+  try {
+    ctx.inject(['webServer'], (webCtx) => {
+      if (webCtx === null || typeof webCtx !== 'object' || typeof webCtx.on !== 'function') return;
+      webCtx.on('webserver/index-inject', (table) => {
+        if (Array.isArray(table)) table.push({ kind: 'global', name: '__CFS_TICKET__', value: issueTicket() });
+      });
+    });
+  } catch { /* 老宿主没有这个钩子：前端会退回 GET /ticket */ }
+}
+
+/**
+ * 插件自带的技能目录（skills/<name>/SKILL.md）。
+ * comfy-workflow：一句描述 → 镜头表 → 节点图 → 校验执行。
+ * comfy-json-tree：结构化参数用级联树编辑，而不是手写 JSON。
+ */
+const SKILL_DIRS = ['comfy-workflow', 'comfy-json-tree'];
+
 export function apply(ctx) {
   mkdirSync(STATE_DIR, { recursive: true });
   mkdirSync(join(STATE_DIR, 'workflows'), { recursive: true });
@@ -2705,34 +4018,38 @@ export function apply(ctx) {
   mkdirSync(OUTPUT_DIR, { recursive: true });
 
   ctx.inject(['skills'], (owner) => {
-    const path = fileURLToPath(new URL('./skills/comfy-workflow/SKILL.md', import.meta.url));
-    const text = readFileSync(path, 'utf8');
-    const match = text.match(/^---\r?\n([\s\S]+?)\r?\n---\r?\n([\s\S]+)$/);
-    if (!match) throw new Error('comfy-workflow SKILL.md 缺少 frontmatter');
-    const meta = Object.fromEntries(
-      match[1]
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line !== '' && !line.startsWith('#'))
-        .map((line) => {
-          const index = line.indexOf(':');
-          if (index <= 0) return [line, ''];
-          // description 里本身可能带冒号：只按第一个冒号切，并去掉成对的引号。
-          const value = line.slice(index + 1).trim();
-          return [line.slice(0, index).trim(), value.replace(/^(["'])([\s\S]*)\1$/, '$2')];
-        }),
-    );
-    owner.effect(
-      () =>
-        owner.get('skills').register({
-          ...meta,
-          content: match[2].trim(),
-          path,
-          source: 'ComfyUI',
-          invocation: { modelInvocable: true, userInvocable: true },
-        }),
-      'ComfyUI workflow skill',
-    );
+    // 插件自带的技能：一个目录一份 SKILL.md，frontmatter 决定 name 与 description。
+    // 表格里「技能」那一栏由这里驱动，加技能只需要往 SKILL_DIRS 里写目录名。
+    for (const name of SKILL_DIRS) {
+      const path = fileURLToPath(new URL('./skills/' + name + '/SKILL.md', import.meta.url));
+      const text = readFileSync(path, 'utf8');
+      const match = text.match(/^---\r?\n([\s\S]+?)\r?\n---\r?\n([\s\S]+)$/);
+      if (!match) throw new Error(name + ' SKILL.md 缺少 frontmatter');
+      const meta = Object.fromEntries(
+        match[1]
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line !== '' && !line.startsWith('#'))
+          .map((line) => {
+            const index = line.indexOf(':');
+            if (index <= 0) return [line, ''];
+            // description 里本身可能带冒号：只按第一个冒号切，并去掉成对的引号。
+            const value = line.slice(index + 1).trim();
+            return [line.slice(0, index).trim(), value.replace(/^(["'])([\s\S]*)\1$/, '$2')];
+          }),
+      );
+      owner.effect(
+        () =>
+          owner.get('skills').register({
+            ...meta,
+            content: match[2].trim(),
+            path,
+            source: 'ComfyUI',
+            invocation: { modelInvocable: true, userInvocable: true },
+          }),
+        'ComfyUI ' + name + ' skill',
+      );
+    }
   });
 
   // connection 是可选服务：cordis 的 inject 是全有或全无，把 connection 写进依赖数组会让
@@ -2740,13 +4057,41 @@ export function apply(ctx) {
   // 所以这里只硬依赖 webServer，connection 用同一个 owner 探测。
   ctx.inject(['webServer'], (owner) => registerHttp(owner, owner.get('connection')));
 
+  // 面板票据注入：与 /api 路由同一条 webServer 通道，页面加载时就能拿到。
+  injectTicket(ctx);
+
   registerTools(ctx);
+
+  // M2/M5：存储层生命周期（建库 + JSON→SQLite 增量同步 + schema 缓存介质）。
+  // dist 的 apply 只干这一件事，路由与工具仍由本文件装配，两者不重叠。
+  // CFS_STORAGE=json 时它自己会跳过；产物缺失 / 库打不开时这里只告警，插件照常工作。
+  if (typeof runtimeModule?.apply === 'function') {
+    try {
+      const disposeStorage = runtimeModule.apply(ctx);
+      if (typeof disposeStorage === 'function') {
+        ctx.effect(() => () => disposeStorage(), 'comfy-studio storage lifecycle');
+      }
+    } catch (error) {
+      warnRegister('comfy-studio storage layer（已跳过 SQLite，继续用 JSON）', error);
+    }
+  }
 
   // 监控的轮询与 WS 跟着插件生命周期走：插件卸载后还留着一个每 2 秒重连的 socket 就是泄漏。
   ctx.effect(() => () => stopMonitor(), 'comfy-studio monitor lifecycle');
 
   // 运行记录的补跑轮询同理：卸载后还留着每 2 秒读 /history 的定时器就是泄漏（都 unref 过，但还是要清）。
   ctx.effect(() => () => runTracker.stopAll(), 'comfy-studio run tracker lifecycle');
+
+  // 启动后对账一次：DSH / ComfyUI 重启之后，runs 里那些 queued/running 的记录已经失效，
+  // 必须当场收敛，否则面板永远挂着一堆「排队中」。之后每分钟一次，让长队列自己收敛。
+  const reconcileBoot = setTimeout(() => { void reconcileRuns({ force: true }); }, 4_000);
+  reconcileBoot?.unref?.();
+  const reconcileTimer = setInterval(() => { void reconcileRuns(); }, 60_000);
+  reconcileTimer?.unref?.();
+  ctx.effect(() => () => {
+    clearTimeout(reconcileBoot);
+    clearInterval(reconcileTimer);
+  }, 'comfy-studio reconcile lifecycle');
 
   // Keep config discoverable for humans debugging the install.
   const configPath = join(STATE_DIR, 'config.json');
