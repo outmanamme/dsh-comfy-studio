@@ -34,7 +34,8 @@ import {
   useCallback as useCallbackImpl,
 } from '../shared/react.ts';
 import { useTheme } from '../shared/hooks/useTheme.ts';
-import { api as apiImpl } from '../shared/api.ts';
+import { api as apiImpl, panelTicket as panelTicketImpl } from '../shared/api.ts';
+import { openMonitorStream as openMonitorStreamImpl } from '../shared/sse.ts';
 import {
   BOTTOM_DEFAULT, BOTTOM_STORE_KEY, DEF_W, DETAIL_GRAPH_KEY, GALLERY_CANVAS_KEY, GALLERY_FOLD_KEY,
   JOB_ALL_FOLD_KEY, JOB_PAGE_SIZE, MIN_W, MONITOR_POLL_MS, RUN_LEGACY_NOTICE, RUN_LIST_LIMIT,
@@ -988,19 +989,51 @@ export function Page() {
 
   const online = !!(status && status.online);
 
-  // 监控轮询：在线时才连；读失败保留上一次读数（顶栏少一行比闪一下好）。
+  // 监控：优先走 SSE 流（M5），连不上才降级回轮询。
+  //
+  // 降级是有意的：服务端 SSE 端点要 34 条路由里那一条真的存在、且中间层不许缓冲；
+  // 任何一环不满足（旧宿主 / 代理改了头 / 401）都必须退回 3 秒轮询，否则顶栏会整片空白。
+  // 判定只发生一次：首次连接失败 → onUnavailable → 起轮询；连上之后再断流由 SSE 自己重连。
+  //
+  // hook 数量与顺序不变（只改这个 useEffect 的内部实现），R1 的 123 条断言仍然成立。
   useEffect(() => {
     if (!online) { setLive(undefined); return; }
     let stopped = false;
-    const tick = async () => {
-      try {
-        const data = await api('GET', 'monitor');
-        if (!stopped) setLive(data);
-      } catch { /* 下一次轮询再试 */ }
+    let stream: { close(): void } | undefined;
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    const startPolling = () => {
+      if (stopped || timer !== undefined) return;
+      const tick = async () => {
+        try {
+          const data = await api('GET', 'monitor');
+          if (!stopped) setLive(data);
+        } catch { /* 下一次轮询再试 */ }
+      };
+      void tick();
+      timer = setInterval(tick, MONITOR_POLL_MS);
     };
-    tick();
-    const timer = setInterval(tick, MONITOR_POLL_MS);
-    return () => { stopped = true; clearInterval(timer); };
+
+    void (async () => {
+      try {
+        const ticket = await panelTicketImpl();
+        if (stopped) return;
+        stream = openMonitorStreamImpl({
+          ticket,
+          onFrame: (payload: unknown) => { if (!stopped) setLive(payload); },
+          // 首连不可用：这一轮就退回轮询，不在这里重试（避免每隔几秒建一次失败连接）。
+          onUnavailable: () => { if (!stopped) startPolling(); },
+        });
+      } catch {
+        startPolling();
+      }
+    })();
+
+    return () => {
+      stopped = true;
+      stream?.close();
+      if (timer !== undefined) clearInterval(timer);
+    };
   }, [online]);
 
   useEffect(() => {
