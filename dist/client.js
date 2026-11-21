@@ -739,6 +739,9 @@ window.__ModuleLoader__.load({
   font-size:var(--cfs-fs-1);color:var(--cfs-text-dim);font-variant-numeric:tabular-nums}
 .cfs-imgsrc{display:flex;align-items:center;gap:4px;min-width:0;flex:1}
 .cfs-imgsrc .cfs-input{flex:1;min-width:0}
+/* \u7A84\u884C\u91CC\u6309\u94AE\u4E0D\u80FD\u88AB\u538B\u6210\u7AD6\u6392\uFF1A\u56FE\u5E93 / \u4E0A\u4F20 / \u7F16\u8F91\u90FD\u4FDD\u6301\u5355\u884C\u4E0D\u6536\u7F29\u3002 */
+/* .cfs-mini \u5929\u751F\u662F 20px \u5BBD\u7684\u5355\u5B57\u7B26\u6309\u94AE\uFF08\u{1F3B2} / +1\uFF09\uFF1A\u8FD9\u4E09\u4E2A\u662F\u4E2D\u6587\u8BCD\uFF0C\u5FC5\u987B\u653E\u5F00\u5BBD\u5EA6\u3002 */
+.cfs-jsonchip .cfs-mini,.cfs-imgsrc .cfs-mini{flex:none;white-space:nowrap;width:auto;min-width:0;padding:0 6px}
 .cfs-jmask,.cfs-ipmask{display:flex;align-items:center;justify-content:center;padding:24px}
 .cfs-jeditor{width:min(780px,94vw);max-height:78vh;display:flex;flex-direction:column;
   background:var(--cfs-surface);border:1px solid var(--cfs-border-strong);border-radius:var(--cfs-r);
