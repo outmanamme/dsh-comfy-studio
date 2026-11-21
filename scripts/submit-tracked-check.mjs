@@ -140,6 +140,26 @@ await check('submitTracked：waitSeconds=0 只排队，槽位停在 planned', as
   assert.ok(run.outputSlots.every((slot) => slot.state === 'planned'));
 });
 
+await check('submitTracked：waitSeconds=0 立即返回，但后台仍把产物收集成 ready', async () => {
+  const stateDir = join(ROOT, 'bg');
+  mkdirSync(stateDir, { recursive: true });
+  const out = await submitTracked({
+    origin: 'tool',
+    source: 'recipe',
+    workflow: WORKFLOW,
+    waitSeconds: 0,
+  }, {
+    stateDir,
+    client: makeClient(),
+    waitForPrompt: async () => ({ status: 'done', files }),
+  });
+  assert.equal(out.status, 'queued', '同步返回必须是 queued，不能阻塞');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const run = JSON.parse(readFileSync(join(stateDir, 'runs', out.promptId + '.json'), 'utf8'));
+  const states = run.outputSlots.map((slot) => slot.state);
+  assert.ok(states.every((state) => state === 'ready'), '后台链应把槽位写成 ready，实际：' + JSON.stringify(states));
+});
+
 await check('submitTracked：submit 抛错时记录标 error 并保留原因', async () => {
   const client = {
     async submit() { throw new Error('队列满'); },

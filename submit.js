@@ -62,6 +62,41 @@ export function slotsFromFiles(files) {
 }
 
 /** run.outputSlots 的轻量形状：只留面板与删除要用的字段，不带文件名与 sha。 */
+/** 非阻塞提交的后台收集上限：6 小时。H3 长片也不会超过它，超了只告警不改状态。 */
+const BACKGROUND_WAIT_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * waitSeconds=0 的后台收集链：任务完成后再落盘、写侧车，不阻塞调用方。
+ * 超时只告警、不改状态——任务可能仍在跑，把状态改成失败等于谎报。
+ * 任何异常都收在这里：它跑在没有调用方的异步上下文里，冒泡出去就是 unhandledRejection。
+ */
+function backgroundCollect({ client, stateDir, promptId, wait, source, origin }) {
+  const finish = async () => {
+    const result = await wait(client, promptId, { timeoutMs: BACKGROUND_WAIT_MS });
+    if (result === undefined || result === null || result.status === 'timeout') {
+      console.warn('[comfy-studio] 后台收集超时或拿不到结果，产物仍停在 planned：' + promptId);
+      return;
+    }
+    const collected = await collectAndFinalize({ stateDir, client, promptId, files: result.files, source, origin });
+    const status = result.status === 'error' ? 'error' : 'done';
+    updateRun(stateDir, promptId, {
+      status,
+      outputSlots: collected.map(slotLight),
+      error: status === 'error'
+        ? { message: typeof result.error === 'string' && result.error !== '' ? result.error : '执行失败', nodeId: null, nodeType: null }
+        : null,
+    });
+  };
+  void finish().catch((error) => {
+    try {
+      updateRun(stateDir, promptId, {
+        status: 'error',
+        error: { message: error instanceof Error ? error.message : String(error), nodeId: null, nodeType: null },
+      });
+    } catch { /* 连记录都写不进时放弃，但绝不冒泡 */ }
+  });
+}
+
 function slotLight(slot) {
   return {
     id: slot.id,
@@ -190,7 +225,10 @@ export async function submitTracked(input = {}, hooks = {}) {
   const waitSeconds = Number.isFinite(input.waitSeconds) ? Math.max(0, input.waitSeconds) : 0;
   const queuedNumber = queued !== null && typeof queued === 'object' && Number.isFinite(queued.number) ? queued.number : undefined;
   const queuedNodeErrors = queued !== null && typeof queued === 'object' ? queued.nodeErrors : undefined;
+  const wait = typeof hooks.waitForPrompt === 'function' ? hooks.waitForPrompt : waitForPrompt;
   if (waitSeconds === 0) {
+    // 非阻塞提交 ≠ 不收集：后台把这条任务等完、落盘、写侧车，调用方立刻拿回 promptId。
+    backgroundCollect({ client, stateDir, promptId: id, wait, source, origin });
     return {
       promptId: id, requestId, status: 'queued', planned: planned.length, outputs: [],
       number: queuedNumber, nodeErrors: queuedNodeErrors,
@@ -216,7 +254,6 @@ export async function submitTracked(input = {}, hooks = {}) {
   }
 
   // 3) 等结果 + 逐槽落盘
-  const wait = typeof hooks.waitForPrompt === 'function' ? hooks.waitForPrompt : waitForPrompt;
   const result = await wait(client, id, { timeoutMs: waitSeconds * 1000 });
   if (result === undefined || result === null || result.status === 'timeout') {
     return { promptId: id, requestId, status: 'queued', planned: planned.length, outputs: [], timeout: true };

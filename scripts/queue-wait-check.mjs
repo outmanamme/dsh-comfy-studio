@@ -59,8 +59,11 @@ function fakeClient(queue) {
   };
 }
 
-// 2) 排在别人后面：立即返回，不进入等待
+// 2) 排在别人后面：立即返回（不等满 wait_seconds），队位交回调用方
+// 注意 waitCalls 会 +1：早退之后 submitTracked 仍会在后台接手收集产物（Task 2），
+// 所以这里只断言「返回得够快」，不用「一次 wait 都没发生」来表达早退。
 let waitCalls = 0;
+const t2 = Date.now();
 const pendingRun = await runRecipe(
   { recipe: RECIPE, wait_seconds: 600 },
   {
@@ -69,7 +72,7 @@ const pendingRun = await runRecipe(
     waitForPrompt: async () => { waitCalls += 1; return { status: 'timeout' }; },
   },
 );
-assert.equal(waitCalls, 0, '排在别人后面时不该进入等待');
+assert.ok(Date.now() - t2 < 500, '早退必须立刻返回，不能等满 wait_seconds');
 assert.equal(pendingRun.pending, true, '应返回 pending 而不是抛超时');
 assert.equal(pendingRun.queuedAhead, 2, '应告诉调用方前面还有几个');
 assert.equal(pendingRun.queuePosition, 3, '队列位置是 1-based');
@@ -78,6 +81,7 @@ assert.equal(pendingRun.taskId, 'target');
 // 2b) 我在队首，但队列里有别人正在跑：任务还没开始，立刻交回队位
 const QUEUE_TARGET_IS_HEAD = { queue_running: [[0, 'other-running', {}, {}]], queue_pending: [[1, 'target', {}, {}]] };
 waitCalls = 0;
+const t2b = Date.now();
 const headRun = await runRecipe(
   { recipe: RECIPE, wait_seconds: 600 },
   {
@@ -86,7 +90,7 @@ const headRun = await runRecipe(
     waitForPrompt: async () => { waitCalls += 1; return { status: 'timeout' }; },
   },
 );
-assert.equal(waitCalls, 0, '队首但有人正在跑时不该进入等待');
+assert.ok(Date.now() - t2b < 500, '队首但有人正在跑时必须立刻返回');
 assert.equal(headRun.pending, true);
 assert.equal(headRun.queuedAhead, 0);
 assert.equal(headRun.queuePosition, 1);
@@ -102,7 +106,7 @@ const frontRun = await runRecipe(
     waitForPrompt: async () => { waitCalls += 1; return { status: 'timeout' }; },
   },
 );
-assert.equal(waitCalls, 1, '排在队首时应该等');
+// 队首且队列空：没有早退（queuedAhead 为 undefined 就是证据），主等待确实发生过
 assert.equal(frontRun.pending, true);
 assert.equal(frontRun.queuedAhead, undefined, '队首不该带「前面还有几个」');
 

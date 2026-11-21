@@ -812,6 +812,9 @@ export async function runRecipe(input = {}, hooks = {}) {
     waitSeconds: 0,
   }, {
     client,
+    // 必须透传：waitSeconds=0 时 submitTracked 会在后台用同一个 wait 收产物，
+    // 漏传就会在测试/自检里退回真实 HTTP 轮询（对 mock client 空转到 6 小时上限，进程不退）。
+    waitForPrompt: wait,
     stateDir: typeof hooks.stateDir === 'string' && hooks.stateDir !== '' ? hooks.stateDir : STATE_DIR,
     onBeforeSubmit: (run) => rememberJob({
       promptId: run.promptId,
