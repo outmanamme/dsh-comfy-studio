@@ -185,6 +185,10 @@ export async function submitTracked(input = {}, hooks = {}) {
     recipe: input.recipe,
     params: input.params,
     kind: input.kind,
+    // 名字与签名只负责「列表里怎么称呼这次任务」，缺了不影响提交。
+    workflowName: input.workflowName,
+    libraryId: input.libraryId,
+    workflowSig: input.workflowSig,
   });
   // 占位侧车是旁路：写不进去（磁盘满、.meta 被占成文件、权限）绝不能把这次提交打挂。
   // 已经有回归用例钉这条（host-smoke「侧车目录不可写时工具仍成功」）。

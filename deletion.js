@@ -10,8 +10,37 @@
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { parseOutputId } from './gallery.js';
-import { dropOutputs, listOutputs, readOutputMeta } from './outputs.js';
+import { dropOutputs, listOutputs, outputsDir, readOutputMeta } from './outputs.js';
 import { isOpenStatus, updateRun } from './runs.js';
+
+/**
+ * 写一份删除清单（tombstone）。进程在「配方已删、库文件还没删」之间死掉时，
+ * 下次启动由 replayTombstones 收尾；写完当场删成功的话调用方要调 clearTombstone。
+ * 返回清单路径；id 不合规或写盘失败返回空串（清单只是加速恢复，不能挡住删除本身）。
+ */
+export function writeTombstone(stateDir, plan) {
+  const record = plan !== null && typeof plan === 'object' ? plan : {};
+  const id = String(record.id ?? record.promptId ?? '').trim();
+  if (id === '' || !SAFE_PROMPT_ID.test(id)) return '';
+  const dir = join(String(stateDir ?? ''), 'runs', '.tombstone');
+  try {
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, id + '.json');
+    writeFileSync(file, JSON.stringify({ ...record, id, at: record.at ?? new Date().toISOString() }, null, 2), 'utf8');
+    return file;
+  } catch {
+    return '';
+  }
+}
+
+/** 删掉一份清单（删除已经成功收尾时调用）。 */
+export function clearTombstone(stateDir, id) {
+  const wanted = String(id ?? '').trim();
+  if (wanted === '' || !SAFE_PROMPT_ID.test(wanted)) return;
+  try {
+    unlinkSync(join(String(stateDir ?? ''), 'runs', '.tombstone', wanted + '.json'));
+  } catch { /* 已经不在了 */ }
+}
 
 /** 媒体扩展名白名单：删除接口绝不拿任意文件名当可删对象。 */
 const MEDIA_RE = /\.(png|jpe?g|webp|mp4|webm)$/i;
@@ -21,8 +50,17 @@ const MEDIA_RE = /\.(png|jpe?g|webp|mp4|webm)$/i;
  * 于是删除接口就变成"删任意 .json"的入口。不合规一律拒绝，不做"清洗后当成别人"。
  */
 const SAFE_PROMPT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** 删除清单允许的 kind；不在集合里的一律跳过并保留（fail-closed）。 */
+const TOMBSTONE_KINDS = new Set(['run', 'workflow', 'recipe']);
 /** deleting 也算「还在动」：已经排进删除流程的记录不该被重复删一遍。 */
 const BUSY = new Set(['queued', 'pending', 'waiting', 'running', 'executing', 'deleting']);
+
+/** target 是否严格位于 root 之下（不允许等于 root，也不允许 ..\ 逃逸）。 */
+function underRoot(root, target) {
+  const base = resolve(String(root));
+  const file = resolve(String(target));
+  return file !== base && file.startsWith(base + sep);
+}
 
 function runFileOf(stateDir, promptId) {
   return join(stateDir, 'runs', promptId + '.json');
@@ -45,7 +83,7 @@ function readRunSafe(stateDir, promptId) {
  * 更糟的情况是侧车被手改成外部路径 —— 那一下就是删用户别的文件。
  */
 function insideOutputs(stateDir, file) {
-  const root = resolve(join(stateDir, 'outputs'));
+  const root = resolve(outputsDir(stateDir));
   const target = resolve(file);
   return target === root || target.startsWith(root + sep);
 }
@@ -57,14 +95,14 @@ export function mediaOf(stateDir, promptId) {
   const out = [];
   for (const sub of ['images', 'videos']) {
     let names;
-    try { names = readdirSync(join(stateDir, 'outputs', sub)); } catch { continue; }
+    try { names = readdirSync(join(outputsDir(stateDir), sub)); } catch { continue; }
     for (const name of names) {
       if (!MEDIA_RE.test(name)) continue;
       const stem = name.slice(0, name.length - extname(name).length);
       // 三种归属写法都算：v2（<promptId>__s…）、旧配方命名（<promptId>.<ext>）、旧中间产物（<promptId>.mid）。
       const owned = name.startsWith(id + '__') || stem === id || stem.startsWith(id + '.mid');
       if (!owned) continue;
-      out.push(join(stateDir, 'outputs', sub, name));
+      out.push(join(outputsDir(stateDir), sub, name));
     }
   }
   // v2 侧车登记的 file（命名可能被手工改过，按登记走）。
@@ -94,7 +132,7 @@ export function mediaOf(stateDir, promptId) {
 /** 回收站目标：outputs/.trash/<yyyy-MM-dd>/<name>；同名已存在就加序号，绝不覆盖。 */
 function trashTarget(stateDir, file) {
   const day = new Date().toISOString().slice(0, 10);
-  const dir = join(stateDir, 'outputs', '.trash', day);
+  const dir = join(outputsDir(stateDir), '.trash', day);
   mkdirSync(dir, { recursive: true });
   const name = basename(file);
   let target = join(dir, name);
@@ -145,7 +183,7 @@ function removeJob(stateDir, promptId) {
 
 /** 删除审计：append-only，一次动作一行。 */
 function writeLedger(stateDir, entry) {
-  const dir = join(stateDir, 'outputs', '.ledger');
+  const dir = join(outputsDir(stateDir), '.ledger');
   try {
     mkdirSync(dir, { recursive: true });
     appendFileSync(join(dir, 'deletions.jsonl'), JSON.stringify(entry) + String.fromCharCode(10), 'utf8');
@@ -237,43 +275,82 @@ export async function deleteRun(input = {}) {
  * @returns {number} 成功收尾的条数
  */
 export async function replayTombstones({ stateDir, trashDays = 7 } = {}) {
-  const dir = join(String(stateDir ?? ''), 'runs', '.tombstone');
+  const base = String(stateDir ?? '');
+  const dir = join(base, 'runs', '.tombstone');
   let names;
   try {
     names = readdirSync(dir);
   } catch {
-    return 0;
+    return { done: 0, skipped: 0 };
   }
+  const libraryRoot = join(base, 'workflows');
+  const recipesRoot = join(base, 'recipes');
+  const outputRoot = outputsDir(base);
   let done = 0;
+  let skipped = 0;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const tomb = join(dir, name);
-    let plan;
+    let parsed;
     try {
-      plan = JSON.parse(readFileSync(tomb, 'utf8'));
+      parsed = JSON.parse(readFileSync(tomb, 'utf8'));
     } catch {
       try { unlinkSync(tomb); } catch { /* 坏清单直接丢 */ }
       continue;
     }
-    const promptId = String(plan !== null && typeof plan === 'object' && plan.promptId !== undefined && plan.promptId !== null
-      ? plan.promptId
-      : name.slice(0, -5));
+    const plan = parsed !== null && typeof parsed === 'object' ? parsed : {};
+    // kind 缺省视为 run：旧清单（deletion.js 老版本写的）行为必须一字不变。
+    // 未知 kind 一律跳过并保留清单——fail-closed，但必须留痕（见下面的 skipped 计数）。
+    const kind = typeof plan.kind === 'string' && plan.kind !== '' ? plan.kind : 'run';
+    if (!TOMBSTONE_KINDS.has(kind)) {
+      skipped += 1;
+      continue;
+    }
+    const promptId = String(plan.promptId !== undefined && plan.promptId !== null ? plan.promptId : name.slice(0, -5));
     if (!SAFE_PROMPT_ID.test(promptId)) {
       try { unlinkSync(tomb); } catch { /* 非法名单不执行 */ }
       continue;
     }
-    const files = Array.isArray(plan.files)
-      ? plan.files.filter((file) => typeof file === 'string' && MEDIA_RE.test(file) && insideOutputs(stateDir, file))
-      : [];
-    for (const file of files) removeMedia(stateDir, file, trashDays);
-    const slots = Array.isArray(plan.slots) ? plan.slots.filter((slot) => typeof slot === 'string') : [];
-    if (slots.length > 0) dropOutputs(stateDir, promptId, slots);
+    // 白名单按 kind 分：工作流只认 workflows\ 下的 .json，配方只认 recipes\ 下的 .json，
+    // run 保持原来的「媒体扩展名 + outputs/ 之内」。
+    const allow = (file) => {
+      if (typeof file !== 'string' || file === '') return false;
+      if (kind === 'workflow') return /\.json$/i.test(file) && underRoot(libraryRoot, file);
+      if (kind === 'recipe') return /\.json$/i.test(file) && underRoot(recipesRoot, file);
+      return MEDIA_RE.test(file) && underRoot(outputRoot, file);
+    };
+    const rawFiles = Array.isArray(plan.files) ? plan.files.filter((file) => typeof file === 'string' && file !== '') : [];
+    const rawSlots = Array.isArray(plan.slots) ? plan.slots.filter((slot) => typeof slot === 'string') : [];
+    const files = rawFiles.filter(allow);
+    // slots 只对 run 有意义：拿工作流清单去 dropOutputs 等于用错的清单删 outputs。
+    const slots = kind === 'run' ? rawSlots : [];
+
+    // 本来就没有要删的东西（空写的清单）：直接收尾，不算异常。
+    if (rawFiles.length === 0 && rawSlots.length === 0) {
+      try { unlinkSync(tomb); done += 1; } catch { /* 下次再来 */ }
+      continue;
+    }
+    // 有内容但一条都过不了白名单：这才是「这份清单什么也做不了」，保留它并计数。
+    // 以前这里照样 unlink 并计成功，目标文件于是永久留在磁盘上而调用方以为收尾了。
+    if (files.length === 0 && slots.length === 0) {
+      skipped += 1;
+      continue;
+    }
+
+    for (const file of files) {
+      if (kind === 'run') removeMedia(base, file, trashDays);
+      else {
+        // 工作流 / 配方不进 outputs/.trash：回收站的找回路径只认 outputs，塞进去只会变成不可见垃圾。
+        try { unlinkSync(file); } catch { /* 下次再来 */ }
+      }
+    }
+    if (slots.length > 0) dropOutputs(base, promptId, slots);
     try {
       unlinkSync(tomb);
       done += 1;
     } catch { /* 下次再来 */ }
   }
-  return done;
+  return { done, skipped };
 }
 
 /**

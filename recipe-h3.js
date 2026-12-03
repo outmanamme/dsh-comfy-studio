@@ -11,12 +11,14 @@
  * {min:5, max:3600, step:17, default:124}，tooltip 写明
  * 「Frame count at 24 fps, snapped up to the model's 17k+5 grid
  *  (124 = ~5s; trained range is ~124-362, longer is untested)」。
- * 所以训练范围上限 362 帧 = 15 秒；服务端硬上限 3600 帧只是校验通过，
- * 超出 362 的部分官方标注为未验证，这里直接拒掉。
+ * 官方训练范围上限是 362 帧 = 15 秒；服务端硬上限 3600 帧只是校验通过。
+ * 本机按需求放宽到 413 帧（17 秒按 17k+5 取整，实际 17.2 秒），落在官方标注的
+ * 未验证区间：能跑，但结尾重复/运动崩坏没有保证，验收时按「实测过」的标准看。
  */
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { basename, extname, join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { ComfyError, STATE_DIR, writeJson } from './comfy.js';
 
@@ -26,15 +28,15 @@ export const H3_TEMPLATES_DIR = join(STATE_DIR, 'workflows', 'h3');
 export const H3_FPS = 24;
 export const H3_GRID_BASE = 5;
 export const H3_GRID_STEP = 17;
-/** 训练范围上限：362 帧（= 15 秒 @24fps）。 */
-export const H3_MAX_FRAMES = 362;
+/** 帧数上限：413 帧（17 秒按 17k+5 取整 = 17.2 秒 @24fps；官方训练范围只保证到 362）。 */
+export const H3_MAX_FRAMES = 413;
 /**
  * 没有「帧数下限」常量：训练范围的一段说法是 124 帧起，但网格只管往上吸附，
  * 1 秒 = 39 帧（低于 124）也照收，真正的下界是 H3_MIN_SECONDS。留着 124 当常量
  * 只会让读者以为短时长会被拒。
  */
-/** 允许的最长时长：362 帧正好落在 15 秒。 */
-export const H3_MAX_SECONDS = 15;
+/** 允许的最长时长：17 秒 → 413 帧（栅格向上吸附，成片 17.2 秒）。 */
+export const H3_MAX_SECONDS = 17;
 /** 允许的最短时长。 */
 export const H3_MIN_SECONDS = 1;
 /** 参考图上传到 ComfyUI input 下的子目录。 */
@@ -101,8 +103,8 @@ export function assertDuration(seconds) {
   const frames = framesFor(value);
   if (frames > H3_MAX_FRAMES || value > H3_MAX_SECONDS) {
     throw new ComfyError(
-      `duration_seconds=${value} 换算成 ${frames} 帧，超过上限 ${H3_MAX_FRAMES} 帧` +
-        `（24 fps 按 17k+5 网格取整，训练范围 124–${H3_MAX_FRAMES} 帧，最长 ${H3_MAX_SECONDS} 秒）；` +
+      `duration_seconds=${value} 换算成 ${frames} 帧，超过本机上限 ${H3_MAX_FRAMES} 帧` +
+        `（24 fps 按 17k+5 网格取整；官方训练范围 124–362 帧，362 以上属未验证区间，本机放到 ${H3_MAX_SECONDS} 秒）；` +
         `请把 duration_seconds 改到 ${H3_MAX_SECONDS} 秒以内，或按镜头拆分`,
       400,
     );
@@ -211,7 +213,11 @@ async function attachReference({ recipe, workflow, params = {}, client, nodeId }
   const bytes = await readFile(file);
   const ext = imageKind(bytes);
   const contentType = ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`;
-  const filename = `h3-ref-${Date.now().toString(36)}${extname(file).toLowerCase() === '.' + ext ? '' : '.' + ext}`;
+  // 内容哈希命名：换图必然换名，ComfyUI 的节点缓存没有命中的机会；同一张图重跑复用同一个
+  // input 文件，不会每提交一次就在 dsh/ 里多堆一份。旧的时间戳命名只做到「不撞名」，
+  // 代价是同一张图也被当成新文件反复上传。
+  const sha = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+  const filename = `h3-ref-${sha}.${ext}`;
   if (typeof client?.raw !== 'function') throw new ComfyError('当前客户端不支持上传参考图（缺 raw）', 500);
 
   const form = new FormData();

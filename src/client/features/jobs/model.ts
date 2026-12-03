@@ -484,10 +484,28 @@ export function slotMediaOf(env: any, nodeId: any, slotName: any, kindWanted: an
  * executed 里出现过、却没有产物的节点也会有一组（empty=true），渲染层据此说
  * 「该节点没有输出」——不让人以为面板漏画了一块。
  */
-export function flattenOutputs(outputs: any, executed: any) {
+export function flattenOutputs(outputs: any, executed: any, files?: any) {
   const groups = [];
   const seen = new Set();
   const table = outputs && typeof outputs === 'object' && !Array.isArray(outputs) ? outputs : {};
+  // files 是插件自己的落盘副本清单 [{id, nodeId, index, kind}]（id 形如 <taskId>__s9-0）。
+  // 缩略图优先用它：/output?id= 直接读本地 webp（二十几 KB），不走 8188 现拉原图
+  // （一两 MB，还要探活转发）—— 图库一直稳，就是因为它走的这条路。
+  const localByNode = new Map<string, Map<number, string>>();
+  if (Array.isArray(files)) {
+    for (const entry of files) {
+      if (!entry || typeof entry !== 'object') continue;
+      const nodeId = String(entry.nodeId === undefined || entry.nodeId === null ? '' : entry.nodeId);
+      const index = Number(entry.index);
+      if (nodeId === '' || !Number.isFinite(index) || typeof entry.id !== 'string' || entry.id === '') continue;
+      if (!localByNode.has(nodeId)) localByNode.set(nodeId, new Map());
+      localByNode.get(nodeId)!.set(index, entry.id);
+    }
+  }
+  const localIdOf = (nodeId: string, index: number): string => {
+    const perNode = localByNode.get(nodeId);
+    return perNode === undefined ? '' : perNode.get(index) ?? '';
+  };
   for (const nodeId of Object.keys(table)) {
     const key = String(nodeId);
     seen.add(key);
@@ -503,7 +521,11 @@ export function flattenOutputs(outputs: any, executed: any) {
           if (filename === '') continue;
           const subfolder = typeof entry.subfolder === 'string' ? entry.subfolder.trim() : '';
           const type = typeof entry.type === 'string' && entry.type.trim() !== '' ? entry.type.trim() : 'output';
-          items.push({kind: outputKind(filename, type), url: outputUrl(filename, subfolder, type), filename, subfolder, type});
+          const item: any = {kind: outputKind(filename, type), url: outputUrl(filename, subfolder, type), filename, subfolder, type};
+          // 只在真有本地副本时才多这个字段：不传 files 的老调用方拿到的结构与改之前逐字节相同。
+          const localId = localIdOf(key, items.length);
+          if (localId !== '') item.localId = localId;
+          items.push(item);
         }
       }
     }

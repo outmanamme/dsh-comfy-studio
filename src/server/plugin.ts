@@ -104,7 +104,7 @@ export function apply(_ctx: unknown): () => void {
 export type { DbHandle, MigrateReport, SyncStats };
 
 /**
- * M3-A：工具注册表随产物一起导出。index.js 用动态 import 取它来注册 16 个工具
+ * M3-A：工具注册表随产物一起导出。index.js 用动态 import 取它来注册 17 个工具
  * （schema 单源在 src/server/tools/registry.ts），取不到时回退到 index.js 里的
  * 内联定义——宿主加载失败也不至于让工具整批消失。
  */

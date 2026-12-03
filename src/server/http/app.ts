@@ -4,8 +4,10 @@
  * 行为逐条对齐 index.js 的 toFetchDispatch / registerHttp：
  *   - ROUTES 按 **path** 分组：connection 的 fetch 路由表只按 path 去重，
  *     GET/POST 同路径必须合成一条，再按方法分派；
- *   - 未声明的方法 -> 405，错误体 '只支持 A / B'（顺序 = ROUTES 里出现的顺序）；
  *   - 票据校验在 path 入口做一次：PUBLIC_SUFFIXES 免票，缺票 -> 401 + 固定文案；
+ *   - **先验票、再判方法**：未声明的方法 -> 405，错误体 '只支持 A / B'（顺序 = ROUTES 里出现的顺序）。
+ *     注意这条 405 在默认 transport 上到不了——宿主 rpc-host 先按 methods 过滤并回 404；
+ *     它真正生效的是 webServer exact 回退分支（无 connection 的宿主）与直调测试；
  *   - 业务 handler 保持 node 形态 (req, res)，自己写响应，Koa 不再写第二遍。
  */
 import { METHODS } from 'node:http';
@@ -28,8 +30,12 @@ export type AuthMode = 'enforce' | 'warn' | 'off';
 export interface CreateAppOptions {
   /** 路由表：任意 RouteRow[]，这里不硬编码任何路径。 */
   routes?: readonly RouteRow[];
-  /** 票据校验；返回 undefined 表示票据无效（与 index.js 的 verifyTicket 同约定）。 */
-  verifyTicket?: (ticket?: string) => unknown;
+  /**
+   * 票据校验；返回 undefined 表示票据无效（与 index.js 的 verifyTicket 同约定）。
+   * need 由本次**请求方法**决定：GET/HEAD → 'read'，其余 → 'write'。
+   * 同一条 path 上的 GET 与 POST 因此会拿到不同的 need（queue / library 就是这种）。
+   */
+  verifyTicket?: (ticket?: string, need?: 'read' | 'write') => unknown;
   /** 免票后缀集合，默认 PUBLIC_SUFFIXES。 */
   publicSuffixes?: ReadonlySet<string>;
   /** 挂载前缀，默认 /api/comfy-studio（规范化成前后各一个斜杠的形态）。 */
@@ -47,7 +53,7 @@ interface GroupedRoute {
 }
 
 interface ResolvedOptions {
-  verifyTicket: (ticket?: string) => unknown;
+  verifyTicket: (ticket?: string, need?: 'read' | 'write') => unknown;
   publicSuffixes: ReadonlySet<string>;
   authMode: () => AuthMode;
   onWarn: (message: string) => void;
@@ -135,15 +141,14 @@ function dispatchMiddleware(group: GroupedRoute, options: ResolvedOptions): Midd
   return async (ctx: any) => {
     const method = String(ctx.method ?? 'GET').toUpperCase();
     const handler = group.handlers.get(method);
-    if (handler === undefined) {
-      replyJson(ctx, 405, { error: '只支持 ' + [...group.handlers.keys()].join(' / ') });
-      return;
-    }
 
+    // 先验票、再判方法：未声明方法不再无条件先回 405（那会让无票调用方枚举方法表）。
+    // 免票 path 不受影响——它们本来就不进这段。
     const mode = options.authMode();
     const guarded = !options.publicSuffixes.has(group.suffix);
     if (guarded && mode !== 'off') {
-      const claims = options.verifyTicket(headerOf(ctx.req, 'x-cfs-ticket'));
+      const need = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
+      const claims = options.verifyTicket(headerOf(ctx.req, 'x-cfs-ticket'), need);
       if (claims === undefined) {
         if (mode !== 'warn') {
           replyJson(ctx, 401, TICKET_401_BODY);
@@ -151,6 +156,11 @@ function dispatchMiddleware(group: GroupedRoute, options: ResolvedOptions): Midd
         }
         options.onWarn('[comfy-studio] 无票请求（authMode=warn，已放行）：' + group.suffix);
       }
+    }
+
+    if (handler === undefined) {
+      replyJson(ctx, 405, { error: '只支持 ' + [...group.handlers.keys()].join(' / ') });
+      return;
     }
 
     // handler 是 node 形态：它自己 writeHead/write/end，Koa 不要再补一遍。

@@ -1,160 +1,83 @@
 /**
- * 配方层：把「工作流 + 参数绑定 + 产物类型」存成一份配方，运行时把参数写进
- * 对应节点，再走 comfy.js 已有的提交 / 轮询 / 下载通道。
+ * 参数束（params bundle）层：参数束 = 某个工作流 + 一组结构性参数。
  *
- * 磁盘布局：~/.dsh/comfy-studio/recipes/{image,video}/<id>.json
- * 产物落盘：~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>
+ * 2026-11-24 重构后的模型与旧的「配方」差别：
+ *   - 束不再内嵌节点图：图在 workflows/<workflowId>.json 里，只有一份。
+ *   - 束不再自带 bind：参数名 → 节点输入的映射属于工作流，读束时一并回显（运行要用）。
+ *   - 束不再自带 ui：表单从工作流 bind + 节点 widget 派生；显式改过才落 uiOverride。
+ *   - 束的身份由「工作流 + 参数组合」派生（params-bundle.js 的 bundleId）：
+ *     参数填得一模一样就是同一条束，撞键自动复用，名字只是标签。
  *
- * 这里不另写 HTTP 客户端：提交用 makeClient().submit，轮询用 waitForPrompt，
- * 取回用 makeClient().view，与 comfy_run 是同一条路。
+ * 磁盘布局：~/.dsh/comfy-studio/recipes/{image,video}/<bundleId>.json
+ * 旧文件：~/.dsh/comfy-studio/recipes/_legacy/{image,video}/<旧 id>.json（迁移脚本搬过去的备份）
+ * 旧 id → 新 id：~/.dsh/comfy-studio/recipes/_migration.json
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 
 import {
   ComfyError,
   STATE_DIR,
+  bindOf,
   compactObjectInfo,
   compactTypeSpec,
+  deriveBind,
   discoverBase,
+  findWorkflowByTopology,
+  listLibrary,
   makeClient,
   mediaKind,
   normalizeWorkflow,
   queuePosition,
+  readLibrary,
   rememberJob,
   requireBase,
+  saveLibrary,
   stripEditorFields,
   validateWorkflow,
   waitForPrompt,
   writeJson,
 } from './comfy.js';
 import { deriveUi, normalizeUi, validateAgainstUi } from './recipe-ui.js';
+import {
+  bundleId,
+  canonicalValue,
+  isVolatileOverride,
+  keyParams,
+  splitOverrides,
+  stableText,
+  suggestBundleName,
+  volatileParams,
+} from './params-bundle.js';
+import { isLoadableJsonFile, raceWithTimeout, workflowSignature } from './signature.js';
 import { submitTracked } from './submit.js';
+import { ingestMediaParams } from './ingest.js';
+import { outputsDir } from './outputs.js';
 
-/** 配方库根目录。 */
+/** 参数束根目录。 */
 export const RECIPES_DIR = join(STATE_DIR, 'recipes');
-/** 产物根目录（与 index.js 的 OUTPUT_DIR 是同一个位置）。 */
-export const OUTPUTS_DIR = join(STATE_DIR, 'outputs');
-/** 两种配方（= 存放目录，也是删除/读写的分区键）。 */
+/** 产物根目录（与 index.js 的 OUTPUT_DIR 是同一个位置；config.json 的 outputDir 说了算）。 */
+export const OUTPUTS_DIR = outputsDir(STATE_DIR);
+/** 两种束（= 存放目录，也是删除/读写的分区键）。 */
 export const RECIPE_KINDS = ['image', 'video'];
+/** 旧配方的备份目录（迁移脚本搬进去，不再加载）。 */
+export const LEGACY_DIR = join(RECIPES_DIR, '_legacy');
+/** 归档目录（未 pin 且长期未运行的束）。 */
+export const TRASH_DIR = join(RECIPES_DIR, '_trash');
+/** 旧 id → 新 id 的别名表。 */
+export const MIGRATION_FILE = join(RECIPES_DIR, '_migration.json');
 
 /**
- * 工作流结构签名：只看「节点类型 + 连线拓扑」，不看参数值。
- * 改参数不改签名，所以同一张图派生出的多份配方会归到同一个 base 工作流下。
+ * 结构签名与超时等待已迁到 `signature.js`（判定内核，不 import 本项目其他模块，
+ * 免得 recipes.js → submit.js → comfy.js 这条链反向成环）。
+ * 这里保留同名 re-export：对外 API 与所有调用方一字不变。
  */
-/** 等 promise，但不超过 timeoutMs；超时返回 null。定时器 unref：别把进程按着不放（复审 I2）。 */
-function raceWithTimeout(promise, timeoutMs) {
-  let timer;
-  const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(null), timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
+export { raceWithTimeout, workflowSignature };
 
-export function workflowSignature(workflow) {
-  const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : {};
-  const nodes = Object.entries(graph)
-    .filter(([, node]) => node && typeof node === 'object' && typeof node.class_type === 'string');
-  const classes = nodes.map(([, node]) => node.class_type).sort().join('|');
-  const edges = [];
-  for (const [id, node] of nodes) {
-    for (const [key, value] of Object.entries(node.inputs || {})) {
-      if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== 'string') continue;
-      const from = graph[value[0]];
-      edges.push(node.class_type + '<' + key + '<' + (from && typeof from.class_type === 'string' ? from.class_type : '?'));
-    }
-  }
-  return createHash('sha1').update(classes + '#' + edges.sort().join('|')).digest('hex').slice(0, 12);
-}
-
-/**
- * 把配方按 base 工作流分组：工作流是本体（节点图，参数手填），
- * 配方是它下面的预置参数版本。返回按「配方数」降序，同数时按节点数升序。
- */
-/**
- * 给「只存在于配方里的图」起一个可读名字。
- * 这类图没有磁盘文件名，只有结构签名；直接用签名前 6 位会变成「工作流 3cb3dd」，谁也认不出。
- * 规则：配方名有共同前缀就用前缀；否则用排序第一个配方名 + 「等 N 份配方」。
- */
-export function baseWorkflowName(recipes, nodeCount) {
-  const list = Array.isArray(recipes) ? recipes : [];
-  const labels = list.map((item) => (item && typeof item.label === 'string' ? item.label : '').trim())
-    .filter((text) => text !== '');
-  const count = list.length;
-  const nodes = Number(nodeCount) || 0;
-  if (labels.length === 0) {
-    // 没有 label 的配方（早期 hash 文件名）还有 name：用它兜底，比「配方图 · N 节点」可读。
-    const named = list.map((item) => (item && typeof item.name === 'string' ? item.name.trim() : ''))
-      .filter((text) => text !== '');
-    if (named.length > 0) return named[0] + (count > 1 ? ' 等 ' + count + ' 份配方' : '');
-    return '配方图 · ' + nodes + ' 节点';
-  }
-  const sorted = labels.slice().sort((a, b) => a.localeCompare(b, 'zh'));
-  // 只有一份配方：它的名字就是这张图的名字，既不截断也不加「1 份配方」。
-  if (labels.length === 1) return sorted[0];
-  let prefix = sorted[0];
-  for (const label of sorted) {
-    while (prefix !== '' && !label.startsWith(prefix)) prefix = prefix.slice(0, -1);
-    if (prefix === '') break;
-  }
-  // 前缀通常停在半截词上（「V2 全身精简」）：退到最后一个分隔符，词更完整。
-  const cut = Math.max(prefix.lastIndexOf(' '), prefix.lastIndexOf('·'), prefix.lastIndexOf('-'), prefix.lastIndexOf('_'));
-  const head = (cut >= 3 ? prefix.slice(0, cut) : prefix).trim();
-  // 阈值 6：太短的前缀（「V2 裸」）比配方名本身更难认。
-  if (head.length >= 6) return head + ' · ' + count + ' 份配方';
-  const first = sorted[0];
-  const short = first.length > 24 ? first.slice(0, 24) + '…' : first;
-  return short + ' 等 ' + count + ' 份配方';
-}
-
-export function groupRecipes(items) {
-  const list = Array.isArray(items) ? items : [];
-  const map = new Map();
-  for (const item of list) {
-    const sig = typeof item.workflowSig === 'string' && item.workflowSig !== '' ? item.workflowSig : 'unknown';
-    if (!map.has(sig)) {
-      map.set(sig, {
-        id: 'wf-' + sig,
-        signature: sig,
-        nodeCount: Number(item.nodeCount) || 0,
-        classes: Array.isArray(item.classes) ? item.classes : [],
-        kinds: [],
-        recipes: [],
-      });
-    }
-    const group = map.get(sig);
-    group.recipes.push({
-      id: item.id, kind: item.kind, name: item.name, label: item.label,
-      render: item.render, outputs: item.outputs,
-    });
-    for (const kind of (Array.isArray(item.outputs) ? item.outputs : [item.kind])) {
-      if (typeof kind === 'string' && kind !== '' && !group.kinds.includes(kind)) group.kinds.push(kind);
-    }
-  }
-  return [...map.values()].sort((left, right) => right.recipes.length - left.recipes.length
-    || left.nodeCount - right.nodeCount);
-}
-
-/**
- * 从节点图推断产物类型：图里的输出节点才是真相，目录名只说明它存在哪。
- * 一张图可能同时挂两条输出链（例如既存静帧又存视频），所以返回数组。
- * 识别不出就返回空数组，调用方退回「按目录」。
- */
-export function detectOutputs(workflow) {
-  const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : {};
-  const found = new Set();
-  for (const node of Object.values(graph)) {
-    if (node === null || typeof node !== 'object') continue;
-    const cls = typeof node.class_type === 'string' ? node.class_type.toLowerCase() : '';
-    if (cls === '') continue;
-    if (cls.includes('saveimage') || cls.includes('saveanimated') || cls.includes('savewebp')) found.add('image');
-    else if (cls.includes('savevideo') || cls.includes('createvideo')) found.add('video');
-    else if (cls.includes('saveaudio')) found.add('audio');
-  }
-  return [...found];
-}
+/* ------------------------------------------------------------------ *
+ * 目录与 id
+ * ------------------------------------------------------------------ */
 
 const KIND_DIR = { image: 'image', video: 'video' };
 const OUTPUT_SUBDIR = { image: 'images', video: 'videos' };
@@ -162,393 +85,643 @@ const FALLBACK_EXT = { image: 'png', video: 'mp4' };
 
 function normalizeKind(kind) {
   const clean = String(kind ?? '').trim().toLowerCase();
-  if (!Object.hasOwn(KIND_DIR, clean)) throw new ComfyError(`配方 kind 只能是 image 或 video，收到 ${String(kind)}`, 400);
+  if (!Object.hasOwn(KIND_DIR, clean)) throw new ComfyError(`参数束 kind 只能是 image 或 video，收到 ${String(kind)}`, 400);
   return clean;
 }
 
 function safeRecipeId(id) {
   const clean = String(id ?? '').replace(/[^a-zA-Z0-9._-]/g, '');
-  if (clean === '' || clean === '.' || clean === '..') throw new ComfyError(`配方 id 不合法：${String(id)}`, 400);
+  if (clean === '' || clean === '.' || clean === '..') throw new ComfyError(`参数束 id 不合法：${String(id)}`, 400);
   return clean;
 }
 
-/** 配方目录：recipes/image 或 recipes/video。 */
+/** 束目录：recipes/image 或 recipes/video。 */
 export function recipeDir(kind) {
   return join(RECIPES_DIR, KIND_DIR[normalizeKind(kind)]);
 }
 
-/** 单个配方的落盘路径。 */
+/** 单个束的落盘路径。 */
 export function recipeFile(kind, id) {
   return join(recipeDir(kind), `${safeRecipeId(id)}.json`);
 }
 
-/** id = sha256(kind + ":" + name) 前 16 位：同名同类型必得同一个 id。 */
+/**
+ * 旧接口保留：id = sha256(kind + ":" + name)。
+ * 新模型的 id 由 `bundleId(kind, workflowId, params)` 派生（见 params-bundle.js）。
+ * 这个函数只给迁移脚本与历史引用兜底，新代码不要用它派生束 id。
+ */
 export function recipeId(kind, name) {
   return createHash('sha256').update(`${normalizeKind(kind)}:${String(name)}`).digest('hex').slice(0, 16);
 }
 
-/** 运行时占用的参数名：bind 里不许出现，否则 recipe 对象/超时会被当成节点输入写进工作流。 */
-const RESERVED_PARAMS = new Set(['recipe', 'wait_seconds']);
-
-function normalizeBind(bind) {
-  const out = {};
-  for (const [param, target] of Object.entries(bind ?? {})) {
-    if (RESERVED_PARAMS.has(param)) {
-      throw new ComfyError(`bind 参数名「${param}」是保留名：recipe 与 wait_seconds 由运行时占用，换一个参数名`, 400);
+/** 旧 id → 新 id 的别名表（文件不存在或读不动 = 空表）。 */
+export function recipeAliases() {
+  try {
+    const data = JSON.parse(readFileSync(MIGRATION_FILE, 'utf8'));
+    const map = data !== null && typeof data === 'object' && data.map !== null && typeof data.map === 'object' ? data.map : data;
+    const out = {};
+    for (const [from, to] of Object.entries(map ?? {})) {
+      if (typeof from === 'string' && typeof to === 'string' && from !== '' && to !== '') out[from] = to;
     }
-    if (typeof target !== 'string' || target.trim() === '') {
-      throw new ComfyError(`bind「${param}」必须是 "节点id.输入名" 形式的字符串`, 400);
-    }
-    out[param] = target.trim();
+    return out;
+  } catch {
+    return {};
   }
-  return out;
 }
 
-function normalizeOutput(output, kind) {
-  const type = String(output?.type ?? kind).trim().toLowerCase();
-  if (!Object.hasOwn(OUTPUT_SUBDIR, type)) {
-    throw new ComfyError(`配方 output.type 只能是 image 或 video，收到 ${String(output?.type)}`, 400);
+/* ------------------------------------------------------------------ *
+ * 落盘读写
+ * ------------------------------------------------------------------ */
+
+function readJsonFile(file, fallback) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
   }
-  return { type };
 }
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-/**
- * 解析 loadRecipes 的入参：既接受旧的 kind 字符串（'image' / 'video'），
- * 也接受 { kind, slim }。slim 给创作台的列表用：不带 workflow，体积小一个数量级。
- */
-function normalizeLoadOptions(options) {
-  if (options === undefined || options === null || options === '') return { kind: undefined, slim: false };
-  if (typeof options === 'string') return { kind: options, slim: false };
-  if (isPlainObject(options)) return { kind: options.kind, slim: options.slim === true };
-  throw new ComfyError('loadRecipes 只接受 kind 字符串或 { kind, slim } 对象', 400);
+function trimText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeAliasList(value) {
+  const list = Array.isArray(value) ? value : [];
+  const out = [];
+  for (const item of list) {
+    const text = trimText(item);
+    if (text !== '' && !out.includes(text)) out.push(text);
+  }
+  return out;
+}
+
+function normalizeOutput(output, kind, fallbackType) {
+  const wanted = trimText(output?.type) || trimText(fallbackType) || kind;
+  const type = wanted.toLowerCase();
+  if (!Object.hasOwn(OUTPUT_SUBDIR, type)) {
+    throw new ComfyError(`参数束 output.type 只能是 image 或 video，收到 ${String(output?.type ?? fallbackType)}`, 400);
+  }
+  return { type };
 }
 
 /**
- * 给读出来的配方补 ui：文件写了就用（规范化后），没写就在内存里按 params/bind 推导。
- * 只补内存对象，配方文件一个字节都不动；落盘由 saveRecipeUi 负责。
+ * 束文件 → 内存对象（不读工作流，纯文件内容）。
+ * 目录定 kind、文件名定 id：文件内部写着什么都不能改变它被怎么找到。
  */
-function attachUi(recipe, file, errors) {
-  if (isPlainObject(recipe.ui)) {
+function parseBundleFile(data, { kind, id, file, errors }) {
+  if (!isPlainObject(data)) throw new Error('不是 JSON 对象');
+  if (typeof data.id === 'string' && data.id !== '' && data.id !== id) {
+    errors.push(`${file}：文件内 id「${data.id}」与文件名「${id}」不一致，按文件名处理`);
+  }
+  if (typeof data.kind === 'string' && data.kind !== '' && data.kind !== kind) {
+    // 目录是唯一真相：video/ 里自称 image 的文件会出现在一组、却按另一组装不进运行链路。
+    // 这种坏数据必须在这里就拒绝（loadRecipes 记 errors 跳过，readRecipe 直接 400）。
+    throw new ComfyError(`${file}：文件内 kind「${data.kind}」与目录「${kind}」不一致`, 400);
+  }
+  const workflowId = trimText(data.workflowId);
+  if (workflowId === '') throw new Error('缺少 workflowId（参数束必须属于某条工作流）');
+  return {
+    id,
+    kind,
+    workflowId,
+    workflowSig: trimText(data.workflowSig),
+    name: trimText(data.name) || id,
+    label: trimText(data.label),
+    aliases: normalizeAliasList(data.aliases),
+    params: (isPlainObject(data.params) ? canonicalValue(data.params) : undefined) ?? {},
+    defaults: (isPlainObject(data.defaults) ? canonicalValue(data.defaults) : undefined) ?? {},
+    output: normalizeOutput(data.output, kind, ''),
+    pinned: data.pinned === true,
+    // 配方级扩展配置（H3/Qwen 的钩子会读）：不属于参数键，但要跟着束走。
+    ...(isPlainObject(data.h3) ? { h3: data.h3 } : {}),
+    ...(isPlainObject(data.qwen) ? { qwen: data.qwen } : {}),
+    ...(isPlainObject(data.uiOverride) ? { uiOverride: data.uiOverride } : {}),
+    updatedAt: trimText(data.updatedAt),
+  };
+}
+
+/**
+ * 列出参数束。名字命中走 id / name / label / aliases 的小写子串匹配。
+ * @param {{kind?: string, name?: string, q?: string, workflowId?: string, params?: object,
+ *   exact?: boolean, pinned?: boolean, limit?: number, offset?: number}} [options]
+ * @returns {{items: object[], total: number, errors: string[]}}
+ */
+export function listRecipes(options = {}) {
+  const settings = options === null || typeof options !== 'object' ? {} : options;
+  const kind = trimText(settings.kind) === '' ? undefined : normalizeKind(settings.kind);
+  const needle = trimText(settings.name ?? settings.q ?? settings.query).toLowerCase();
+  const exact = settings.exact === true;
+  const workflowId = trimText(settings.workflowId);
+  const wantedParams = isPlainObject(settings.params) ? keyParams(settings.params) : {};
+  const wantedParamText = stableText(wantedParams);
+  const pinnedFilter = settings.pinned === true ? true : (settings.pinned === false ? false : undefined);
+  const limit = Number.isInteger(settings.limit) && settings.limit >= 0 ? settings.limit : 0;
+  const offset = Number.isInteger(settings.offset) && settings.offset > 0 ? settings.offset : 0;
+
+  const errors = [];
+  const items = [];
+  // 工作流还在不在：列表要标 stale，前端才知道哪条束跑不了。一次读库列表，别逐条 stat。
+  const liveWorkflows = new Set(listLibrary().map((item) => String(item.id ?? '')));
+  for (const current of (kind === undefined ? RECIPE_KINDS : [kind])) {
+    const dir = recipeDir(current);
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      if (!isLoadableJsonFile(name)) continue;
+      const file = join(dir, name);
+      const id = basename(name, '.json');
+      try {
+        const parsed = parseBundleFile(readJsonFile(file, null), { kind: current, id, file, errors });
+        if (needle !== '') {
+          const haystack = [parsed.id, parsed.name, parsed.label, ...parsed.aliases].join('\n').toLowerCase();
+          if (exact) {
+            const exactHit = [parsed.id, parsed.name, parsed.label, ...parsed.aliases]
+              .some((text) => text !== '' && text.toLowerCase() === needle);
+            if (!exactHit) continue;
+          } else if (!haystack.includes(needle)) {
+            continue;
+          }
+        }
+        if (workflowId !== '' && parsed.workflowId !== workflowId) continue;
+        if (pinnedFilter !== undefined && parsed.pinned !== pinnedFilter) continue;
+        if (wantedParamText !== '{}' && stableText(keyParams(parsed.params)) !== wantedParamText) continue;
+        // 签名可能因工作流被重建而漂移，那是 readRecipe 的精确判定；列表只做「工作流还在不在」。
+        items.push({ ...parsed, stale: !liveWorkflows.has(parsed.workflowId) });
+      } catch (error) {
+        errors.push(`${file}：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  items.sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? ''))
+    || left.id.localeCompare(right.id));
+  const total = items.length;
+  const sliced = items.slice(offset, limit > 0 ? offset + limit : undefined);
+  return { items: sliced, total, errors };
+}
+
+/**
+ * 旧接口保留：loadRecipes 返回数组本身（数组上挂 errors），供 index.js 的 GET recipes 与工具复用。
+ * @param {'image'|'video'|{kind?: string, name?: string, q?: string, workflowId?: string,
+ *   params?: object, exact?: boolean, pinned?: boolean}} [options]
+ */
+export function loadRecipes(options) {
+  const settings = typeof options === 'string' ? { kind: options } : (isPlainObject(options) ? options : {});
+  const { items, errors } = listRecipes(settings);
+  items.errors = errors;
+  return items;
+}
+
+/** 按 id 找束文件（两个目录都找），返回 {kind, file} 或 null。 */
+function locateBundle(id) {
+  // 不是合法 id 的字符串（中文名、带空格的名字）在这里直接判「没有这个 id」，
+  // 交给 resolveRecipeRef 走名称匹配；抛 400 会把「按名字查」整条路堵死。
+  const clean = String(id ?? '').trim().replace(/[^a-zA-Z0-9._-]/g, '');
+  if (clean === '' || clean === '.' || clean === '..') return null;
+  const aliases = recipeAliases();
+  const wanted = clean;
+  const candidates = [wanted];
+  if (typeof aliases[wanted] === 'string' && aliases[wanted] !== '') candidates.push(aliases[wanted].replace(/[^a-zA-Z0-9._-]/g, ''));
+  for (const candidate of candidates) {
+    if (candidate === '' || candidate === '.' || candidate === '..') continue;
+    for (const kind of RECIPE_KINDS) {
+      const file = recipeFile(kind, candidate);
+      if (existsSync(file)) return { kind, id: candidate, file, aliased: candidate !== wanted, requested: wanted };
+    }
+  }
+  return null;
+}
+
+/** 读工作流条目（不存在 → null）。 */
+function safeReadLibrary(workflowId) {
+  try {
+    return readLibrary(workflowId);
+  } catch {
+    return null;
+  }
+}
+
+/** detectOutputs 的第一命中（工作流里真有 SaveImage/SaveVideo 才算）。 */
+function outputTypeOf(workflow, kind) {
+  const found = detectOutputs(workflow);
+  if (found.includes(kind)) return kind;
+  return found[0] ?? kind;
+}
+
+/**
+ * 束 + 工作流 + bind + 表单，运行与回填都要的那份完整视图。
+ * @param {{id: string, kind: string, file: string}} located
+ */
+function hydrateBundle(located, errors) {
+  const parsed = parseBundleFile(readJsonFile(located.file, null), {
+    kind: located.kind, id: located.id, file: located.file, errors,
+  });
+  const lib = safeReadLibrary(parsed.workflowId);
+  const workflow = lib !== null && isPlainObject(lib.workflow) ? lib.workflow : null;
+  const liveSig = workflow === null ? '' : workflowSignature(workflow);
+  const stale = workflow === null
+    || (parsed.workflowSig !== '' && liveSig !== '' && parsed.workflowSig !== liveSig);
+  // bind 一律以工作流为准：束自带 bind 是旧模型，读到时只当作兜底（迁移前的文件）。
+  const workflowBind = lib === null ? {} : bindOf(lib);
+  const fallbackBind = isPlainObject(readJsonFile(located.file, null)?.bind) ? readJsonFile(located.file, null).bind : {};
+  const bind = Object.keys(workflowBind).length > 0
+    ? workflowBind
+    : (Object.keys(fallbackBind).length > 0 ? fallbackBind : deriveBind(workflow ?? {}));
+  const recipe = {
+    ...parsed,
+    workflowId: parsed.workflowId,
+    workflowSig: liveSig || parsed.workflowSig,
+    workflow,
+    bind,
+    stale,
+    nodeCount: workflow === null ? 0 : Object.keys(workflow).length,
+    classes: workflow === null ? [] : [...new Set(Object.values(workflow)
+      .filter((node) => node !== null && typeof node === 'object' && typeof node.class_type === 'string')
+      .map((node) => node.class_type))],
+    outputs: workflow === null ? [parsed.output.type] : (detectOutputs(workflow).length > 0 ? detectOutputs(workflow) : [parsed.output.type]),
+    render: parsed.kind === 'video' ? 'graph' : 'form',
+    aliasedFrom: located.aliased ? located.requested : '',
+  };
+  attachUi(recipe, errors);
+  return recipe;
+}
+
+/**
+ * 表单：显式 uiOverride 优先；否则按 params / bind / 工作流节点值推导。
+ * 只补内存对象，不写盘（落盘走 saveRecipeUi）。
+ */
+function attachUi(recipe, errors) {
+  if (isPlainObject(recipe.uiOverride)) {
     try {
-      recipe.ui = normalizeUi(recipe.ui);
-      return;
+      const normalized = normalizeUi(recipe.uiOverride);
+      // 空表单 + 有 bind 是死路：迁移过来的旧配方带着一个 fields:[] 的表单，
+      // 照它渲染创作台就是一片空白（参数一个都改不了）。这种情况退回按 bind 推导。
+      if (normalized.fields.length > 0 || Object.keys(recipe.bind ?? {}).length === 0) {
+        recipe.ui = normalized;
+        return;
+      }
+      errors.push(`参数束 ${recipe.id}：uiOverride 没有字段而工作流有 ${Object.keys(recipe.bind).length} 个参数，已按 bind 推导表单`);
     } catch (error) {
-      errors.push(`${file}：ui 不合法（${error instanceof Error ? error.message : String(error)}），已按 params 推导`);
+      errors.push(`参数束 ${recipe.id}：uiOverride 不合法（${error instanceof Error ? error.message : String(error)}），已按 bind 推导`);
     }
   }
   try {
-    recipe.ui = deriveUi(recipe);
+    // 默认值的优先级：结构性参数 > 运行时默认值（defaults）> 节点里烘死的值。
+    // deriveUi 只看 recipe.params，而 prompt/seed/参考图 被拆进了 defaults ——
+    // 不合并就会显示节点里的旧值（'BAKED'），前端原样回传时还会把这个旧值写回去。
+    recipe.ui = deriveUi({
+      ...recipe,
+      params: { ...(isPlainObject(recipe.defaults) ? recipe.defaults : {}), ...(isPlainObject(recipe.params) ? recipe.params : {}) },
+    });
   } catch (error) {
-    // ui 必须每项都在：推导也失败时给一份空表单，而不是让调用方拿到 undefined。
-    errors.push(`${file}：推导 ui 失败（${error instanceof Error ? error.message : String(error)}）`);
+    errors.push(`参数束 ${recipe.id}：推导 ui 失败（${error instanceof Error ? error.message : String(error)}）`);
     recipe.ui = { version: 1, fields: [] };
   }
 }
 
 /**
- * 读配方库。坏文件跳过并记进返回值上的 errors（不改仓库里的任何文件）。
- * @param {'image'|'video'|{kind?: 'image'|'video', slim?: boolean}} [options] 只看一种时传 kind；
- *   slim=true 时剥掉 workflow（创作台列表只要元数据 + ui），每项仍带 id/kind/name/label/bind/params/output/ui。
- * @returns {Array<object>} 数组本身挂 errors。
+ * 按 id 读一份完整束（含工作流图、bind、ui）。旧 id 会经别名表解析。
+ * @param {string} id
  */
-export function loadRecipes(options) {
-  const { kind, slim } = normalizeLoadOptions(options);
-  const kinds = kind === undefined || kind === null || kind === '' ? RECIPE_KINDS : [normalizeKind(kind)];
-  const items = [];
-  const errors = [];
-  for (const current of kinds) {
-    const dir = recipeDir(current);
-    if (!existsSync(dir)) continue;
-    for (const name of readdirSync(dir)) {
-      if (!name.endsWith('.json')) continue;
-      const file = join(dir, name);
-      try {
-        const data = JSON.parse(readFileSync(file, 'utf8'));
-        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('不是 JSON 对象');
-        if (!data.workflow || typeof data.workflow !== 'object') throw new Error('缺少 workflow');
-        // 以目录定 kind、文件名定 id：文件内部写着什么都不能改变它被怎么找到，
-        // 否则 video/ 里一份自称 kind:image 的文件会列在 video 下却删不掉。
-        const storedId = basename(name, '.json');
-        if (typeof data.id === 'string' && data.id !== '' && data.id !== storedId) {
-          errors.push(`${file}：文件内 id「${data.id}」与文件名「${storedId}」不一致，按文件名处理`);
-        }
-        if (typeof data.kind === 'string' && data.kind !== '' && data.kind !== current) {
-          errors.push(`${file}：文件内 kind「${data.kind}」与目录「${current}」不一致，按目录处理`);
-        }
-        const graph = data.workflow !== null && typeof data.workflow === 'object' && !Array.isArray(data.workflow)
-          ? data.workflow : {};
-        const graphNodes = Object.values(graph)
-          .filter((node) => node && typeof node === 'object' && typeof node.class_type === 'string');
-        const outputs = detectOutputs(graph);
-        const recipe = {
-          ...data,
-          id: storedId,
-          // kind 仍是目录（读写/删除都靠它），outputs 才是「这张图到底产出什么」。
-          kind: current,
-          outputs: outputs.length > 0 ? outputs : [current],
-          // base 工作流：结构签名 + 节点规模。slim 列表也带着，UI 才能做两级。
-          workflowSig: workflowSignature(graph),
-          nodeCount: Object.keys(graph).length,
-          classes: [...new Set(graphNodes.map((node) => node.class_type))],
-          name: typeof data.name === 'string' && data.name !== '' ? data.name : storedId,
-          bind: data.bind && typeof data.bind === 'object' ? data.bind : {},
-          // 渲染器描述：配方 = 工作流 + 渲染方式。
-          // video 默认按工作流（节点图）呈现，image 默认按注册组件（表单）呈现；
-          // 单份配方可以用 render 字段覆盖，客户端也允许临时切换。
-          render: data.render === 'graph' || data.render === 'form'
-            ? data.render
-            : (current === 'video' ? 'graph' : 'form'),
-          output: normalizeOutput(data.output, current),
-        };
-        // ui 必须在剥 workflow 之前补：deriveUi 要靠 workflow 里的节点值反查默认值。
-        attachUi(recipe, file, errors);
-        if (slim) delete recipe.workflow;
-        items.push(recipe);
-      } catch (error) {
-        // 手改坏一个 JSON 不该让整个列表消失：记下来，继续读下一个。
-        errors.push(`${file}：${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
-  items.sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? '')));
-  items.errors = errors;
-  return items;
-}
-
-/** 按 id 找一份配方（两种 kind 都找）。 */
 export function readRecipe(id) {
-  const wanted = safeRecipeId(id);
-  const found = loadRecipes().find((item) => item.id === wanted);
-  if (!found) throw new ComfyError(`找不到配方 ${id}`, 404);
-  return found;
+  const located = locateBundle(id);
+  if (located === null) throw new ComfyError(`找不到参数束 ${id}`, 404);
+  const errors = [];
+  const recipe = hydrateBundle(located, errors);
+  recipe.errors = errors;
+  return recipe;
 }
 
 /**
- * 保存一份配方；同 kind + name 覆盖同一份文件。临时文件 + rename，
- * 中途被杀只会留 tmp，不会写出半截 JSON。
- * @returns {{id: string, kind: string, name: string, path: string}}
+ * 按引用解析：id → name 精确 → name 唯一模糊；多命中直接报错列候选。
+ * @param {string} ref
+ * @returns {object} readRecipe 的结果
  */
-export function saveRecipe(recipe = {}) {
-  const kind = normalizeKind(recipe.kind);
-  const name = typeof recipe.name === 'string' ? recipe.name.trim() : '';
-  if (name === '') throw new ComfyError('配方需要 name', 400);
-  if (!recipe.workflow || typeof recipe.workflow !== 'object' || Object.keys(recipe.workflow).length === 0) {
-    throw new ComfyError('配方需要非空 workflow', 400);
+export function resolveRecipeRef(ref) {
+  const text = trimText(ref);
+  if (text === '') throw new ComfyError('需要参数束：id 或名称', 400);
+  const byId = locateBundle(text);
+  if (byId !== null) return readRecipe(byId.id);
+  const byName = listRecipes({ name: text, exact: true });
+  if (byName.items.length === 1) return readRecipe(byName.items[0].id);
+  const fuzzy = byName.items.length === 0 ? listRecipes({ name: text }) : byName;
+  if (fuzzy.items.length === 1) return readRecipe(fuzzy.items[0].id);
+  if (fuzzy.items.length === 0) throw new ComfyError(`找不到参数束「${text}」（id 与名称都不匹配）`, 404);
+  const names = fuzzy.items.slice(0, 6).map((item) => item.name + '（' + item.id + '）').join('、');
+  throw new ComfyError(`「${text}」命中 ${fuzzy.items.length} 条参数束：${names}。请给更具体的名字或用 id。`, 400);
+}
+
+/* ------------------------------------------------------------------ *
+ * 保存 / 删除
+ * ------------------------------------------------------------------ */
+
+/** 把旧配方的 bind 类字段（如果有）收好——只有迁移脚本会用到。 */
+function legacyBindOf(input) {
+  if (!isPlainObject(input.bind)) return undefined;
+  return input.bind;
+}
+
+/**
+ * 保存一份参数束。撞键（同一工作流 + 同一组结构性参数）时返回既有那条，不覆盖其参数与名字：
+ * 这就是「填的参数一样 → 自动匹配为那条束」。名字不同则记进 aliases。
+ *
+ * @param {{kind: string, name?: string, label?: string, params?: object, workflowId?: string,
+ *   workflow?: object, workflowName?: string, bind?: object, output?: object, pinned?: boolean,
+ *   ui?: object, h3?: object, qwen?: object}} input
+ * @returns {{id: string, kind: string, name: string, workflowId: string, workflowCreated: boolean,
+ *   path: string, matched: boolean, aliases: string[], warnings: string[]}}
+ */
+export function saveRecipe(input = {}) {
+  const warnings = [];
+  const kind = normalizeKind(input.kind);
+  // params 必须是对象：传字符串时以前静默当成 {}，存的是一条「没有参数」的束，
+  // 调用方以为存进去了（实测 params:"not-an-object" → saved）。
+  if (input.params !== undefined && input.params !== null && !isPlainObject(input.params)) {
+    throw new ComfyError(`params 必须是对象（参数名 → 值），收到 ${typeof input.params}`, 400);
   }
-  // 调用方给的 id 一律忽略：只按 kind + name 派生，否则两份配方可以共用一个名字。
-  const id = recipeId(kind, name);
-  // label / params 只在调用方给了才写：它们是创作台表单的默认值来源，丢了就等于
-  // 「用户改过的表单默认值被静默清空」。ui 不在这里写——整份重写会把它弄丢，
-  // 由 saveRecipeUi 单独改那一段。
-  const label = typeof recipe.label === 'string' ? recipe.label.trim() : '';
+  const params = isPlainObject(input.params) ? input.params : {};
+  const keyOnly = keyParams(params);
+  let workflowId = trimText(input.workflowId);
+  let workflow = isPlainObject(input.workflow) ? input.workflow : null;
+  let workflowCreated = false;
+
+  // 1) 工作流：显式 id 优先；只给图就顺手存一条（拓扑冻结在 saveLibrary 里）。
+  if (workflowId !== '') {
+    const lib = safeReadLibrary(workflowId);
+    if (lib === null) throw new ComfyError(`找不到工作流 ${workflowId}`, 404);
+    if (workflow !== null && workflowSignature(workflow) !== workflowSignature(lib.workflow ?? {})) {
+      throw new ComfyError(`参数束的图与工作流 ${workflowId} 结构不一致；参数束不存图，请只传 workflowId`, 400);
+    }
+    workflow = isPlainObject(lib.workflow) ? lib.workflow : null;
+    if (input.bind !== undefined) {
+      saveLibrary({
+        id: workflowId,
+        name: lib.name,
+        note: lib.note,
+        tags: lib.tags,
+        workflow: workflow ?? {},
+        bind: input.bind,
+      });
+    }
+  } else {
+    if (workflow === null || Object.keys(workflow).length === 0) {
+      throw new ComfyError('参数束需要工作流：传 workflowId（推荐），或传 workflow 让插件先存成一条工作流', 400);
+    }
+    // 同一张图（拓扑相同）只该有一条工作流：参数值不同本来就是多组参数，正是参数束的用途。
+    // 拓扑不同才新建 —— 结构冻结在 saveLibrary 里，撞了就报错。newCopy 明确要求独立条目时跳过复用。
+    const forceNew = input.newCopy === true;
+    const existingId = forceNew ? '' : findWorkflowByTopology(workflow);
+    if (existingId !== '') {
+      workflowId = existingId;
+      if (legacyBindOf(input) !== undefined) {
+        const lib = safeReadLibrary(existingId);
+        saveLibrary({
+          id: existingId,
+          name: lib?.name ?? existingId,
+          note: lib?.note ?? '',
+          tags: lib?.tags ?? [],
+          workflow,
+          bind: input.bind,
+        });
+      }
+    } else {
+      const created = saveLibrary({
+        name: trimText(input.workflowName) || trimText(input.label) || trimText(input.name) || '参数束的工作流',
+        workflow,
+        ...(legacyBindOf(input) === undefined ? {} : { bind: input.bind }),
+      }, { newCopy: forceNew });
+      workflowId = String(created.id);
+      workflowCreated = !created.reused;
+    }
+  }
+  if (workflow === null) throw new ComfyError(`工作流 ${workflowId} 没有节点图，无法建参数束`, 400);
+
+  const workflowSig = workflowSignature(workflow);
+  // 结构性参数必须能在工作流的 bind 里找到落点：找不到就拒绝写盘，而不是存下一条
+  // 「看起来有 width、跑起来用节点默认值」的束。参数名规则（裸名优先、同名输入带节点前缀）
+  // 由 deriveBind 决定，报错里把它列出来，省得用户猜。
+  const libBind = (() => {
+    const lib = safeReadLibrary(workflowId);
+    const explicit = lib === null ? {} : bindOf(lib);
+    return Object.keys(explicit).length > 0 ? explicit : deriveBind(workflow);
+  })();
+  const unboundKeys = Object.keys(keyOnly).filter((key) => !Object.hasOwn(libBind, key));
+  if (unboundKeys.length > 0) {
+    const available = Object.keys(libBind).slice(0, 12).join('、');
+    throw new ComfyError(
+      `参数 ${unboundKeys.join('、')} 在工作流 ${workflowId} 的 bind 里没有落点：存下去也是死参数。`
+      + `可用参数名（前 12 个）：${available || '（这条工作流没有可用参数）'}`
+      + '。同名输入出现在多个节点时会带节点前缀，例如 3.steps；参考 comfy_recipe_list 返回的 bind。',
+      400,
+    );
+  }
+  const id = bundleId(kind, workflowId, params);
+  const output = normalizeOutput(input.output, kind, outputTypeOf(workflow, kind));
+  const existingLocated = (() => {
+    for (const current of RECIPE_KINDS) {
+      const file = recipeFile(current, id);
+      if (existsSync(file)) return { kind: current, file };
+    }
+    return null;
+  })();
+  const existing = existingLocated === null
+    ? null
+    : parseBundleFile(readJsonFile(existingLocated.file, null), {
+      kind: existingLocated.kind, id, file: existingLocated.file, errors: warnings,
+    });
+
+  const requestedName = trimText(input.name);
+  const name = existing !== null
+    ? (existing.name || requestedName || id)
+    : (requestedName !== '' ? requestedName : suggestBundleName(safeReadLibrary(workflowId)?.name, keyOnly));
+  const aliases = existing === null ? normalizeAliasList(input.aliases) : existing.aliases.slice();
+  if (existing !== null && requestedName !== '' && requestedName !== existing.name && requestedName !== existing.label
+    && !aliases.includes(requestedName)) {
+    aliases.push(requestedName);
+  }
+
+  // 撞键时的语义：参数与名字以既有为准，只补缺的运行时默认值与 pin 状态。
+  const defaults = existing === null
+    ? volatileParams(params)
+    : { ...volatileParams(params), ...existing.defaults };
+  const label = trimText(input.label) || (existing === null ? '' : existing.label);
+  const pinned = typeof input.pinned === 'boolean' ? input.pinned : (existing === null ? false : existing.pinned);
+  const uiOverride = isPlainObject(input.ui)
+    ? normalizeUi(input.ui)
+    : (existing === null ? undefined : existing.uiOverride);
+
   const payload = {
     id,
     kind,
+    workflowId,
+    workflowSig,
     name,
     ...(label === '' ? {} : { label }),
-    workflow: recipe.workflow,
-    // 强约束：配方必须基于某张工作流。签名由节点图算出（改参数不改签名），
-    // UI 的两级树就是按它把配方挂到工作流下面的。
-    baseSig: workflowSignature(recipe.workflow),
-    bind: normalizeBind(recipe.bind),
-    ...(isPlainObject(recipe.params) ? { params: recipe.params } : {}),
-    output: normalizeOutput(recipe.output, kind),
+    ...(aliases.length === 0 ? {} : { aliases }),
+    params: existing === null ? keyOnly : existing.params,
+    ...(Object.keys(defaults).length === 0 ? {} : { defaults }),
+    output: existing === null ? output : existing.output,
+    pinned,
+    ...(uiOverride === undefined ? {} : { uiOverride }),
+    ...(isPlainObject(input.h3) ? { h3: input.h3 } : (existing?.h3 === undefined ? {} : { h3: existing.h3 })),
+    ...(isPlainObject(input.qwen) ? { qwen: input.qwen } : (existing?.qwen === undefined ? {} : { qwen: existing.qwen })),
     updatedAt: new Date().toISOString(),
   };
   const file = recipeFile(kind, id);
   writeJson(file, payload);
-  return { id, kind, name, path: file };
-}
-
-/** 跳过一段 JSON 字符串，返回结束引号之后的下标。 */
-function skipJsonString(text, start) {
-  let index = start + 1;
-  while (index < text.length) {
-    const ch = text[index];
-    if (ch === '\\') {
-      index += 2;
-      continue;
-    }
-    if (ch === '"') return index + 1;
-    index += 1;
+  if (existing !== null && requestedName !== '' && requestedName !== name) {
+    warnings.push(`参数组合已存在参数束「${name}」（${id}），已复用并把「${requestedName}」记作别名`);
+  } else if (existing !== null) {
+    warnings.push(`参数组合已存在参数束「${name}」（${id}），已复用`);
   }
-  throw new ComfyError('配方文件里的字符串没有闭合', 500);
-}
-
-/** 跳过一段 JSON 值（对象 / 数组 / 字符串 / 数字 / 字面量），返回值之后的下标。 */
-function skipJsonValue(text, start) {
-  const first = text[start];
-  if (first === '"') return skipJsonString(text, start);
-  if (first === '{' || first === '[') {
-    let depth = 0;
-    let index = start;
-    while (index < text.length) {
-      const ch = text[index];
-      if (ch === '"') {
-        index = skipJsonString(text, index);
-        continue;
-      }
-      if (ch === '{' || ch === '[') depth += 1;
-      else if (ch === '}' || ch === ']') {
-        depth -= 1;
-        if (depth === 0) return index + 1;
-      }
-      index += 1;
-    }
-    throw new ComfyError('配方文件里的对象或数组没有闭合', 500);
-  }
-  let index = start;
-  while (index < text.length && !/[,\]}]/.test(text[index]) && !/\s/.test(text[index])) index += 1;
-  return index;
-}
-
-/**
- * 在根对象的原文里定位某个成员「值」的字符区间。
- * saveRecipeUi 只替换这一段，其余字节原样保留（workflow / bind / params 因此不可能被改写）。
- */
-function findRootMemberValue(text, key) {
-  let index = text.indexOf('{');
-  if (index < 0) throw new ComfyError('配方文件不是 JSON 对象', 500);
-  index += 1;
-  let expectKey = true;
-  while (index < text.length) {
-    const ch = text[index];
-    if (/\s/.test(ch)) {
-      index += 1;
-      continue;
-    }
-    if (ch === ',') {
-      expectKey = true;
-      index += 1;
-      continue;
-    }
-    if (ch === '}') return undefined;
-    if (!expectKey || ch !== '"') {
-      index += 1;
-      continue;
-    }
-    const keyStart = index;
-    index = skipJsonString(text, index);
-    const name = JSON.parse(text.slice(keyStart, index));
-    while (index < text.length && /\s/.test(text[index])) index += 1;
-    if (text[index] !== ':') {
-      index += 1;
-      continue;
-    }
-    index += 1;
-    while (index < text.length && /\s/.test(text[index])) index += 1;
-    const start = index;
-    const end = skipJsonValue(text, index);
-    if (name === key) return { start, end };
-    index = end;
-    expectKey = false;
-  }
-  return undefined;
-}
-
-/**
- * 保存一份配方的 ui 段：只写 `ui` 这一个键，workflow / bind / params 的字节一个不动。
- *
- * 做法不是「读出整份 JSON 再整体重写」，而是在原文里替换或追加 ui 这一段：
- * 手写过的缩进、键顺序、数字写法因此都能原样留住；重写整份文件在格式稍有出入时
- * 就会把 workflow / params 的字节改掉，那是本任务明令禁止的。
- * ui 先过 normalizeUi：非法 ui 在落盘之前就抛 ComfyError(400)，文件不动。
- *
- * @returns {{saved: true, id: string}}
- */
-export function saveRecipeUi(id, ui) {
-  const wanted = safeRecipeId(id);
-  const normalized = normalizeUi(ui);
-  const kind = RECIPE_KINDS.find((current) => existsSync(recipeFile(current, wanted)));
-  if (!kind) throw new ComfyError(`找不到配方 ${id}`, 404);
-  const file = recipeFile(kind, wanted);
-  // 统一 UTF-8 且不带 BOM：读的时候剥掉，写回去也就不带。
-  const raw = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch (error) {
-    throw new ComfyError(`配方 ${wanted} 的文件不是合法 JSON：${error instanceof Error ? error.message : String(error)}`, 500);
-  }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    throw new ComfyError(`配方 ${wanted} 的文件不是 JSON 对象`, 500);
-  }
-
-  // 2 空格缩进，与现有配方文件一致；嵌进根对象后再整体右移 2 格。
-  const body = JSON.stringify(normalized, null, 2).replace(/\n/g, '\n  ');
-  const span = findRootMemberValue(raw, 'ui');
-  let next;
-  if (span) {
-    next = raw.slice(0, span.start) + body + raw.slice(span.end);
-  } else {
-    const close = raw.lastIndexOf('}');
-    if (close < 0) throw new ComfyError(`配方 ${wanted} 的文件不是 JSON 对象`, 500);
-    let insertAt = close;
-    while (insertAt > 0 && /\s/.test(raw[insertAt - 1])) insertAt -= 1;
-    const head = raw.slice(0, insertAt);
-    next = `${head}${head.trim() === '{' ? '' : ','}\n  "ui": ${body}${raw.slice(insertAt)}`;
-  }
-
-  // 写前自检：改完必须还是合法 JSON，且 workflow / params 深比较没变——宁可不写也不改坏配方。
-  let check;
-  try {
-    check = JSON.parse(next);
-  } catch (error) {
-    throw new ComfyError(
-      `给配方 ${wanted} 写 ui 后不是合法 JSON，已放弃写入：${error instanceof Error ? error.message : String(error)}`,
-      500,
+  if (existing !== null && input.output !== undefined && isPlainObject(input.output)
+    && normalizeOutput(input.output, kind, '').type !== existing.output.type) {
+    warnings.push(
+      `既有束的产物类型是 ${existing.output.type}，本次传的 ${normalizeOutput(input.output, kind, '').type} 未采用（产物类型不同就不是同一条束，要新建）`,
     );
   }
-  if (JSON.stringify(check.workflow) !== JSON.stringify(data.workflow) || JSON.stringify(check.params) !== JSON.stringify(data.params)) {
-    throw new ComfyError(`给配方 ${wanted} 写 ui 会改动 workflow / params，已放弃写入`, 500);
-  }
-  writeBytesAtomic(file, Buffer.from(next, 'utf8'));
-  return { saved: true, id: wanted };
-}
-
-/** 删除一份配方（测试与面板清理用）。 */
-export function deleteRecipe(id) {
-  const wanted = safeRecipeId(id);
-  for (const kind of RECIPE_KINDS) {
-    const file = recipeFile(kind, wanted);
-    if (!existsSync(file)) continue;
-    unlinkSync(file);
-    return { id: wanted, kind, deleted: true, path: file };
-  }
-  throw new ComfyError(`找不到配方 ${id}`, 404);
+  return {
+    id,
+    kind,
+    name,
+    workflowId,
+    workflowCreated,
+    path: file,
+    matched: existing !== null,
+    aliases,
+    warnings,
+  };
 }
 
 /**
- * 按工作流结构签名列出挂在上面的配方（不含 workflow，列表用）。
- * 级联删除工作流前要先知道会删掉什么：这个清单既做确认提示，也做结果回执。
- * @returns {Array<{id: string, kind: string, name: string, label: string}>}
+ * 兼容旧调用点：旧签名是 {kind, name, workflow, bind, output}。
+ * 新实现把 workflow 先存成工作流再建束，返回值补 saved 形状。
  */
-export function recipeIdsBySignature(signature) {
-  const wanted = typeof signature === 'string' ? signature.trim() : '';
-  if (wanted === '') return [];
-  return loadRecipes({ slim: true })
-    .filter((item) => item.workflowSig === wanted)
-    .map((item) => ({ id: item.id, kind: item.kind, name: item.name, label: item.label }));
+export function assertRecipeRebindable(recipe = {}) {
+  const kind = normalizeKind(recipe.kind);
+  const name = trimText(recipe.name);
+  if (name === '') throw new ComfyError('参数束需要 name', 400);
+  if (!isPlainObject(recipe.workflow) || Object.keys(recipe.workflow).length === 0) {
+    throw new ComfyError('参数束需要非空 workflow', 400);
+  }
+  return { kind, name, id: bundleId(kind, trimText(recipe.workflowId) || 'pending', recipe.params ?? {}) };
+}
+
+/** 只改表单：写 uiOverride，其他字段一个字节不动。 */
+export function saveRecipeUi(id, ui) {
+  const located = locateBundle(id);
+  if (located === null) throw new ComfyError(`找不到参数束 ${id}`, 404);
+  const data = readJsonFile(located.file, null);
+  if (!isPlainObject(data)) throw new ComfyError(`参数束 ${id} 的文件读不动`, 500);
+  const normalized = normalizeUi(ui);
+  const payload = { ...data, uiOverride: normalized, updatedAt: new Date().toISOString() };
+  writeJson(located.file, payload);
+  return { id: located.id, kind: located.kind, path: located.file, ui: normalized };
+}
+
+/** 设置/取消 pin。 */
+export function setRecipePinned(id, pinned) {
+  const located = locateBundle(id);
+  if (located === null) throw new ComfyError(`找不到参数束 ${id}`, 404);
+  const data = readJsonFile(located.file, null);
+  if (!isPlainObject(data)) throw new ComfyError(`参数束 ${id} 的文件读不动`, 500);
+  const flag = pinned === true;
+  writeJson(located.file, { ...data, pinned: flag, updatedAt: new Date().toISOString() });
+  return { id: located.id, kind: located.kind, pinned: flag, path: located.file };
 }
 
 /**
- * 删除某个签名下的全部配方：工作流本体被删时，挂在它上面的配方就地一起清掉。
- * 单份删除失败（权限、文件被占）不中断整批——失败项随结果返回，由调用方决定报错口径，
- * 否则一份坏文件就能把整组配方永远留在磁盘上。
+ * 记一次活动：跑完一次就把 updatedAt 刷新。
+ * 归档判据是「30 天没活动」，而 updatedAt 是保存 + 运行两条路共同写入的那个时间戳。
+ * 永不抛错 —— 产物已经落盘，时间戳写不进去不该把一次成功的运行打成失败。
+ */
+export function touchRecipe(id) {
+  try {
+    const located = locateBundle(id);
+    if (located === null) return false;
+    const data = readJsonFile(located.file, null);
+    if (!isPlainObject(data)) return false;
+    writeJson(located.file, { ...data, updatedAt: new Date().toISOString() });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 把指向某条束的别名条目删掉（删束时同步）。
  *
- * @param {string} signature 工作流结构签名
- * @param {(id: string) => object} [removeRecipe] 测试钩子：默认 deleteRecipe。
- *   「删一半失败」在真实文件系统上造不出来（只读属性与 ACL 都挡不住 Node 的 unlink），
- *   调用方要验证失败回执时从这里注入；与 runRecipe 第二参数是同一套约定。
- * @returns {{signature: string, ids: string[], removed: Array<object>, failed: Array<{id: string, message: string}>}}
+ * 别名表以前只增不删：deleteRecipe / archiveIdleBundles 之后映射还在，
+ * 于是 readRecipe(旧 id) 永远 404，而 `_migration.json` 看起来仍然有效（实测积了 10 条悬挂）。
  */
-export function deleteRecipesBySignature(signature, removeRecipe = deleteRecipe) {
-  const wanted = typeof signature === 'string' ? signature.trim() : '';
-  const hits = recipeIdsBySignature(wanted);
+function pruneAliasEntries(targetId) {
+  const map = recipeAliases();
+  const kept = Object.entries(map).filter(([, to]) => String(to) !== String(targetId));
+  if (kept.length === Object.keys(map).length) return [];
+  const dropped = Object.entries(map).filter(([, to]) => String(to) === String(targetId)).map(([from]) => from);
+  try {
+    writeJson(MIGRATION_FILE, {
+      version: 2,
+      at: new Date().toISOString(),
+      note: '旧配方 id → 参数束 id。readRecipe / resolveRecipeRef 按这张表解析旧 id。',
+      map: Object.fromEntries(kept),
+    });
+  } catch {
+    /* 别名表写不动不该让删除失败：文件已经删了 */
+  }
+  return dropped;
+}
+
+/**
+ * 删一份束（不动工作流，也不动已生成的产物）。
+ * @returns {{id: string, kind: string, deleted: boolean, path: string}}
+ */
+export function deleteRecipe(id) {
+  const located = locateBundle(id);
+  if (located === null) throw new ComfyError(`找不到参数束 ${id}`, 404);
+  unlinkSync(located.file);
+  const prunedAliases = pruneAliasEntries(located.id);
+  return { id: located.id, kind: located.kind, deleted: true, path: located.file, prunedAliases };
+}
+
+/** 束文件路径（对外：删除方在动文件前写 tombstone 用）。 */
+export function recipeFilePath(id) {
+  const located = locateBundle(id);
+  if (located === null) throw new ComfyError(`找不到参数束 ${id}`, 404);
+  return located.file;
+}
+
+/**
+ * 某条工作流下的全部束：先按 workflowId 精确找；找不到再按结构签名兜底
+ * （删除方手里的可能是 wf-<签名>，也可能是一张刚算出来的裸签名）。
+ */
+function bundlesMatching(ref) {
+  const text = trimText(ref);
+  if (text === '') return [];
+  const byWorkflow = listRecipes({ workflowId: text }).items;
+  if (byWorkflow.length > 0) return byWorkflow;
+  const bare = text.replace(/^wf-/i, '').toLowerCase();
+  return listRecipes().items.filter((item) => {
+    const sig = trimText(item.workflowSig).toLowerCase();
+    return sig !== '' && (sig === bare || 'wf-' + sig === text.toLowerCase());
+  });
+}
+
+/** 某条工作流下的全部束 id（工作流删除时的连坐清单）。 */
+export function recipeIdsBySignature(workflowId) {
+  return bundlesMatching(workflowId).map((item) => item.id);
+}
+
+/**
+ * 删掉一条工作流名下的全部束。
+ * @param {string} workflowId 库 id / wf-<签名> / 裸签名
+ * @param {(id: string) => object} [removeRecipe] 测试钩子，默认 deleteRecipe
+ */
+export function deleteRecipesBySignature(workflowId, removeRecipe = deleteRecipe) {
+  const wanted = trimText(workflowId);
+  const hits = bundlesMatching(wanted);
   const removed = [];
   const failed = [];
   for (const hit of hits) {
@@ -561,53 +734,73 @@ export function deleteRecipesBySignature(signature, removeRecipe = deleteRecipe)
   return { signature: wanted, ids: hits.map((hit) => hit.id), removed, failed };
 }
 
-/** 配方 id → 配方对象；传对象就原样用（顺手补齐 kind/output）。 */
-function resolveRecipe(input) {
-  if (input && typeof input === 'object') {
-    const kind = normalizeKind(input.kind);
-    if (!input.workflow || typeof input.workflow !== 'object' || Object.keys(input.workflow).length === 0) {
-      throw new ComfyError('配方需要非空 workflow', 400);
-    }
-    return {
-      ...input,
-      id: typeof input.id === 'string' && input.id !== '' ? input.id : `inline-${kind}`,
-      kind,
-      // 内联配方也要 trim：磁盘上的配方经 normalizeBind 修过，内联的不能少这一步。
-      bind: normalizeBind(input.bind && typeof input.bind === 'object' ? input.bind : {}),
-      output: normalizeOutput(input.output, kind),
-    };
+/** 归档未 pin 且超过 N 天没更新的束（不删产物）。 */
+export function archiveIdleBundles(days = 30) {
+  const limitMs = Date.now() - Math.max(1, Number(days) || 30) * 86_400_000;
+  const moved = [];
+  for (const item of listRecipes().items) {
+    if (item.pinned) continue;
+    const at = Date.parse(item.updatedAt || '');
+    if (!Number.isFinite(at) || at > limitMs) continue;
+    const from = recipeFile(item.kind, item.id);
+    const to = join(TRASH_DIR, item.kind, basename(from));
+    mkdirSync(dirname(to), { recursive: true });
+    renameSync(from, to);
+    moved.push({ id: item.id, kind: item.kind, from, to });
   }
-  if (typeof input === 'string' && input.trim() !== '') return readRecipe(input.trim());
-  throw new ComfyError('需要 recipe：配方 id 或配方对象', 400);
+  return moved;
+}
+
+/* ------------------------------------------------------------------ *
+ * 运行
+ * ------------------------------------------------------------------ */
+
+/** 运行时占用的参数名：bind 里不许出现，否则 recipe 对象/超时会被当成节点输入写进工作流。 */
+const RESERVED_PARAMS = new Set(['recipe', 'wait_seconds']);
+
+/**
+ * 缺省判定：undefined / null / 空串 / 空数组 / 空对象 一律等于「这次没给这个参数」。
+ *
+ * 以前只拦 undefined，于是 `seed: ''` 会一路走到 coerceInputValue → `Number('') === 0`
+ * 被静默写成确定种子；`negative_prompt: {}` 直接把对象写进 STRING 输入；`image: []` 六道关全过，
+ * 最后由 ComfyUI 报「指向不存在的节点 undefined」。空值必须在写节点之前就统一掉。
+ */
+function isMissingValue(value) {
+  if (value === undefined || value === null) return true;
+  if (typeof value === 'string') return value.trim() === '';
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === 'object') return Object.keys(value).length === 0;
+  return false;
 }
 
 /**
  * 把参数写进 workflow 对应节点的 inputs。
- * bind 写成 { 参数名: "节点id.输入名" }；参数没传就保留工作流里的默认值。
+ * bind 写成 { 参数名: "节点id.输入名" }，新模型里它来自工作流条目。
  * 节点 id 不存在时直接抛错并点名——静默忽略只会让人对着一个没生效的参数查半天。
  */
 export function applyBind(recipe, params = {}, nodes = undefined) {
   const workflow = JSON.parse(JSON.stringify(recipe.workflow ?? {}));
   const ids = Object.keys(workflow);
-  if (ids.length === 0) throw new ComfyError(`配方 ${recipe.id ?? ''} 的 workflow 为空`, 400);
+  if (ids.length === 0) throw new ComfyError(`参数束 ${recipe.id ?? ''} 的工作流为空`, 400);
   const bind = recipe.bind ?? {};
   const applied = [];
   const skipped = [];
   for (const [param, target] of Object.entries(bind)) {
+    if (RESERVED_PARAMS.has(param)) continue;
     const spec = String(target);
     const dot = spec.indexOf('.');
     const nodeId = dot > 0 ? spec.slice(0, dot) : '';
     const inputName = dot > 0 ? spec.slice(dot + 1) : '';
     if (nodeId === '' || inputName === '') {
-      throw new ComfyError(`配方 ${recipe.id ?? ''} 的 bind「${param} → ${spec}」不是 "节点id.输入名" 形式`, 400);
+      throw new ComfyError(`参数束 ${recipe.id ?? ''} 的 bind「${param} → ${spec}」不是 "节点id.输入名" 形式`, 400);
     }
     if (!Object.hasOwn(workflow, nodeId)) {
       throw new ComfyError(
-        `配方 ${recipe.id ?? ''} 的 bind「${param} → ${spec}」指向不存在的节点 ${nodeId}（工作流里只有 ${ids.join(', ')}）`,
+        `参数束 ${recipe.id ?? ''} 的 bind「${param} → ${spec}」指向不存在的节点 ${nodeId}（工作流里只有 ${ids.join(', ')}）`,
         400,
       );
     }
-    if (!Object.hasOwn(params, param) || params[param] === undefined) {
+    if (!Object.hasOwn(params, param) || isMissingValue(params[param])) {
       skipped.push(param);
       continue;
     }
@@ -615,9 +808,14 @@ export function applyBind(recipe, params = {}, nodes = undefined) {
     node.inputs = { ...(node.inputs ?? {}), [inputName]: params[param] };
     applied.push({ param, nodeId, inputName, value: params[param] });
   }
+  // 反过来也要查一遍：params 里有、bind 里没有的键会被静默丢掉（用户看到束里写着 40，
+  // 实际跑的是节点里的 20）。结构性参数一个都不能丢，交给调用方决定是拒绝还是警告。
+  const unbound = Object.keys(params).filter((key) => !isMissingValue(params[key])
+    && !RESERVED_PARAMS.has(key)
+    && !Object.hasOwn(bind, key));
   // 拿到节点 schema 时顺带校验输入名与类型；没有 schema 就只做结构校验。
   conformBind(workflow, applied, nodes);
-  return { workflow, applied, skipped };
+  return { workflow, applied, skipped, unbound };
 }
 
 /**
@@ -630,21 +828,44 @@ export function conformBind(workflow, applied, nodes) {
   for (const item of applied) {
     const node = workflow[item.nodeId];
     const def = nodes[node?.class_type];
-    if (!def) continue; // 节点类型不存在交给 validateWorkflow 报
+    if (!def) continue;
     const required = def.input?.required ?? {};
     const optional = def.input?.optional ?? {};
     const spec = required[item.inputName] ?? optional[item.inputName];
     if (!spec) {
       const known = [...Object.keys(required), ...Object.keys(optional)];
       throw new ComfyError(
-        `配方 ${workflow[item.nodeId]?.class_type ?? ''} 的 bind「${item.param} → ${item.nodeId}.${item.inputName}」里的输入 ${item.nodeId}.${item.inputName} 不在 schema 中（可用：${known.join(', ')}）`,
+        `参数束的 bind「${item.param} → ${item.nodeId}.${item.inputName}」里的输入 ${item.nodeId}.${item.inputName} 不在 schema 中（可用：${known.join(', ')}）`,
         400,
       );
     }
-    const value = coerceInputValue(spec, item.value, `${item.nodeId}.${item.inputName}`);
+    const value = coerceInputValue(spec, unwrapSingleValue(spec, item.value, `${item.nodeId}.${item.inputName}`), `${item.nodeId}.${item.inputName}`);
     node.inputs = { ...(node.inputs ?? {}), [item.inputName]: value };
     item.value = value;
   }
+}
+
+/**
+ * 单值输入收数组时取首元素。
+ *
+ * ComfyUI 用 `[nodeId, slot]` 这种两元数组表示「连线」。把 `["C:\\a.png"]` 原样写进
+ * LoadImage.image（COMBO，单值）时，ComfyUI 会把它当连线解析 → 报「指向不存在的节点」，
+ * 而 ui 那边 `images` 字段又天然收数组，两条规则一对撞就是死循环。
+ * 这里按 schema 判定：单值输入 + 长度 1 → 取首元素；长度 >1 → 明确报错（多图塞单图是数据错误）。
+ */
+function unwrapSingleValue(spec, value, where) {
+  if (!Array.isArray(value)) return value;
+  const flat = compactTypeSpec(spec);
+  const single = flat.kind === 'combo' || flat.kind === 'string'
+    || flat.kind === 'int' || flat.kind === 'float' || flat.kind === 'boolean';
+  if (!single) return value;
+  if (value.length === 1) return value[0];
+  if (value.length === 0) return value;
+  throw new ComfyError(
+    `bind 目标 ${where} 只接受单个值，收到 ${value.length} 个（${value.slice(0, 3).map(String).join('、')}…）；`
+    + '多图请用多图输入，或把这张参数束拆成单图',
+    400,
+  );
 }
 
 /** 面板/工具常把数字写成字符串：按 schema 的 INT/FLOAT/BOOLEAN 还原，别让 "33" 进 INT 输入。 */
@@ -683,19 +904,19 @@ function resolveTimeoutMs(rawWait, type) {
 }
 
 /**
- * 配方生效的 ui 段：显式写了 ui 就用它，否则按 params/bind 推导。
- * 只读不写——配方文件里的 ui 由 saveRecipeUi 负责落盘。
+ * 配方生效的 ui 段：显式写了就用它，否则按 params/bind 推导。
  */
 function effectiveUi(recipe) {
   return isPlainObject(recipe.ui) ? recipe.ui : deriveUi(recipe);
 }
 
 /**
- * 生效参数 = 配方默认值（params，再补 ui 字段默认值）∪ 调用方参数，调用方优先。
- * 缺省字段因此在必填检查里不会误报：没传的宽度用配方自己的 1024，而不是空值。
+ * 生效参数 = 束的运行时默认值 + 束的结构参数 ∪ 调用方参数（调用方优先）。
+ * 快照顺序与旧模型一致：默认值打底，调用方覆盖。
  */
 function effectiveParams(recipe, ui, params) {
   const merged = {};
+  if (isPlainObject(recipe.defaults)) Object.assign(merged, recipe.defaults);
   if (isPlainObject(recipe.params)) Object.assign(merged, recipe.params);
   const fields = Array.isArray(ui?.fields) ? ui.fields : [];
   for (const field of fields) {
@@ -709,13 +930,6 @@ function effectiveParams(recipe, ui, params) {
   return merged;
 }
 
-/**
- * 前置校验只跑「有约束」的字段：必填、数值范围、选项、数组上限。
- *
- * 自由文本（text / textarea 且非必填）不在这里判类型：只写在 bind 里的手误键
- * （如 stpes: 33）会被 deriveUi 按 typeof 兜成 text，断言它「必须是文本」只会
- * 盖掉真正精确的错误——conformBind 会点名 2.stpes 这个不存在的输入名。
- */
 function constrainedFields(ui) {
   const fields = Array.isArray(ui?.fields) ? ui.fields : [];
   return fields.filter((field) => field.required === true || (field.type !== 'text' && field.type !== 'textarea'));
@@ -729,7 +943,7 @@ function assertParamsMatchUi(recipe, params) {
     effectiveParams(recipe, ui, params),
   );
   if (!verdict.ok) {
-    throw new ComfyError(`配方 ${recipe.id ?? ''} 的参数不合法：${verdict.errors.join('；')}`, 400);
+    throw new ComfyError(`参数束 ${recipe.id ?? ''} 的参数不合法：${verdict.errors.join('；')}`, 400);
   }
 }
 
@@ -761,29 +975,90 @@ function pickFile(files, type) {
   return list.find((file) => mediaKind(file.filename) === type) ?? undefined;
 }
 
+/** 配方对象（内联）也补齐 bind/params：内联调用同样只允许白名单覆盖。 */
+function resolveInline(input) {
+  if (!isPlainObject(input)) throw new ComfyError('需要参数束：id、名称或束对象', 400);
+  const kind = normalizeKind(input.kind);
+  if (!isPlainObject(input.workflow) || Object.keys(input.workflow).length === 0) {
+    throw new ComfyError('内联参数束需要非空 workflow', 400);
+  }
+  return {
+    ...input,
+    id: trimText(input.id) || `inline-${kind}`,
+    kind,
+    params: isPlainObject(input.params) ? canonicalValue(input.params) : {},
+    defaults: isPlainObject(input.defaults) ? canonicalValue(input.defaults) : {},
+    bind: isPlainObject(input.bind) ? input.bind : deriveBind(input.workflow),
+    output: normalizeOutput(input.output, kind, outputTypeOf(input.workflow, kind)),
+  };
+}
+
 /**
- * 跑一份配方。
- * @param {{recipe: string|object, wait_seconds?: number}} input 其余键会按 bind 写进工作流。
+ * 跑一份参数束。
+ * @param {{recipe: string|object, wait_seconds?: number}} input 其余键是运行时白名单覆盖。
  * @returns {Promise<{taskId: string, filePath: string, sha256: string, playbackUrl: string}>}
  */
 export async function runRecipe(input = {}, hooks = {}) {
-  const recipe = resolveRecipe(input.recipe);
+  const raw = input.recipe;
+  const recipe = typeof raw === 'string' ? resolveRecipeRef(raw) : resolveInline(raw);
+  if (recipe.stale === true) {
+    throw new ComfyError(
+      `参数束 ${recipe.id} 的工作流 ${recipe.workflowId} 已不存在或结构与快照不一致；`
+      + '束不存图，请恢复该工作流，或用同结构的工作流重建这条束',
+      400,
+    );
+  }
   const type = recipe.output.type;
+
+  // 运行时只放行「这一次画什么」的覆盖；结构参数要改就新建束（否则跑的东西没有对应的束）。
+  const overrides = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (key === 'recipe' || key === 'wait_seconds') continue;
+    if (value === undefined) continue;
+    overrides[key] = value;
+  }
+  const split = splitOverrides(overrides);
+  // 宽容一层：把「值本来就等于束里固化的值」的结构性参数当成重复提交（前端把整张表单
+  // 原样回传就会这样），不报错也不覆盖；只有真改值的结构性参数才拒绝。
+  const rejected = split.rejected.filter((key) => {
+    const stored = recipe.params !== null && typeof recipe.params === 'object' ? recipe.params[key] : undefined;
+    if (stored === undefined) return true;
+    return stableText(canonicalValue(stored)) !== stableText(canonicalValue(overrides[key]));
+  });
+  if (rejected.length > 0) {
+    throw new ComfyError(
+      `参数 ${rejected.join('、')} 属于结构性参数，不能单次覆盖（那样跑出来的东西就没有对应的参数束了）。`
+      + '要固化就新建一条束；能临时覆盖的：prompt / negative / seed / 参考图 / wait_seconds / duration_seconds。',
+      400,
+    );
+  }
+  const params = { ...(recipe.defaults ?? {}), ...(recipe.params ?? {}), ...split.overrides };
+
   // 超时先算：wait_seconds 不合法要在建连与入队之前就炸。
   const timeoutMs = resolveTimeoutMs(input.wait_seconds, type);
   // 先应用 bind：指错节点要在联网之前就炸，测试也不必等端口探测。
-  const bound = applyBind(recipe, input);
-  // 纯参数校验也放在建连之前（H3：时长上限、参考图必填）：
-  // 端口没起来时，越界参数应该报越界，而不是先撞一个连不上的 503。
-  if (typeof hooks.validate === 'function') {
-    await hooks.validate({ recipe, params: input });
+  const bound = applyBind(recipe, params);
+  // 结构性参数在 bind 里找不到落点 = 这条束跑出来的不是它写的样子，宁可报错也不静默跑默认值。
+  const looseKeys = bound.unbound.filter((key) => !isVolatileOverride(key, params[key]));
+  // volatile（prompt/seed/参考图）没落点不致命，但必须说出来：以前完全静默，
+  // 用户以为换了提示词/换了参考图，实际节点里还是烘死的旧值。
+  const looseVolatile = bound.unbound.filter((key) => isVolatileOverride(key, params[key]));
+  const volatileWarnings = looseVolatile.map(
+    (key) => `参数 ${key} 在这条工作流的 bind 里没有落点，本次运行不会生效（节点保留原值）`,
+  );
+  if (looseKeys.length > 0) {
+    const available = Object.keys(recipe.bind ?? {}).slice(0, 12).join('、');
+    throw new ComfyError(
+      `参数束 ${recipe.id} 的参数 ${looseKeys.join('、')} 在 bind 里没有落点，跑起来只会用节点默认值。`
+      + `可用参数名（前 12 个）：${available || '（空）'}`,
+      400,
+    );
   }
-  // 表单层前置校验：与创作台同一套 ui 规则，越界 / 必填在联网之前就以中文原因失败。
-  // 放在 hooks.validate 之后：H3 / Qwen 的专属校验消息更具体（帧栅格、参考图必填），
-  // 两者都在建连之前，谁先报都满足「零 HTTP 调用」。
-  assertParamsMatchUi(recipe, input);
+  if (typeof hooks.validate === 'function') {
+    await hooks.validate({ recipe, params });
+  }
+  assertParamsMatchUi(recipe, params);
 
-  // hooks 只给测试用：注入 fake client / fake waitForPrompt，整条链路仍跑真实代码。
   let client = hooks.client;
   if (!client) {
     const { base, config } = await discoverBase(false);
@@ -795,93 +1070,81 @@ export async function runRecipe(input = {}, hooks = {}) {
   try {
     nodes = compactObjectInfo(await client.objectInfo());
   } catch {
-    nodes = undefined; // 拿不到节点库就跳过类型校验，交给 ComfyUI 自己拒
+    nodes = undefined;
   }
-  // schema 到位后补一次输入名校验与类型转换：节点对、输入名打错不能静默写进一个没用的键。
   conformBind(bound.workflow, bound.applied, nodes);
-  // 配方级前处理（H3：秒转帧、参考图上传接线）：放在 conformBind 之后，
-  // 否则它改过的 length 会被 conformBind 按 bind 里的原始秒数覆盖回去。
+  const ingested = await ingestMediaParams({ recipe, workflow: bound.workflow, params, client, nodes });
   if (typeof hooks.prepare === 'function') {
-    await hooks.prepare({ recipe, workflow: bound.workflow, params: input, client });
+    await hooks.prepare({ recipe, workflow: bound.workflow, params, client });
   }
 
   const prepared = stripEditorFields(normalizeWorkflow(bound.workflow, nodes));
   const report = validateWorkflow(prepared, nodes);
   if (report.errors.length > 0) {
-    throw new ComfyError(`配方 ${recipe.id} 的工作流校验失败：${report.errors.slice(0, 6).join('；')}`, 400);
+    throw new ComfyError(`参数束 ${recipe.id} 的工作流校验失败：${report.errors.slice(0, 6).join('；')}`, 400);
   }
 
-  // 配方提交同样走唯一入口：记录与 planned 占位在入队之前就落盘（以前是提交完只写一条 job）。
-  // 产物落盘仍由本函数负责（v1 命名），见设计文档 §12.4 的已知偏差。
   const submitted = await submitTracked({
     workflow: prepared,
     origin: hooks.origin === 'ui' ? 'ui' : 'tool',
     source: 'recipe',
     recipe: recipe.id,
-    params: input !== null && typeof input === 'object' ? input : {},
+    params,
+    workflowSig: workflowSignature(prepared),
     waitSeconds: 0,
   }, {
     client,
-    // 必须透传：waitSeconds=0 时 submitTracked 会在后台用同一个 wait 收产物，
-    // 漏传就会在测试/自检里退回真实 HTTP 轮询（对 mock client 空转到 6 小时上限，进程不退）。
     waitForPrompt: wait,
     stateDir: typeof hooks.stateDir === 'string' && hooks.stateDir !== '' ? hooks.stateDir : STATE_DIR,
     onBeforeSubmit: (run) => rememberJob({
       promptId: run.promptId,
       at: run.at,
-      workflowName: `recipe:${recipe.name ?? recipe.id}`,
+      workflowName: `bundle:${recipe.name ?? recipe.id}`,
       nodeCount: Object.keys(prepared).length,
     }),
   });
   const taskId = submitted.promptId.replace(/[^A-Za-z0-9_-]/g, '');
+  // 入队即算一次活动：归档判据看 updatedAt，不刷新的话「30 天没跑过」会误伤刚跑过的束。
+  touchRecipe(recipe.id);
 
-  // 长队列的守门人：这条配方排在别人后面时，等下去只是把调用方挂住。
-  // H3 一条 8 分钟，排在第五位就是 40 分钟后才轮到 —— 立刻交回 taskId 与队位，
-  // 由调用方决定是继续等、先干别的，还是用 comfy_monitor 追。
   const spot = await queuePosition(client, taskId);
-  // 「我还没开始跑」有两种情形：前面还有 pending（ahead>0），或队列里别人正占着 GPU（running>0、排在第 0 位）。
-  // 两者都该立刻交回队位；只有「队列空 + 我在队首」要照常等——那时候等的是自己马上开跑。
   if (spot.state === 'pending' && (spot.ahead > 0 || spot.running > 0)) {
     return {
       taskId,
       pending: true,
-      // 早退原因交给调用方：ahead=0 但 running>0 时「前面没有 pending」不等于「没在等别人」，
-      // 消费端拿它区分「排队早退」「GPU 忙」「真超时」，别把毫秒级返回说成等了 600 秒。
       earlyReturn: spot.ahead > 0 ? 'ahead' : 'busy',
       queuedAhead: spot.ahead,
       queuePosition: spot.ahead + 1,
       timeoutMs,
       submittedAt: new Date().toISOString(),
+      ingested: ingested.uploaded,
+      bundle: { id: recipe.id, name: recipe.name },
     };
   }
 
-  // 收集者唯一化（复审 C1）：submitTracked 的后台链已经负责等完 + 落盘 + 写侧车。
-  // 这里只等它，绝不再自己 wait/view/write —— 两处都收会把同一产物下载两次，
-  // 图库里还会出现一条无侧车的 v1 幽灵（没参数、不能复现）。
   const donePromise = submitted !== null && typeof submitted === 'object' ? submitted.done : undefined;
   if (donePromise === undefined) {
-    throw new ComfyError(`配方 ${recipe.id} 的提交没有交回收集链（submitTracked 未返回 done）`, 500);
+    throw new ComfyError(`参数束 ${recipe.id} 的提交没有交回收集链（submitTracked 未返回 done）`, 500);
   }
   const result = await raceWithTimeout(donePromise, timeoutMs);
   if (result === null || result.status === 'timeout') {
-    // 超时不等于失败：任务已经入队，promptId 是调用方唯一能继续追踪的凭据。
-    // 默认（hooks.returnPending !== true）保留旧的 504 语义给路由/测试；
-    // 工具与 recipe/run 传 returnPending=true，改成返回结构化 pending 结果，
-    // 调用方永远能从返回值拿 prompt_id，不必靠正则去解析错误消息。
     if (hooks.returnPending === true) {
-      return { taskId, pending: true, timeoutMs, submittedAt: new Date().toISOString() };
+      return {
+        taskId, pending: true, timeoutMs, submittedAt: new Date().toISOString(),
+        ingested: ingested.uploaded, bundle: { id: recipe.id, name: recipe.name },
+      };
     }
-    throw new ComfyError(`配方 ${recipe.id} 超时未完成，任务 ${taskId} 仍在 ComfyUI 队列里；可用 comfy_monitor 带 prompt_id 继续查`, 504);
+    throw new ComfyError(`参数束 ${recipe.id} 超时未完成，任务 ${taskId} 仍在 ComfyUI 队列里；可用 comfy_monitor 带 prompt_id 继续查`, 504);
   }
   if (result.status === 'error') {
-    throw new ComfyError(`配方 ${recipe.id} 执行失败：${result.error ?? 'ComfyUI 未给出原因'}`, 500);
+    throw new ComfyError(`参数束 ${recipe.id} 执行失败：${result.error ?? 'ComfyUI 未给出原因'}`, 500);
   }
   const slots = Array.isArray(result.outputs) ? result.outputs : [];
   const picked = slots.find((item) => item.kind === type && typeof item.file === 'string' && item.file !== '')
     ?? slots.find((item) => typeof item.file === 'string' && item.file !== '');
   if (picked === undefined) {
     const seen = slots.map((item) => item.kind).join(', ') || '（没有产物）';
-    throw new ComfyError(`配方 ${recipe.id} 没有产出 ${type}，ComfyUI 输出的是：${seen}`, 500);
+    throw new ComfyError(`参数束 ${recipe.id} 没有产出 ${type}，ComfyUI 输出的是：${seen}`, 500);
   }
   const bytes = readFileSync(picked.file);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -891,7 +1154,95 @@ export async function runRecipe(input = {}, hooks = {}) {
     sha256,
     playbackUrl: `/api/comfy-studio/output?id=${encodeURIComponent(picked.id)}`,
     timeoutMs,
-    warnings: report.warnings.slice(),
+    warnings: [...report.warnings, ...volatileWarnings],
+    ingested: ingested.uploaded,
+    bundle: { id: recipe.id, name: recipe.name },
   };
 }
 
+/* ------------------------------------------------------------------ *
+ * 展示辅助（前端分组 / 名字兜底）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 给「只存在于束里的图」起一个可读名字（旧模型的兜底，改束模型后仍留给前端分组用）。
+ */
+export function baseWorkflowName(recipes, nodeCount) {
+  const list = Array.isArray(recipes) ? recipes : [];
+  const labels = list.map((item) => (item && typeof item.label === 'string' ? item.label : '').trim())
+    .filter((text) => text !== '');
+  const count = list.length;
+  const nodes = Number(nodeCount) || 0;
+  if (labels.length === 0) {
+    const named = list.map((item) => (item && typeof item.name === 'string' ? item.name.trim() : ''))
+      .filter((text) => text !== '');
+    if (named.length > 0) return named[0] + (count > 1 ? ' 等 ' + count + ' 条参数束' : '');
+    return '参数束 · ' + nodes + ' 节点';
+  }
+  const sorted = labels.slice().sort((a, b) => a.localeCompare(b, 'zh'));
+  if (labels.length === 1) return sorted[0];
+  let prefix = sorted[0];
+  for (const label of sorted) {
+    while (prefix !== '' && !label.startsWith(prefix)) prefix = prefix.slice(0, -1);
+    if (prefix === '') break;
+  }
+  const cut = Math.max(prefix.lastIndexOf(' '), prefix.lastIndexOf('·'), prefix.lastIndexOf('-'), prefix.lastIndexOf('_'));
+  const head = (cut >= 3 ? prefix.slice(0, cut) : prefix).trim();
+  if (head.length >= 6) return head + ' · ' + count + ' 条参数束';
+  const first = sorted[0];
+  const short = first.length > 24 ? first.slice(0, 24) + '…' : first;
+  return short + ' 等 ' + count + ' 条参数束';
+}
+
+/**
+ * 按工作流分组：工作流是本体，参数束是它下面的参数组合。
+ * 分组键优先 workflowId（唯一），历史数据没有 workflowId 时退回结构签名。
+ */
+export function groupRecipes(items) {
+  const list = Array.isArray(items) ? items : [];
+  const map = new Map();
+  for (const item of list) {
+    const key = trimText(item.workflowId)
+      || (typeof item.workflowSig === 'string' && item.workflowSig !== '' ? 'wf-' + item.workflowSig : 'unknown');
+    if (!map.has(key)) {
+      map.set(key, {
+        id: key,
+        workflowId: key,
+        signature: typeof item.workflowSig === 'string' ? item.workflowSig : '',
+        nodeCount: Number(item.nodeCount) || 0,
+        classes: Array.isArray(item.classes) ? item.classes : [],
+        kinds: [],
+        recipes: [],
+      });
+    }
+    const group = map.get(key);
+    group.recipes.push({
+      id: item.id, kind: item.kind, name: item.name, label: item.label,
+      pinned: item.pinned === true, stale: item.stale === true,
+      render: item.render, outputs: item.outputs,
+    });
+    for (const kind of (Array.isArray(item.outputs) ? item.outputs : [item.kind])) {
+      if (typeof kind === 'string' && kind !== '' && !group.kinds.includes(kind)) group.kinds.push(kind);
+    }
+  }
+  return [...map.values()].sort((left, right) => right.recipes.length - left.recipes.length
+    || left.nodeCount - right.nodeCount);
+}
+
+/**
+ * 从节点图推断产物类型：图里的输出节点才是真相，目录名只说明它存在哪。
+ * 一张图可能同时挂两条输出链（例如既存静帧又存视频），所以返回数组。
+ */
+export function detectOutputs(workflow) {
+  const graph = workflow !== null && typeof workflow === 'object' && !Array.isArray(workflow) ? workflow : {};
+  const found = new Set();
+  for (const node of Object.values(graph)) {
+    if (node === null || typeof node !== 'object') continue;
+    const cls = typeof node.class_type === 'string' ? node.class_type.toLowerCase() : '';
+    if (cls === '') continue;
+    if (cls.includes('saveimage') || cls.includes('saveanimated') || cls.includes('savewebp')) found.add('image');
+    else if (cls.includes('savevideo') || cls.includes('createvideo')) found.add('video');
+    else if (cls.includes('saveaudio')) found.add('audio');
+  }
+  return [...found];
+}

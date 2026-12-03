@@ -10,7 +10,7 @@
  */
 import { DEF_W } from '../../shared/constants.ts';
 import { isWidget } from '../../shared/format.ts';
-import { isLinkRef } from '../json-tree/model.ts';
+import { cloneJson, isLinkRef } from '../json-tree/model.ts';
 
 /** __ui 在旧代码里是「有就有、值随便」的松散对象，保留这个松散度。 */
 export interface UILike {
@@ -139,6 +139,30 @@ export function stripWorkflowParams(workflow: unknown): Record<string, any> {
       if (isLinkRef(value)) inputs[key] = value;
     }
     out[id] = {...node, inputs};
+  }
+  return out;
+}
+
+/**
+ * 库条目存什么：默认整张图带参数落库 —— 深拷贝一份、补齐 inputs 对象、__ui 原样保留。
+ *
+ * 为什么默认不再剥参数：剥成空壳的条目在 comfy_run(library_id) 上根本跑不起来
+ * （连 width / height / 模型名都没有），而配方本来就绑在同一张图上 —— 条目带参数，
+ * 配方只是在它之上预置值的下一级视图，不是唯一的参数容器。
+ *
+ * 形状归一与 stripWorkflowParams 严格一致（缺 inputs 补 {}、非对象节点跳过、非对象输入退化成空图）：
+ * 同一张图走两条分支必须同形，否则按签名比对的下游会对不上。
+ */
+export function workflowForLibrary(workflow: unknown, options?: {stripParams?: boolean}): Record<string, any> {
+  if (options && options.stripParams) return stripWorkflowParams(workflow);
+  const out: Record<string, any> = {};
+  if (workflow === null || typeof workflow !== 'object' || Array.isArray(workflow)) return out;
+  for (const [id, node] of Object.entries(workflow as Record<string, any>)) {
+    if (node === null || typeof node !== 'object') continue;
+    // 深拷贝：条目的参数不能还引用画布状态，否则画布上一改，已存条目跟着变。
+    const copy: Record<string, any> = cloneJson(node);
+    copy.inputs = cloneJson(node.inputs !== null && typeof node.inputs === 'object' ? node.inputs : {});
+    out[id] = copy;
   }
   return out;
 }

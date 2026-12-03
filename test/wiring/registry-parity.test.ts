@@ -1,7 +1,7 @@
 /**
  * M3 收尾的接线护栏：工具 schema 单源之后，两条路径必须仍然等价。
  *
- * 背景：16 个工具的 schema 现在住在 src/server/tools/registry.ts（构建进 dist/server.js），
+ * 背景：17 个工具的 schema 现在住在 src/server/tools/registry.ts（构建进 dist/server.js），
  * index.js 用动态 import 取它、把 legacyRunMap() 当 runtime 传进去。只要有人改了
  * registry 的某个 description、或改了 index.js 的 tool() 包装（parameters / output schema /
  * 取消与 lossless 出口），这里就会红——这正是「Agent 每天调用的面」的回归网。
@@ -27,7 +27,7 @@ const skip = dist === undefined || typeof dist.createToolSet !== 'function'
   ? 'dist/server.js 还没构建（node build.mjs）：跳过 schema 单源对照'
   : false;
 
-test('registry 的 16 条 schema 与 index.js 内联定义逐字等价', { skip }, () => {
+test('registry 的 17 条 schema 与 index.js 内联定义逐字等价', { skip }, () => {
   const inline = legacy.toolSet();
   const runs = Object.fromEntries(legacy.legacyRunMap());
   const registry = dist.createToolSet({ runtime: runs });
@@ -69,9 +69,9 @@ test('registry 调用的是注入的 runtime 本身（而不是复制一份实�
   assert.ok(isDeepStrictEqual(seen, { prompt_id: 'p1', action: 'cancel' }), '入参必须原样传下去');
 });
 
-test('index.js 的 legacyRunMap 覆盖全部 16 个工具', { skip }, () => {
+test('index.js 的 legacyRunMap 覆盖全部 17 个工具', { skip }, () => {
   const map = legacy.legacyRunMap();
-  assert.equal(map.size, 16);
+  assert.equal(map.size, 18);
   for (const definition of legacy.toolSet()) {
     assert.equal(typeof map.get(definition.name), 'function', definition.name + ' 缺少裸 run');
   }

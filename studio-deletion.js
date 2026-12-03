@@ -7,8 +7,9 @@
  * 磁盘布局见 recipes.js：配方按 workflowSig（结构签名）归属到工作流，删本体就该连配方一起删，
  * 否则配方变成没有归属的孤儿——还能运行，但树里再也挂不回去。
  */
-import { ComfyError, deleteLibrary, listLibrary, readLibrary } from './comfy.js';
-import { deleteRecipe, deleteRecipesBySignature, recipeIdsBySignature, workflowSignature } from './recipes.js';
+import { ComfyError, STATE_DIR, deleteLibrary, libraryFileOf, listLibrary, readLibrary } from './comfy.js';
+import { clearTombstone, writeTombstone } from './deletion.js';
+import { deleteRecipe, deleteRecipesBySignature, recipeFilePath, recipeIdsBySignature, workflowSignature } from './recipes.js';
 
 /**
  * 删工作流：库条目连库文件一起删，挂在它下面的配方（= 它的下一级）默认跟着删。
@@ -79,7 +80,17 @@ export function deleteWorkflowWithRecipes(id, options = {}) {
   }
 
   if (fromLibrary) {
+    // 配方已经删完了，只剩最后一步删库文件。先把清单落盘：崩在这一步的话，
+    // 下次启动的重放会把它删掉，而不是留下一个「配方没了、本体还在」的孤儿。
+    const tombstone = writeTombstone(STATE_DIR, {
+      kind: 'workflow',
+      id: wanted,
+      promptId: wanted,
+      files: [libraryFileOf(wanted)],
+      slots: [],
+    });
     deleteLibrary(wanted);
+    if (tombstone !== '') clearTombstone(STATE_DIR, wanted);
   } else if (recipes.ids.length === 0) {
     // keep + recipe-base 走到这里说明签名下一份配方都没有：既没有本体也没有配方，确实没东西可删。
     throw new ComfyError(`找不到工作流 ${wanted}：库里没有这个 id，签名 ${signature} 下也没有配方`, 404);
@@ -137,6 +148,19 @@ function siblingLibraryEntries(signature, excludeId) {
 
 /** 删单份配方；不存在的 id 一律 404（配方层 deleteRecipe 的口径）。 */
 export function deleteOneRecipe(id) {
+  // 与工作流删除同一套两阶段：先落清单再 unlink，成功后清清单。
+  // 配方是单文件，清单的意义在于「最后一次删除崩在中途」时由启动重放收尾；
+  // 路径只有配方层知道，所以先问 recipeFilePath，再让 deleteRecipe 走它自己的 404 口径。
+  const hit = recipeFilePath(id);
+  if (hit === null) return { ...deleteRecipe(id), message: '' };
+  const tombstone = writeTombstone(STATE_DIR, {
+    kind: 'recipe',
+    id: hit.id,
+    promptId: hit.id,
+    files: [hit.file],
+    slots: [],
+  });
   const removed = deleteRecipe(id);
+  if (tombstone !== '') clearTombstone(STATE_DIR, hit.id);
   return { ...removed, message: `已删除配方 ${removed.id}（${removed.kind}）` };
 }

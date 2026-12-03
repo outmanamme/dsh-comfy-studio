@@ -6,6 +6,61 @@ import {
   EDIT_DIMENSION_STEP, EDIT_MAX_DIMENSION, EDIT_MIN_DIMENSION, EDIT_SCHEDULER, MAX_SEED,
 } from '../../shared/constants.ts';
 import { api, panelTicket } from '../../shared/api.ts';
+import type { RecipeBind, RecipeUi } from '../../shared/api.ts';
+
+/* ------------------------------------------------------------------ */
+/* 参数束的数据形状（DTO）                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * GET recipes 的一条 = 参数束（旧名「配方」）。
+ *
+ * 与旧形状的三处关键差别，都是重构的判据：
+ *   1) 束**不再携带 workflow**：图属于工作流，束只是这张图的一组参数值；
+ *   2) `bind` 是工作流级映射（参数名 → "节点id.输入名"），列表项就带上它，
+ *      前端派生表单不必再 POST recipe 取全量；
+ *   3) `pinned` 决定 30 天不跑会不会被归档到 _trash，界面必须显示出来
+ *      （否则束会「自己消失」，用户找不到原因）。
+ * `stale` = 束引用的工作流已不存在（或签名对不上）：能看不能跑，要显式告诉用户。
+ */
+export interface RecipeListItem {
+  id: string;
+  kind: string;
+  name: string;
+  label?: string;
+  /** 撞键时用户给过的新名字：模糊查要能命中。后端为空时**省略该键**，所以是可选的。 */
+  aliases?: string[];
+  /** bind 指向的节点在当前工作流里不存在时由后端标出（工具侧），HTTP 列表可能没有。 */
+  bindMissing?: Array<{ param?: string; target?: string }>;
+  workflowId: string;
+  workflowSig: string;
+  params: Record<string, any>;
+  bind: RecipeBind;
+  output: { type?: string } | null;
+  pinned: boolean;
+  stale: boolean;
+  updatedAt: string;
+}
+
+/**
+ * POST recipe/save 的 payload。
+ *
+ * 传 `workflowId` 表示「挂到这张已有工作流上」；传 `workflow` 表示「先把图存成工作流
+ * （同 id 不允许改拓扑，改结构必须新建），再挂参数」；两个都不传由服务端按签名复用或新建。
+ * `bind` 只在调用方明确知道映射时才带 —— 不带就走服务端推导。
+ */
+export interface RecipeSavePayload {
+  kind: string;
+  name: string;
+  params: Record<string, any>;
+  workflowId?: string;
+  workflow?: Record<string, any>;
+  bind?: RecipeBind;
+  output?: { type?: string } | null;
+  pinned?: boolean;
+  ui?: RecipeUi | null;
+  label?: string;
+}
 
 /** 配方目录 kind → 中文标签（产物标签与筛选共用）。 */
 export const RECIPE_KIND_LABEL: Record<string, string> = { image: '图像', video: '视频', audio: '音频' };
@@ -102,6 +157,25 @@ export function loraRowsFromParams(raw: any) {
     rows.push({ name, scale: Number.isFinite(scale) ? Math.round(Math.min(1, Math.max(0, scale)) * 100) / 100 : 0.8 });
   }
   return rows;
+}
+
+/**
+ * 某个 images 字段自己的值 → 列表。
+ *
+ * 为什么必须有这一层：旧实现只读 `source_sha` / `source_shas`（Qwen 系配方上传后的 sha 约定），
+ * 完全不看字段自己的 key。于是 `ref_image: "cnface\\ID-01_full_front.png"` 这种「ComfyUI input 里的
+ * 文件名 / 本地路径」在表单里恒为空 —— 用户看到的就是「参数填了、界面是空的」。
+ *
+ * 这里也不再拿 REFERENCE_SHA 正则过滤：那条正则只认 64 位 sha 文件名，会把本地文件名与
+ * 子目录名（cnface\\xxx.png）全丢掉。sha 的规范化留给提交路径（appendReference）。
+ */
+export function pickReferenceValues(value: any) {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    return text === '' ? [] : [text];
+  }
+  if (Array.isArray(value)) return value.map((item: any) => String(item ?? '').trim()).filter((item: string) => item !== '');
+  return [];
 }
 
 /** 侧车里的 params → 参考图 sha 列表。单张（source_sha）与多张（source_shas）都认。 */

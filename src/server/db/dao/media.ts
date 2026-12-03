@@ -13,7 +13,7 @@ import type { DatabaseSync } from 'node:sqlite';
 const LIST_COLUMN_NAMES = [
   'id', 'prompt_id', 'node_id', 'slot_index', 'slot_mid', 'kind', 'source', 'abs_path', 'rel_dir',
   'filename', 'ext', 'bytes', 'sha256', 'state', 'origin', 'created_ms', 'mtime_ms', 'width', 'height',
-  'duration_ms', 'thumb_path', 'thumb_state', 'deleted_ms',
+  'duration_ms', 'thumb_path', 'thumb_state',
 ];
 const LIST_COLUMNS = LIST_COLUMN_NAMES.join(', ');
 /** 同一份白名单带表前缀：JOIN / 子查询里 media_fts 也有 id 列，裸列名会撞成 ambiguous。 */
@@ -42,7 +42,6 @@ export interface MediaListItem {
   durationMs: number | null;
   thumbPath: string | null;
   thumbState: number;
-  deletedAt: string;
 }
 
 export interface MediaFull extends MediaListItem {
@@ -117,7 +116,6 @@ function rowToItem(row: Record<string, unknown>): MediaListItem {
     durationMs: numOrNull(row.duration_ms),
     thumbPath: (row.thumb_path as string | null) ?? null,
     thumbState: Number(row.thumb_state ?? 0),
-    deletedAt: toIso(row.deleted_ms as number),
   };
 }
 

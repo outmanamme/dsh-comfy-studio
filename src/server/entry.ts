@@ -159,15 +159,13 @@ export function createKoaFetchHandlers(options: KoaEntryOptions = {}): KoaFetchR
     // 其余 path 的缓冲语义（含 header 解析、错误兜底）完全不动。
     const streaming = streamingPaths.has(group.suffix) || streamingPaths.has(group.path);
     const koaFetch = streaming ? toStreamingFetchHandler(app) : toFetchHandler(app);
-    const allowed = new Set(group.methods);
 
     return {
       path: group.path,
       methods: group.methods.slice(),
       fetch: async (request: Request): Promise<Response> => {
-        const method = String(request.method ?? 'GET').toUpperCase();
-        // 方法不符在进 Koa 之前就回答：文案与判定顺序（405 优先于 401）都跟旧实现一致。
-        if (!allowed.has(method)) return jsonResponse(405, { error: formatAllowedMethods(group.methods) });
+        // 不在进 Koa 之前预判方法：405 必须排在鉴权之后，否则无票调用方能枚举方法表。
+        // 方法判定与文案都在 createApp 的 dispatch 里，两种 transport 仍逐字同形。
         return koaFetch(request);
       },
     };

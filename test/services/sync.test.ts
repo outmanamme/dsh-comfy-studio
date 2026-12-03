@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { openDb, type DbHandle } from '../../src/server/db/open.ts';
 import { migrateFromJson } from '../../src/server/db/migrate.ts';
 import { listRuns } from '../../src/server/db/dao/runs.ts';
-import { createRunSync } from '../../src/server/services/run-sync.ts';
+import { createRunSync, shouldIncludeByKey, watermarkKey } from '../../src/server/services/run-sync.ts';
 
 const SCHEMA = join(import.meta.dirname, '../../src/server/db/schema.sql');
 
@@ -105,6 +105,23 @@ test('sync updates an existing run instead of duplicating it', () => {
   } finally {
     cleanup(root);
   }
+});
+
+test('watermarkKey 跨平台：POSIX 与 Windows 完整路径都归一到文件名', () => {
+  assert.equal(watermarkKey('/tmp/cfs/runs/p-1.json'), 'p-1.json');
+  assert.equal(watermarkKey('C:\\tmp\\cfs\\runs\\p-1.json'), 'p-1.json');
+  assert.equal(watermarkKey('p-1.json'), 'p-1.json');
+});
+
+test('shouldInclude 三态：等水位时按 basename 判等（POSIX 路径也一样）', () => {
+  const at = new Set(['p-1.json']);
+  // 等水位 + 已在集合里 → 不是新的。旧实现（手写 lastIndexOf('\\')）在 POSIX 路径上
+  // 返回 -1、slice(0) 得到整串，这里会返回 true，于是同毫秒文件每轮重复 UPSERT。
+  assert.equal(shouldIncludeByKey(1000, at, '/tmp/cfs/runs/p-1.json', 1000), false);
+  assert.equal(shouldIncludeByKey(1000, at, 'C:\\cfs\\runs\\p-1.json', 1000), false);
+  assert.equal(shouldIncludeByKey(1000, at, '/tmp/cfs/runs/p-2.json', 1000), true, '同毫秒的另一个文件是新的');
+  assert.equal(shouldIncludeByKey(1000, at, '/tmp/cfs/runs/p-1.json', 1001), true);
+  assert.equal(shouldIncludeByKey(1000, at, '/tmp/cfs/runs/p-1.json', 999), false);
 });
 
 test('start/stop does not leave an interval behind', () => {

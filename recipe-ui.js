@@ -23,6 +23,20 @@ import { checkJsonValue, jsonKind, parseJsonText } from './json-tree.js';
  */
 export const FIELD_TYPES = ['textarea', 'text', 'int', 'float', 'bool', 'select', 'seed', 'loras', 'images', 'json'];
 
+/**
+ * 类型别名 → 内建类型。
+ * `number` 单独存在过一段「被拒」的历史：它既不是 int 也不是 float，写它的人只是想要个数字框。
+ * 这里统一映射，避免「我必须先知道白名单」这种无谓的来回。
+ */
+const TYPE_ALIASES = new Map([
+  ['number', 'float'],
+  ['numeric', 'float'],
+  ['integer', 'int'],
+  ['boolean', 'bool'],
+  ['string', 'text'],
+  ['str', 'text'],
+]);
+
 /** 已知参数的中文标签；不认识的键直接用键名当标签。 */
 const LABELS = {
   prompt: '画面描述',
@@ -92,7 +106,7 @@ function numericSpec(provider, key) {
 const H3_FPS = 24;
 const H3_GRID_BASE = 5;
 const H3_GRID_STEP = 17;
-const H3_MAX_SECONDS = 15;
+const H3_MAX_SECONDS = 17;
 /** 时长默认值：反解不出来时按 5 秒（124 帧）起步。 */
 const DEFAULT_DURATION_SECONDS = 5;
 
@@ -288,7 +302,10 @@ function deriveField(key, params, bind, recipe, objectInfo, provider) {
     ?? jsonTextSpecFor(recipe, target)
     ?? fallbackSpec(raw, boundValue(recipe, target));
 
-  const field = { key, label: LABELS[key] ?? key, type: spec.type };
+  // 参数名带节点前缀（1.vae_name，同名输入跨节点时才有）时，标签用裸输入名：
+  // 表单里显示 1.vae_name 对用户没有意义，而 key 必须保留全名（那是写进节点的凭据）。
+  const leaf = key.includes('.') ? key.slice(key.lastIndexOf('.') + 1) : key;
+  const field = { key, label: LABELS[key] ?? LABELS[leaf] ?? leaf, type: spec.type };
   if (spec.rows !== undefined) field.rows = spec.rows;
   if (spec.required === true) field.required = true;
   if (spec.min !== undefined) field.min = spec.min;
@@ -338,9 +355,13 @@ function normalizeField(raw, index, seen) {
   if (seen.has(key)) throw new ComfyError(`ui.fields 里 key「${key}」重复`, 400);
   seen.add(key);
 
-  const type = String(raw.type ?? '').trim();
+  // 类型别名：人和模型更常写 number / boolean / string，归一成内建类型再校验。
+  // 之前直接拒（「type「number」不合法，可选：…」），写字段的人得先背一遍白名单才有意义。
+  const requestedType = String(raw.type ?? '').trim();
+  const type = TYPE_ALIASES.get(requestedType.toLowerCase()) ?? requestedType;
   if (!FIELD_TYPES.includes(type)) {
-    throw new ComfyError(`字段「${key}」的 type「${String(raw.type)}」不合法，可选：${FIELD_TYPES.join(' / ')}`, 400);
+    const aliasHint = TYPE_ALIASES.size > 0 ? `；也接受别名 ${[...TYPE_ALIASES.keys()].join(' / ')}` : '';
+    throw new ComfyError(`字段「${key}」的 type「${String(raw.type)}」不合法，可选：${FIELD_TYPES.join(' / ')}${aliasHint}`, 400);
   }
 
   const label = typeof raw.label === 'string' && raw.label.trim() !== '' ? raw.label.trim() : LABELS[key] ?? key;
@@ -507,10 +528,23 @@ export function validateAgainstUi(ui, params) {
           errors.push(`「${field.label}」只能是 ${field.options.join(' / ')}，收到 ${describe(value)}`);
         }
         break;
-      case 'loras':
-      case 'images': {
+      case 'loras': {
         if (!Array.isArray(value)) {
           errors.push(`「${field.label}」必须是一个数组，收到 ${describe(value)}`);
+          break;
+        }
+        if (field.max !== undefined && value.length > field.max) {
+          errors.push(`「${field.label}」最多 ${field.max} 个，收到 ${value.length} 个`);
+        }
+        break;
+      }
+      case 'images': {
+        // images 允许单张：同一类控件既被用在多图输入（ref_images.*），也被用在单图输入
+        // （LoadImage.image）。之前硬要求数组，于是「传路径 → 必须数组」「传数组 → 写进单值输入
+        // 被当成连线」变成死循环。单图写入的归一化在 conformBind 里做（数组长度 1 拆成字符串）。
+        if (typeof value === 'string') break;
+        if (!Array.isArray(value)) {
+          errors.push(`「${field.label}」必须是图片路径或路径数组，收到 ${describe(value)}`);
           break;
         }
         if (field.max !== undefined && value.length > field.max) {

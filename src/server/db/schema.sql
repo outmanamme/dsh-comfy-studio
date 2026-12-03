@@ -1,5 +1,8 @@
 -- dsh-comfy-studio storage schema v1
--- 设计原则：热字段与冷对象分表；所有列表查询有索引可用；软删除替代物理删除。
+-- 设计原则：热字段与冷对象分表；所有列表查询有索引可用。
+-- 本库是**派生读模型**：权威源是 ~/.dsh/comfy-studio 下的 JSON 与文件本身。
+-- 删除的软语义在文件系统层表达（outputs/.trash 回收站 + runs/.tombstone 清单重放），
+-- 不在表里放 deleted_* 之类的列——任何写进这里的值都会被下一次全量迁移覆盖回 null。
 -- 驱动：node:sqlite (SQLite 3.53.4, 宿主内置)
 
 PRAGMA journal_mode = WAL;
@@ -73,7 +76,6 @@ CREATE TABLE IF NOT EXISTS media (
   duration_ms  INTEGER,
   thumb_path   TEXT,
   thumb_state  INTEGER NOT NULL DEFAULT 0,
-  deleted_ms   INTEGER,
   raw          TEXT
 ) STRICT;
 
@@ -96,22 +98,30 @@ CREATE TABLE IF NOT EXISTS workflows (
 
 CREATE INDEX IF NOT EXISTS workflows_updated ON workflows(updated_ms DESC);
 
--- 配方
+-- 参数束（2026-11-24 重构后：束 = 某条工作流 + 一组结构性参数）
+-- workflow_sig / base_id / bind / ui 是旧「配方」模型的列，保留以兼容历史库快照；
+-- 新模型只填 workflow_id / params / defaults / pinned / aliases。
 CREATE TABLE IF NOT EXISTS recipes (
   id           TEXT PRIMARY KEY,
   kind         TEXT NOT NULL,
   name         TEXT NOT NULL,
   label        TEXT,
+  workflow_id  TEXT,
   workflow_sig TEXT,
   base_id      TEXT,
   bind         TEXT,
   params       TEXT,
+  defaults     TEXT,
+  pinned       INTEGER NOT NULL DEFAULT 0,
+  aliases      TEXT,
   ui           TEXT,
   output       TEXT,
   updated_ms   INTEGER NOT NULL,
   raw          TEXT NOT NULL
 ) STRICT;
 
+-- 索引只留历史就有的那一条：新列（workflow_id / name 组合）上的索引必须在
+-- ensureColumns 补完列之后建，否则老库执行本文件时会 no such column。
 CREATE INDEX IF NOT EXISTS recipes_kind ON recipes(kind);
 
 -- 任务（替代 jobs.json）

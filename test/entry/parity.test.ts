@@ -146,8 +146,8 @@ test('output：空 id 的 400 错误体逐字节一致（含 checked 目录清�
   assert.match(String((JSON.parse(koa.body) as Record<string, unknown>).error), /id 不合法/);
 });
 
-test('405：未声明方法的文案与旧实现逐字一致（33 条 path 全覆盖）', { timeout: 20_000 }, async () => {
-  const { legacy, handlers } = await setup();
+test('405：未声明方法的文案与旧实现逐字一致（36 条 path 全覆盖）', { timeout: 20_000 }, async () => {
+  const { legacy, handlers, ticket } = await setup();
   // 旧实现的文案 = '只支持 ' + 该 path 已声明方法的 join(' / ')（顺序按 ROUTES 出现顺序）。
   const legacyAllowed = new Map<string, string[]>();
   for (const row of legacy.ROUTES as any[]) {
@@ -156,12 +156,17 @@ test('405：未声明方法的文案与旧实现逐字一致（33 条 path 全�
     if (!list.includes(row[0])) list.push(row[0]);
     legacyAllowed.set(path, list);
   }
-  assert.equal(handlers.length, 33);
+  // 免票后缀（与 index.js 的 PUBLIC_SUFFIXES 同源）：其余 path 不带票会先撞 401，
+  // 405 排在鉴权之后是既定设计，所以这一轮必须带票才看得到方法表。
+  const PUBLIC = new Set(['status', 'output', 'view', 'ticket']);
+  assert.equal(handlers.length, 36);
   for (const handler of handlers) {
     const expected = '只支持 ' + (legacyAllowed.get(handler.path) ?? []).join(' / ');
     const missing = ['DELETE', 'PUT', 'PATCH'].find((method) => !handler.methods.includes(method));
     assert.ok(missing !== undefined);
-    const res = await handler.fetch(new Request(BASE + handler.path, { method: missing }));
+    const suffix = handler.path.slice(PREFIX.length + 1);
+    const headers = PUBLIC.has(suffix) ? undefined : { 'x-cfs-ticket': ticket };
+    const res = await handler.fetch(new Request(BASE + handler.path, { method: missing, headers }));
     assert.equal(res.status, 405, handler.path + ' 未声明的方法应当 405');
     assert.equal((await res.json() as Record<string, unknown>).error, expected, handler.path + ' 的 405 文案');
   }

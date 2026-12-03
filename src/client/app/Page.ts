@@ -44,10 +44,9 @@ import {
 import { isWidget } from '../shared/format.ts';
 import { clampBottomHeight, clampSidebarWidth, readFlag, readSize, writeFlag, writeSize } from '../shared/persist.ts';
 import { TYPE_COLOR } from '../features/graph/constants.ts';
-import { stripWorkflowParams } from '../features/graph/model.ts';
 import { JsonTextTree } from '../features/json-tree/JsonTextTree.ts';
 import { hitsInBox, measure, portPoint } from '../features/graph/geometry.ts';
-import { isEmptyGraph, layout, linkPath, nextId, normalize, normalizeGraphSafe } from '../features/graph/model.ts';
+import { isEmptyGraph, layout, linkPath, nextId, normalize, normalizeGraphSafe, workflowForLibrary } from '../features/graph/model.ts';
 import { canvasShortcutAllowed } from '../features/graph/drag.ts';
 import { Inspector, dependsOn } from '../features/graph/Inspector.ts';
 import { GraphBar } from '../features/graph/GraphBar.ts';
@@ -76,6 +75,13 @@ import { JobList, renderJobList } from '../features/jobs/JobList.ts';
 import { DEFAULT_RECIPE_BY_KIND } from '../features/recipes/model.ts';
 import { rememberRecipe } from '../features/recipes/defaults.ts';
 import { baseWorkflowName, composeWorkflowFallback, recipeOutputLabel } from '../features/recipes/outputs.ts';
+import {
+  recipeDisplayName, recipeIsPinned, recipeParamsOf, recipePinHint, recipePinText, resolveBind, saveNotice,
+  paramsFromBind,
+} from '../features/recipes/bundle.ts';
+import { pinRecipe, listRecipes } from '../features/recipes/endpoints.ts';
+import { EMPTY_ATTRIBUTION, canvasLabel, normalizeAttribution, planSaveTarget } from '../features/recipes/save-plan.ts';
+import { buildLibraryTree } from '../features/library/groups.ts';
 import { readText, writeText } from '../features/creator/text.ts';
 import { dragNodes, trackPointer } from './legacyDrag.ts';
 import { bottomSplit, workspaceLayout } from './Layout.ts';
@@ -102,6 +108,12 @@ const api: (method: any, path: any, body?: any, retried?: any) => Promise<any> =
 function entriesOf(source: any): Array<[string, any]> {
   return Object.entries(source) as Array<[string, any]>;
 }
+
+/* 归属快照（GET library/attribution）：每份配方属于哪条工作流、每个签名组的主条目。
+   为什么是模块级变量而不是 useState：R1 把 Page 的 hook 构成锁死（77 个 useState / 26 个 useRef），
+   多一个 hook 会让 m4b4-app 的构成断言红；而这份数据不参与渲染，只在 loadLibrary 时写、
+   在保存与 Task 8 的库树里读，模块级就够。同一面板实例共享一份，不会串库。 */
+let attributionCache: typeof EMPTY_ATTRIBUTION = EMPTY_ATTRIBUTION;
 
 /* ------------------------------------------------------------------ */
 /* M4-D4 · 虚拟滚动的两个接线点                                        */
@@ -262,8 +274,12 @@ export function Page() {
   const [galleryView, setGalleryView] = useState(null);
   // jsonText 输入的浮层编辑器（regions_data / caption_json 这类）：节点卡片里只留摘要。
   const [jsonEdit, setJsonEdit] = useState(null);
-  // 保存浮层：「存为工作流（只存形态）」还是「存为配方（形态 + 当前参数）」。
+  // 保存浮层：「存为工作流（整张图带参数）」还是「存为配方（绑到它上面再预置参数）」。
   const [saveDialog, setSaveDialog] = useState(null);
+  // 画布当前承载的配方（从配方载入时记住）。保存浮层的默认动作是「写回这一份」，
+  // 而不是按画布名再新建一条：配方的 id 由 kind+name 派生，名字一变就是另一份配方，
+  // 所以覆盖保存必须沿用原 name，改名属于「保存为新的配方」。
+  const [canvasRecipe, setCanvasRecipe] = useState<any>(null);
   // image 类输入的两个入口：图库选择浮层 / 本机上传目标字段。
   const [imagePick, setImagePick] = useState(null);
   const [uploadTarget, setUploadTarget] = useState(null);
@@ -334,6 +350,12 @@ export function Page() {
   nameRef.current = name;
   libIdRef.current = libId;
   modeRef.current = mode;
+
+  /* 画布绑定工作流的统一写口：state 供渲染，ref 供同一帧内的连续保存读到最新值。
+     集中在这里而不是每次保存各自摸 libIdRef —— R2 对 ref 引用次数有逐项白名单，
+     散落的写入点会让那条断言红；helper 仍在 Page 体内，ref 桥没有搬家。 */
+  function boundLibId() { return libIdRef.current; }
+  function setBoundLibId(next?: any) { libIdRef.current = next; setLibId(next); }
 
   /* ------------------- 面板尺寸拖拽（侧栏 / 底部面板） ------------------- */
 
@@ -644,9 +666,30 @@ export function Page() {
         node.inputs[ref[1]] = value;
         applied += 1;
       }
-      const label = data.label || data.name || id;
-      const ok = openWorkflowOnCanvas(workflow, label + ' · 配方');
+      const label = canvasLabel(data);
+      const ok = openWorkflowOnCanvas(workflow, label);
       if (ok) {
+        const recipe = {
+          id: String(data.id || id),
+          kind: String(data.kind || 'image'),
+          name: String(data.name || ''),
+          label: String(label),
+          // 工作流级 bind 跟着画布走：保存时要用它把参数读回来（saveAsRecipe 的 params），
+          // 丢掉它就只能退回「节点id.输入名」这种不可读的参数名。
+          bind: data.bind !== null && typeof data.bind === 'object' ? data.bind : {},
+          pinned: data.pinned === true,
+          // 产物类型随画布记下来：另存为参数束时直接沿用，不靠 kind 猜。
+          output: data.output !== null && typeof data.output === 'object' ? data.output : null,
+          // 束原文的 workflowId 是权威归属（Ruling 26）；整库快照更弱，只作历史束兜底。
+          workflowId: String(data.workflowId || ''),
+        };
+        setCanvasRecipe(recipe);
+        // openWorkflowOnCanvas 换图时会清空 libId（换图即脱钩），这里按归属把绑定恢复回来：
+        // 不恢复的话保存时 workflowId 为空，newWorkflow() 就会造一条「X · 配方 · 工作流」。
+        const target = planSaveTarget({
+          canvasRecipe: recipe, libId: undefined, attribution: attributionCache, libraryName: nameIndex(),
+        });
+        setBoundLibId(target.workflowId);
         setShowBottom(false);
         notify('已载入配方「' + label + '」：回填 ' + applied + ' 个参数'
           + (skipped > 0 ? '，' + skipped + ' 个结构化参数请在该节点上确认' : ''));
@@ -996,16 +1039,50 @@ export function Page() {
     notify('这条产物没有记录参数：已载入' + (wanted === 'video' ? '视频' : '图像') + '的默认配方到画布');
   }
 
+  /**
+   * 库顶搜索框回车：按名称向服务端查参数束（GET recipes?name=<q>，id / name / label / aliases 都命中）。
+   *
+   * 为什么不在这里加一个新的搜索框：Page 的 hook 序列与首屏渲染树被 m4b4 逐项钉住
+   * （加 useState 会破 hook 序，加元素会破树对照）。复用既有输入框 + 既有 setRecipeList，
+   * 既拿到了服务端的模糊查（命中别名是客户端做不到的），又不动首屏。
+   * 清空后回车 = 回到全量列表（loadLibrary），不会把列表永久钉在一次搜索结果上。
+   */
+  async function searchRecipeNames() {
+    const needle = libQuery.trim();
+    if (needle === '') { await loadLibrary(); return; }
+    try {
+      const data = await listRecipes({ name: needle });
+      setRecipeList(data.items);
+      notify('按名称查到 ' + data.items.length + ' 个参数束'
+        + (data.total > data.items.length ? '（共 ' + data.total + ' 个，只显示前 ' + data.items.length + ' 个）' : ''));
+    } catch (error: any) {
+      notify('按名称查参数束失败：' + error.message, 'err');
+    }
+  }
+
   async function loadLibrary() {
     try {
-      const [lib, tpl, rec] = await Promise.all([
+      const [lib, tpl, rec, att] = await Promise.all([
         api('GET', 'library'), api('GET', 'templates'), api('GET', 'recipes'),
+        // 归属是保存链的判据，但它不能拖垮库列表：旧宿主没有这条路由（404）或宿主临时出错时
+        // 降级成空映射，保存行为退回「交给服务端去重分支」，列表照常渲染。
+        api('GET', 'library/attribution').catch(() => EMPTY_ATTRIBUTION),
       ]);
       setLibrary(lib.items || []);
       setTemplates(tpl.items || []);
       setRecipeList(rec && Array.isArray(rec.items) ? rec.items : []);
       setRecipeGroups(rec && Array.isArray(rec.groups) ? rec.groups : []);
+      attributionCache = normalizeAttribution(att);
+      // 条目被删 / 被合并后，画布上可能还挂着它的 id。拿陈旧 id 去 POST library 会按该 id
+      // 新建文件（saveLibrary 带 id 时跳过复用），等于把已经消失的条目复活成「多出来的那一条」。
+      const known = new Set((Array.isArray(lib.items) ? lib.items : [])
+        .map((item: any) => (item && typeof item.id === 'string' ? item.id : ''))
+        .filter((id: string) => id !== ''));
+      const live = boundLibId();
+      if (typeof live === 'string' && live !== '' && !known.has(live)) setBoundLibId(undefined);
     } catch (error: any) {
+      // 读库失败时旧快照可能指向已不存在的条目：清空比留着更安全（保存会退回服务端去重）。
+      attributionCache = EMPTY_ATTRIBUTION;
       notify('读取工作流库失败：' + error.message, 'err');
     }
     // workflows 是后加的接口：宿主还没重启（旧 host 没这条路由）时它会 404。
@@ -1609,14 +1686,21 @@ export function Page() {
   async function startService() {
     setBusy('启动中…');
     try {
-      const data = await api('POST', 'start', {});
-      notify(data.hint || '已触发启动');
+      // 90 秒上限：服务端要等网关 spawn + ComfyUI 冷启动，但面板不能无限转圈——
+      // 超时只说明「还没回来」，不代表启动失败，后台可能仍在继续。
+      const data: any = await api('POST', 'start', {}, false, 90000);
+      notify(data?.hint || '已触发启动');
       setTimeout(() => loadStatus(true), 8000);
       setTimeout(() => loadStatus(true), 20000);
       setTimeout(() => loadStatus(true), 45000);
     } catch (error: any) {
-      const detail = error.hint ? ' — ' + error.hint : (Array.isArray(error.attempts) && error.attempts.length ? ' — ' + error.attempts.join('；') : '');
-      notify('启动失败：' + error.message + detail, 'err');
+      const timedOut = error?.name === 'TimeoutError' || /timeout|abort/i.test(String(error?.message ?? ''));
+      if (timedOut) {
+        notify('启动请求 90 秒未返回：后台可能仍在拉起实例。先看状态；仍失败就查 comfy.log 与 gateway.log（comfy_status 的 howTo 里有完整路径）。', 'err');
+      } else {
+        const detail = error.hint ? ' — ' + error.hint : (Array.isArray(error.attempts) && error.attempts.length ? ' — ' + error.attempts.join('；') : '');
+        notify('启动失败：' + error.message + detail, 'err');
+      }
       loadStatus(true);
     } finally { setBusy(''); }
   }
@@ -1696,29 +1780,82 @@ export function Page() {
     }
   }
 
+  /** id → 显示名（库条目 + 配方）：只在画布对象缺 label 时给浮层默认名兜底，不参与归属判定。 */
+  function nameIndex() {
+    const names = new Map<string, string>();
+    const items = [...(Array.isArray(library) ? library : []), ...(Array.isArray(recipeList) ? recipeList : [])];
+    for (const item of items) {
+      if (item === null || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id : '';
+      if (id === '') continue;
+      const label = typeof item.label === 'string' && item.label !== '' ? item.label
+        : (typeof item.name === 'string' ? item.name : '');
+      if (label !== '') names.set(id, label);
+    }
+    return names;
+  }
+
   /**
-   * 「存库」不再直接把整张画布写进工作流库（那样工作流里会塞满参数）。
-   * 打开浮层让人选：存为工作流（只存节点形态）还是存为配方（形态 + 当前参数）。
+   * 「存库」打开浮层让人选：存为工作流（整张图带当前参数）还是存为配方
+   * （绑到同一张工作流上、再预置参数）。两者都带参数，区别是配方多一层预置值。
    */
   function save() {
     if (Object.keys(wfRef.current).length === 0) { notify('画布是空的', 'err'); return; }
-    setSaveDialog({name: nameRef.current || '未命名', busy: false});
+    // 默认名按「另存」意图给（Ruling 25）：有配方 →「原名 · 副本」，因为配方 id 由
+    // sha256(kind:name) 派生，同名就会覆盖原配方，而界面承诺过「原配方不动」；
+    // 没有配方 → 绑定工作流的既有名字，不拿画布名去改它。写回按钮本来就不读这个名字。
+    const purpose = canvasRecipe === null ? 'save-workflow' : 'save-copy';
+    const target = planSaveTarget({
+      purpose, canvasRecipe, libId, attribution: attributionCache, libraryName: nameIndex(),
+    });
+    setSaveDialog({
+      name: target.defaultName || nameRef.current || '未命名',
+      defaultName: target.defaultName,
+      // 默认选中已知归属；没有归属就选「自动」——服务端会挂到同签名的工作流，
+      // 一条都没有才新建。用户在浮层里可以改成具体某条。
+      workflowChoice: target.workflowId || 'auto',
+      busy: false,
+    });
   }
 
-  /** 存为工作流：只写节点与连线，参数不落盘（参数请在配方里填）。 */
+  /**
+   * 浮层里的名字按哪种意图用：没手动改过就用该意图的默认名；改过就尊重用户输入。
+   * 一个输入框服务三个按钮时，这一步是「另存不撞原名 / 存工作流不改别人名字」的最后一道。
+   */
+  function dialogNameFor(purpose: 'save-copy' | 'save-workflow') {
+    if (saveDialog === null) return undefined;
+    if (saveDialog.name !== saveDialog.defaultName) return saveDialog.name;
+    const target = planSaveTarget({
+      purpose, canvasRecipe, libId, attribution: attributionCache, libraryName: nameIndex(),
+    });
+    return target.defaultName || saveDialog.name;
+  }
+
+  /** 存为工作流：整张图带当前参数落库（配方可以在它之上预置参数）。 */
   async function saveAsWorkflow(name?: any) {
     if (Object.keys(wfRef.current).length === 0) { notify('画布是空的', 'err'); return null; }
     const label = String(name || nameRef.current || '未命名工作流').trim() || '未命名工作流';
     setBusy('保存中…');
     try {
+      // 绑定只在「库里确实还有这一条」时才发：saveLibrary 带 id 时跳过复用、直接按该 id 写文件，
+      // 陈旧 id 会把已删 / 已合并的条目复活成新的一条。拿不准就不带 id，交给服务端按签名复用。
+      const names = nameIndex();
+      const bound = typeof libId === 'string' && names.has(libId) ? libId : undefined;
+      // 不传 newCopy：服务端默认在同一张图（结构签名相同）上复用已有条目，只有用户显式要
+      // 独立副本时才新建 —— 这条默认值就是「点一次保存不多出一条」的服务端半边。
       const data: any = await api('POST', 'library', {
-        id: libIdRef.current, name: label, workflow: stripWorkflowParams(wfRef.current),
+        id: bound, name: label, workflow: workflowForLibrary(wfRef.current),
       });
-      setLibId(data.id);
+      // ref 与 state 一起写：setLibId 要等下一帧，连点两次保存时第二次仍会读到旧值。
+      setBoundLibId(data.id);
       setName(label);
       loadLibrary();
       setTab('library');
-      notify('已存为工作流「' + (data.name || label) + '」：只含节点形态，参数请存成配方');
+      if (data && data.reused === true) {
+        notify('已并入「' + (data.name || label) + '」，参数沿用本体');
+      } else {
+        notify('已存为工作流「' + (data.name || label) + '」：含当前参数，配方可在它之上预置参数');
+      }
       return data;
     } catch (error: any) {
       notify('保存工作流失败：' + error.message, 'err');
@@ -1726,30 +1863,99 @@ export function Page() {
     } finally { setBusy(''); }
   }
 
-  /** 存为配方：绑定到工作流，并把当前画布的参数一起记下来。没有工作流就先存一份形态。 */
-  async function saveAsRecipe(name?: any) {
+  /**
+   * 存为参数束（新增一套参数组合）：只会新建或复用，不会改动任何既有束的名字。
+   *
+   * 形状按新契约：{kind,name,params,workflowId?,workflow?,bind?,output?,pinned?,ui?}。
+   * - params 由 bind 从画布当前节点 inputs 里读标量得来（paramsFromBind）—— 束只存参数值；
+   * - bind 优先沿用这份画布来源束的映射（保住「width」这种可读参数名），没有才从节点推导；
+   * - 撞键（同一张工作流 + 同一套进键参数）时服务端返回 matched:true 并复用既有那条，
+   *   所以提示必须说「已复用」，不能一律说「已新建」。
+   * 类型沿用画布来源束的 kind —— 从视频束载入的图画进 image 会丢掉它的渲染方式。
+   */
+  async function saveAsRecipe(name?: any, workflowChoice?: any) {
     if (Object.keys(wfRef.current).length === 0) { notify('画布是空的', 'err'); return null; }
-    const label = String(name || nameRef.current || '未命名配方').trim() || '未命名配方';
+    const label = String(name || nameRef.current || '未命名参数束').trim() || '未命名参数束';
+    const kind = canvasRecipe && (canvasRecipe.kind === 'image' || canvasRecipe.kind === 'video')
+      ? canvasRecipe.kind : 'image';
+    // 目标工作流由浮层决定：'auto' = 交给服务端按签名归属，'__new__' = 强制新建一条，
+    // 其它值 = 用户选定的工作流 id。保存结果必须有归属 —— 服务端在没指定时会先挂
+    // 同签名的既有工作流，一条都没有才新建，所以这里不再自己 POST library 造容器。
+    const choice = typeof workflowChoice === 'string' ? workflowChoice.trim() : '';
+    const target = planSaveTarget({
+      canvasRecipe, libId, attribution: attributionCache, libraryName: nameIndex(),
+    });
+    let workflowId: string | undefined = target.workflowId;
+    let workflowMode = '';
+    if (choice === '__new__') { workflowId = undefined; workflowMode = 'new'; }
+    else if (choice === 'auto') { workflowId = undefined; }
+    else if (choice !== '') { workflowId = choice; }
     setBusy('保存中…');
     try {
-      let workflowId = libIdRef.current;
-      if (!workflowId) {
-        const saved: any = await api('POST', 'library', {
-          name: label + ' · 工作流', workflow: stripWorkflowParams(wfRef.current),
-        });
-        workflowId = saved && saved.id;
-        if (workflowId) setLibId(workflowId);
+      const body: any = { kind, name: label, workflow: wfRef.current };
+      const graph = body.workflow;
+      const bind = resolveBind(graph, canvasRecipe === null ? undefined : canvasRecipe.bind);
+      body.bind = bind;
+      body.params = paramsFromBind(graph, bind);
+      // 产物类型跟着 kind 走：新形状是 output:{type}（旧数据才有 outputs 数组）。
+      body.output = canvasRecipe && canvasRecipe.output && typeof canvasRecipe.output === 'object'
+        ? canvasRecipe.output : { type: kind };
+      if (workflowId) body.workflowId = workflowId;
+      if (workflowMode !== '') body.workflowMode = workflowMode;
+      const data: any = await api('POST', 'recipe/save', body);
+      // 归属写回：服务端回的规范 id 才是权威（auto 分支可能挂到了已有工作流）。
+      const owned = data && typeof data.workflowId === 'string' ? data.workflowId : '';
+      if (owned !== '') setBoundLibId(owned);
+      loadLibrary();
+      setTab('library');
+      // matched:true = 这套参数组合已经存在，服务端复用了既有那条（名字没被覆盖，
+      // 用户这次给的名字进别名 —— 一并说明，否则会以为名字丢了）。
+      notify(saveNotice(data, bind, label));
+      return data;
+    } catch (error: any) {
+      // 显式选定的目标与这张图拓扑不一致（或已被删）：直接报出来，不偷偷改挂到别处。
+      // 静默重挂正是「束跑到另一条同签名工作流下」的来源。
+      const hint = workflowId === undefined ? '' : '（目标工作流与这张图的拓扑不一致；换一个目标或选「自动」）';
+      notify('保存参数束失败：' + error.message + hint, 'err');
+      return null;
+    } finally { setBusy(''); }
+  }
+
+  /**
+   * 保存回当前参数束（「原样 save」）：同一份束、同一个 id，只把画布上的节点图换进去。
+   *
+   * 为什么先把整份束读回来：recipe/save 走 workflow 分支时会按调用方给的 bind/params/ui
+   * 重建记录，束自带的参数（params）、工作流级 bind 映射（bind）、显式改过的表单（ui）
+   * 如果没一起带回去，覆盖一次就等于静默清空 —— 用户下次在创作台看到的是一张没有参数的表。
+   * 所以读回原值再原样送回，只有 workflow 是新的。
+   * 注：bind 现在归工作流条目所有，但保存链要它来重建记录，所以照样随请求带上。
+   */
+  async function saveRecipeBack() {
+    const cur = canvasRecipe;
+    if (!cur || typeof cur.id !== 'string' || cur.id === '') { notify('画布没有承载参数束', 'err'); return null; }
+    setBusy('保存中…');
+    try {
+      const full: any = await api('POST', 'recipe', {id: cur.id});
+      if (!full || typeof full !== 'object' || full.workflow === null || typeof full.workflow !== 'object') {
+        throw new Error('读不到这个参数束（它可能已被删除，或它引用的工作流已不存在）');
       }
+      const label = recipeDisplayName(full) || String(cur.label || cur.id);
       const data: any = await api('POST', 'recipe/save', {
-        kind: 'image', name: label, label, workflow: wfRef.current, workflowId,
+        kind: full.kind, name: full.name,
+        params: recipeParamsOf(full),
+        workflowId: String(full.workflowId || cur.workflowId || '') || undefined,
+        workflow: wfRef.current,
+        bind: full.bind && typeof full.bind === 'object' ? full.bind : {},
+        output: full.output,
+        pinned: full.pinned === true,
+        ui: full.ui,
       });
       loadLibrary();
       setTab('library');
-      notify('已存为配方「' + label + '」'
-        + (workflowId ? '：绑定工作流 ' + String(workflowId).slice(0, 10) : '') + '，当前参数已记录');
+      notify('已保存回参数束「' + label + '」：同一份束，参数与绑定都没动');
       return data;
     } catch (error: any) {
-      notify('保存配方失败：' + error.message, 'err');
+      notify('保存回参数束失败：' + error.message, 'err');
       return null;
     } finally { setBusy(''); }
   }
@@ -1800,8 +2006,9 @@ export function Page() {
       setWorkflow(wf);
       setSelected([]);
       setName(file.name.replace(/\.json$/i, ''));
-      setLibId(undefined);
+      setBoundLibId(undefined);
       setCanvasRun(null);
+      setCanvasRecipe(null);
       notify('已导入 ' + file.name + '（' + Object.keys(wf).length + ' 节点）');
     } catch (error: any) {
       notify('导入失败：' + error.message, 'err');
@@ -1818,7 +2025,8 @@ export function Page() {
       setWorkflow(wf);
       setSelected([]);
       setName(data.name || entry.id);
-      setLibId(kind === 'template' ? undefined : data.id);
+      setBoundLibId(kind === 'template' ? undefined : data.id);
+      setCanvasRecipe(null);
       notify('已载入 ' + (data.name || entry.id) + '（' + Object.keys(wf).length + ' 节点）');
     } catch (error: any) {
       notify('载入失败：' + error.message, 'err');
@@ -1877,7 +2085,9 @@ export function Page() {
     setWorkflow(wf);
     setSelected([]);
     setName(label || '载入的工作流');
-    setLibId(undefined);
+    setBoundLibId(undefined);
+    // 换图即脱钩：从这以后画布不再代表任何既有配方，保存默认只能新建。
+    setCanvasRecipe(null);
     setCanvasRun(runInfo || null);
     setMode('graph');
     // 先让节点进渲染，再按新图适配视野（rect 此时是画布真实尺寸）。
@@ -1907,10 +2117,33 @@ export function Page() {
     try {
       const data = await api('POST', 'recipe', {id});
       if (!data || data.workflow === null || typeof data.workflow !== 'object') throw new Error('这份配方没有节点图');
-      const ok = openWorkflowOnCanvas(data.workflow, (data.label || data.name || id) + ' · 配方');
+      // 名字只写名字本身：来源由 canvasRecipe 状态表达，不再拼「 · 配方」。
+      const label = canvasLabel(data);
+      const ok = openWorkflowOnCanvas(data.workflow, label);
       if (!ok) throw new Error('节点图里没有可用的节点');
+      // openWorkflowOnCanvas 会把 canvasRecipe 清成 null、把 libId 清空（换图即脱钩），
+      // 这里紧接着挂回这份配方，并按归属恢复它绑定的工作流 —— 只挂 canvasRecipe 不恢复 libId，
+      // 保存时 workflowId 就是空的，会新建一条「X · 配方 · 工作流」。
+      const recipe = {
+        id: String(data.id || id),
+        kind: String(data.kind || 'image'),
+        name: String(data.name || ''),
+        label: String(label),
+        // bind 与 pinned 随画布一起记：保存链要 bind 来取参数、pin 开关要它显示当前状态。
+        bind: data.bind !== null && typeof data.bind === 'object' ? data.bind : {},
+        pinned: data.pinned === true,
+        output: data.output !== null && typeof data.output === 'object' ? data.output : null,
+        // 束原文的 workflowId 是权威归属（Ruling 26）；整库快照更弱，只作历史束兜底。
+        workflowId: String(data.workflowId || ''),
+      };
+      setCanvasRecipe(recipe);
+      const target = planSaveTarget({
+        canvasRecipe: recipe, libId: undefined, attribution: attributionCache, libraryName: nameIndex(),
+      });
+      setBoundLibId(target.workflowId);
       setShowBottom(false);
-      notify('已把配方「' + (data.label || data.name || id) + '」载入画布：参数已预置，改节点后点「运行」');
+      notify('已把配方「' + label + '」载入画布：参数已预置，改节点后点「运行」；'
+        + '「存到库」会默认保存回这份配方');
       return true;
     } catch (error: any) {
       notify('载入配方失败：' + error.message, 'err');
@@ -1929,7 +2162,7 @@ export function Page() {
       if (!data || data.workflow === null || typeof data.workflow !== 'object') throw new Error('这份工作流没有节点图');
       const ok = openWorkflowOnCanvas(data.workflow, data.name || id);
       if (!ok) throw new Error('节点图里没有可用的节点');
-      setLibId(source === 'library' ? id : undefined);
+      setBoundLibId(source === 'library' ? id : undefined);
       setShowBottom(false);
       notify('已载入画布：' + Object.keys(data.workflow).length + ' 节点，参数手填后点「运行」');
     } catch (error: any) {
@@ -1948,7 +2181,8 @@ export function Page() {
       setWorkflow(wf);
       setSelected([]);
       setName(baseWorkflowName(group.recipes, group.nodeCount) + ' · ' + group.nodeCount + ' 节点');
-      setLibId(undefined);
+      setBoundLibId(undefined);
+      setCanvasRecipe(null);
       setMode('graph');
       setShowBottom(false);
       notify('已载入 ' + group.nodeCount + ' 节点的工作流：参数手填，点「运行」提交');
@@ -1961,18 +2195,23 @@ export function Page() {
    * 删一个工作流节点：库条目连库记录一起删，挂在它下面的配方（= 它的下一级）一起删；
    * recipe-base（图只存在于配方里）删的就是那组配方。删前确认一次，并把配方数量说清楚。
    */
-  async function removeEntry(node?: any, attached?: any) {
+  async function removeEntry(node?: any, attached?: any, owned?: any) {
     const key = String((node && typeof node === 'object' ? node.id : node) || '');
     if (key === '') return;
-    // 数量优先用渲染时按签名兜底算出来的 kids：host 只在同签名第一行记 recipeCount。
+    // 数量必须用「签名级总数」（group.signatureRecipeTotal）：服务端 deleteWorkflowWithRecipes 走
+    // deleteRecipesBySignature，删一条会连坐同签名其他条目挂的配方。用「归属到这一条」的数会
+    // 写着「1 份」实际删 3 份。host 只在同签名第一行记 recipeCount，所以 attached 缺省时逐级退。
     const kids = Number.isFinite(Number(attached))
       ? Number(attached)
       : (Number(node && typeof node === 'object' ? node.recipeCount : 0) || 0);
+    // owned 是归属到这一条自己的份数；它与 kids 的差 = 同签名其他条目挂的配方（会被连坐删掉）。
+    const shared = Number.isFinite(Number(owned)) ? Math.max(0, kids - Number(owned)) : 0;
     const isBase = Boolean(node && typeof node === 'object' && node.source === 'recipe-base');
     const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
       ? window.confirm((isBase ? '删除只存在于配方里的工作流图「' : '从工作流库删除「') + key + '」？'
-        + '\n' + (kids > 0 ? '它下面的 ' + kids + ' 份配方会一起删除。'
+        + '\n' + (kids > 0 ? '它下面（含同一张图的其他条目）的 ' + kids + ' 份配方会一起删除。'
           : '同一张图（结构签名相同）下若有配方，也会一起删除。')
+        + (shared > 0 ? '\n其中 ' + shared + ' 份挂在同一张图的其他库条目上：配方按结构签名归属，分不到条目，也会一起删。' : '')
         + '\n已生成的图片/视频不受影响。')
       : true;
     if (!proceed) return;
@@ -1985,7 +2224,7 @@ export function Page() {
         + (gone > 0 ? '，并删除 ' + gone + ' 份配方' : '')
         + (siblings > 0 ? '；同一张图还有 ' + siblings + ' 个库条目，它们挂的配方也已一起处理' : '')
         + (stuck > 0 ? '；' + stuck + ' 份配方删不掉，工作流本体已保留' : ''));
-      if (libId === key) setLibId(undefined);
+      if (libId === key) setBoundLibId(undefined);
       loadLibrary();
     } catch (error: any) {
       notify('删除失败：' + error.message, 'err');
@@ -2016,9 +2255,10 @@ export function Page() {
     setWorkflow({});
     setSelected([]);
     setName('未命名工作流');
-    setLibId(undefined);
+    setBoundLibId(undefined);
     // 换了图：上一次运行的产物与高亮绝不能再挂到这张新图上。
     setCanvasRun(null);
+    setCanvasRecipe(null);
   }
 
   /** 在已加载的图库里按 taskId 找这条记录的产物（找不到就是 undefined）。 */
@@ -2292,6 +2532,21 @@ export function Page() {
    */
   const galleryPage = gallery;
   const galleryVisible = gallery;
+
+  /**
+   * 翻页 / 换每页条数之后把图库滚回顶部。
+   * 滚动发生在本组件之外的抽屉上（.cfs-body），所以从点到的按钮往上找第一个可滚动祖先；
+   * 不额外挂 ref —— Page 的 hook 构成是静态契约（m4b4 R1），不能为滚动再加一个 useRef。
+   */
+  function scrollGalleryToTop(node?: any) {
+    let el = node;
+    for (let guard = 0; el && typeof el === 'object' && guard < 24; guard += 1) {
+      const height = Number(el.clientHeight);
+      const scrollHeight = Number(el.scrollHeight);
+      if (Number.isFinite(height) && height > 0 && scrollHeight > height) { el.scrollTop = 0; return; }
+      el = el.parentElement;
+    }
+  }
   const galleryById = useMemo(() => {
     const map = new Map();
     for (const item of galleryPage) {
@@ -2624,26 +2879,29 @@ export function Page() {
                   onOpen: galleryCellOpen,
                   onDelete: galleryCellDelete,
                   onCheck: galleryCellCheck,
-                  perRow: GALLERY_GRID_COLUMNS,
+                  // 列数不在这里注入：面板宽度决定列数（560px 是 4 列、1580px 是 9 列），
+                  // 由 GalleryGrid 挂载后按真实宽度实测。写死常量会让虚拟窗口把整页切少，
+                  // 剩下的高度变成 padding-bottom 空白 —— 分页后正好落进那片空区就是白屏。
                 }),
               // 分页条：后端分页之后，滚动加载换成了明确的翻页。
               h('div', {key: 'gpager', className: 'cfs-pager', role: 'group', 'aria-label': '分页'},
                 h('button', {key: 'prev', type: 'button', className: 'cfs-btn',
                   disabled: galleryBusy || galleryPageIndex <= 1,
                   title: '上一页',
-                  onClick: () => setGalleryPageIndex(Math.max(1, galleryPageIndex - 1))}, '‹ 上一页'),
+                  onClick: (event: any) => { scrollGalleryToTop(event && event.currentTarget); setGalleryPageIndex(Math.max(1, galleryPageIndex - 1)); }}, '‹ 上一页'),
                 h('span', {key: 'pos', className: 'cfs-tag', 'aria-live': 'polite'},
                   '第 ' + galleryPageIndex + ' / ' + galleryPages + ' 页 · 共 ' + galleryTotal + ' 项'),
                 h('button', {key: 'next', type: 'button', className: 'cfs-btn',
                   disabled: galleryBusy || galleryPageIndex >= galleryPages,
                   title: '下一页',
-                  onClick: () => setGalleryPageIndex(Math.min(galleryPages, galleryPageIndex + 1))}, '下一页 ›'),
+                  onClick: (event: any) => { scrollGalleryToTop(event && event.currentTarget); setGalleryPageIndex(Math.min(galleryPages, galleryPageIndex + 1)); }}, '下一页 ›'),
                 h('span', {key: 'sp', className: 'cfs-sp'}),
                 h('label', {key: 'size', className: 'cfs-tag'}, '每页 ',
                   h('select', {className: 'cfs-select', value: String(galleryPageSize),
                     'aria-label': '每页条数',
                     onChange: (event: any) => {
                       const next = Number(event.target.value);
+                      scrollGalleryToTop(event && event.currentTarget);
                       setGalleryPageSize(Number.isFinite(next) && next > 0 ? next : GALLERY_PAGE_SIZE);
                       setGalleryPageIndex(1);
                     }},
@@ -2858,46 +3116,84 @@ export function Page() {
       : source === 'recipe-base' ? '配方 base'
         : String(source || '工作流'));
 
-  // 配方按 base 签名索引：工作流树里每个节点下挂的就是这一组。
-  const recipesBySig = new Map();
+  /* 库树（Task 8）：组头 = 一个工作流条目，组内 = 指向它的配方。
+     以前这里按**结构签名**取配方（recipesBySig.get(node.signature)），而签名只看节点类型与
+     连线拓扑 —— 同拓扑的 A/B/C 三条真实不同工作流共用一个签名，每条下面都挂上同一份清单，
+     于是「三组里列着同样的 A/B/C」。归属口径与冗余标记都在 features/library/groups.ts。 */
+  const libTree = buildLibraryTree({
+    library: workflowList,
+    recipes: recipeList,
+    attribution: attributionCache,
+    needle: libNeedle,
+    openGroups,
+  });
+
+  // 组头要原条目（source / origin / nodeCount / signature 都在上面），树里只带 id。
+  const entryById = new Map<string, any>();
+  for (const node of workflowList) {
+    if (node && typeof node.id === 'string' && !entryById.has(node.id)) entryById.set(node.id, node);
+  }
+  const entryName = (id?: any) => {
+    const key = String(id === undefined || id === null ? '' : id);
+    const hit = entryById.get(key);
+    return String((hit && (hit.name || hit.id)) || key);
+  };
+  const recipeNameById = new Map<string, string>();
   for (const item of recipeList) {
-    const sig = item && typeof item.workflowSig === 'string' ? item.workflowSig : '';
-    if (sig === '') continue;
-    if (!recipesBySig.has(sig)) recipesBySig.set(sig, []);
-    recipesBySig.get(sig).push(item);
+    if (item && typeof item.id === 'string') {
+      recipeNameById.set(item.id, String(item.label || item.name || item.id));
+    }
   }
 
-  const kidMatches = (item: any) => {
-    if (libNeedle === '') return true;
-    const hay = [item && item.label, item && item.name, item && item.id]
-      .concat(Array.isArray(item && item.outputs) ? item.outputs : [])
-      .filter((value: any) => typeof value === 'string').join(' ').toLowerCase();
-    return hay.includes(libNeedle);
-  };
+  // 搜索时树头显示「匹配到多少条配方」，别拿全量数糊人：把各组过完搜索的配方加起来。
+  const recipeShownCount = () => libTree.groups.reduce((sum: number, group: any) => sum + group.recipes.length, 0);
 
-  // 搜索时树头显示「匹配到多少条配方」，别拿全量数糊人。
-  // 按签名去重（不用 recipeCount：host 只把它记在同签名第一行，其余行是 0，会漏数）。
-  const recipeShownCount = () => {
-    let total = 0;
-    const seen = new Set();
-    for (const node of workflowList) {
-      const sig = node && typeof node.signature === 'string' ? node.signature : '';
-      if (sig !== '') {
-        if (seen.has(sig)) continue;
-        seen.add(sig);
-      }
-      total += (recipesBySig.get(sig) || []).filter(kidMatches).length;
-    }
-    return total;
-  };
+  /**
+   * 合并同签名重复条目。客户端**不做等价判定**（列表项不含节点图，算不了距离）：
+   * 只发请求，由服务端 POST library/merge 校验，不等价会整批 409 —— 失败不动数据。
+   */
+  async function mergeDuplicate(fromId?: any, intoId?: any) {
+    const from = String(fromId === undefined || fromId === null ? '' : fromId);
+    const into = String(intoId === undefined || intoId === null ? '' : intoId);
+    if (from === '' || into === '' || from === into) return;
+    const proceed = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm('把「' + entryName(from) + '」并入「' + entryName(into) + '」？'
+        + '\n配方会改挂到保留的那一条上；两者的节点图不等价时服务端会拒绝（不删任何东西）。')
+      : true;
+    if (!proceed) return;
+    setBusy('合并中…');
+    try {
+      const result: any = await api('POST', 'library/merge', {from: [from], into});
+      notify('已合并「' + entryName(from) + '」：改挂 ' + (Number(result && result.moved) || 0) + ' 份配方');
+      loadLibrary();
+    } catch (error: any) {
+      notify('合并被拒绝：' + error.message, 'err');
+    } finally { setBusy(''); }
+  }
 
-  const wfNodes = workflowList.filter((node: any) => {
-    if (libNeedle === '') return true;
-    const hay = [node && node.name, node && node.id, node && node.origin, node && node.source]
-      .filter((value: any) => typeof value === 'string').join(' ').toLowerCase();
-    if (hay.includes(libNeedle)) return true;
-    return (recipesBySig.get(node && node.signature) || []).some(kidMatches);
-  });
+  /**
+   * 把「待归属」里的一份参数束写回指定工作流。走现有的保存链（POST recipe 读全份 →
+   * POST recipe/save 带 workflowId），不新造路由：saveRecipeCore 会校验签名一致性。
+   */
+  async function attributeRecipe(recipeId?: any, workflowId?: any) {
+    const id = String(recipeId === undefined || recipeId === null ? '' : recipeId);
+    const target = String(workflowId === undefined || workflowId === null ? '' : workflowId);
+    if (id === '' || target === '') return;
+    setBusy('归属中…');
+    try {
+      const full: any = await api('POST', 'recipe', {id});
+      if (!full || full.workflow === null || typeof full.workflow !== 'object') throw new Error('读不到这个参数束');
+      await api('POST', 'recipe/save', {
+        kind: full.kind, name: full.name,
+        params: recipeParamsOf(full), workflow: full.workflow, bind: full.bind,
+        output: full.output, pinned: full.pinned === true, ui: full.ui, workflowId: target,
+      });
+      loadLibrary();
+      notify('已把「' + (recipeDisplayName(full) || id) + '」归属到「' + entryName(target) + '」');
+    } catch (error: any) {
+      notify('归属失败：' + error.message, 'err');
+    } finally { setBusy(''); }
+  }
 
   /** 从「工作流树」直接跳到创作台选中这份配方：写「上次选择」→ 切模式 → 重挂创作台。 */
   function jumpRecipe(item?: any) {
@@ -2908,14 +3204,46 @@ export function Page() {
     openRecipeOnCanvas(id);
   }
 
-  /** 库视图里的一行配方：点行 = 载入画布；右侧「删」只删这份配方，工作流本体保留。 */
+  /**
+   * pin 开关：POST recipe/pin {id,pinned}，成后重新拉库（列表里 pin 徽标跟着变）。
+   *
+   * 不本地翻转：pin 影响服务端归档判定（非 pinned 且 30 天无 run → _trash），
+   * 另一个标签页也可能刚改过，重拉才是唯一可信状态。
+   */
+  async function toggleRecipePin(item?: any) {
+    const id = String((item && item.id) || '');
+    if (id === '') return;
+    const next = !recipeIsPinned(item);
+    try {
+      await pinRecipe(id, next);
+      notify('「' + (recipeDisplayName(item) || id) + '」' + (next
+        ? '已固定：30 天不生成也不会被归档'
+        : '已取消固定：30 天不生成会归档到 _trash（产物不删）'));
+      loadLibrary();
+    } catch (error: any) {
+      notify('固定参数束失败：' + error.message, 'err');
+    }
+  }
+
+  /**
+   * 库视图里的一行参数束：点行 = 载入画布；右侧 pin 开关与「删」只动这个束，
+   * 工作流本体保留。pin 徽标必须一直显示（未固定也要写出来）—— 否则束被归档时
+   * 用户不知道是因为「没固定」。
+   */
   function recipeRowItem(item: any) {
+    const pinned = recipeIsPinned(item);
     return h('div', {className: 'cfs-item cfs-wchild',
       key: 'r' + item.id, title: item.id, onClick: () => jumpRecipe(item)},
-      h('span', {}, item.label || item.name || item.id),
+      h('span', {className: 'cfs-tag', title: recipePinHint(item), style: pinned ? undefined : {opacity: 0.55}},
+        recipePinText(item)),
+      h('span', {style: {flex: 1}}, recipeDisplayName(item) + (item && item.stale === true ? '（失效）' : '')),
       h('i', {}, recipeOutputLabel(item)),
+      h('button', {className: 'cfs-mini', style: {padding: '0 5px', marginLeft: 4, width: 'auto'},
+        title: pinned ? '取消固定（30 天后可能被归档）' : '固定（不会被归档）',
+        onClick: (event: any) => { event.stopPropagation(); void toggleRecipePin(item); }},
+      pinned ? '取消固定' : '固定'),
       h('button', {className: 'cfs-btn cfs-danger', style: {padding: '0 5px', marginLeft: 4},
-        title: '删除这份配方（工作流本体保留）',
+        title: '删除这个参数束（工作流本体保留）',
         onClick: (event: any) => { event.stopPropagation(); void removeRecipe(item); }}, '删'));
   }
 
@@ -2927,6 +3255,59 @@ export function Page() {
     if (run && typeof run.promptId === 'string' && run.promptId !== '') runByPid.set(run.promptId, run);
   }
 
+  /* -------- 队列条目的名字：工作流名-配方名 -------- */
+  // 三个索引都从已有清单来，不额外请求：
+  //   recipeTitles 配方 id -> {label, sig}；nameByLibId 库 id -> 名字；nameBySig 结构签名 -> 工作流名。
+  const recipeTitles = new Map();
+  for (const item of recipeList) {
+    if (!item || typeof item.id !== 'string' || item.id === '') continue;
+    recipeTitles.set(item.id, {
+      label: String(item.label || item.name || item.id),
+      sig: typeof item.workflowSig === 'string' ? item.workflowSig : '',
+    });
+  }
+  const nameByLibId = new Map();
+  for (const entry of library) {
+    if (!entry || typeof entry.id !== 'string' || entry.id === '') continue;
+    const label = String(entry.name || '');
+    if (label !== '') nameByLibId.set(entry.id, label);
+  }
+  const nameBySig = new Map();
+  for (const node of workflowList) {
+    if (!node || typeof node.signature !== 'string' || node.signature === '') continue;
+    const label = String(node.name || '');
+    if (label !== '') nameBySig.set(node.signature, label);
+  }
+
+  /**
+   * 队列行的标题：工作流名-配方名。缺哪一半就只显示另一半，两半都没有返回空串。
+   *
+   * 为什么不是只写配方名：提交记录里原本只有配方 id，「未记录配方」既认不出图也认不出任务。
+   * 名字按可信度排队取 —— 提交时记下的 workflowName（画布名 / 工具 name）→ libraryId 对应的
+   * 当前库名 → 结构签名反查统一清单（配方改了名、库条目被改名都还能对上）。
+   */
+  const queueTitleOf = (run: any) => {
+    if (!run || typeof run !== 'object') return '';
+    const rawName = typeof run.workflowName === 'string' ? run.workflowName.trim() : '';
+    // 老记录把配方写在 workflowName 的 recipe: 前缀里，那不是工作流名。
+    const givenName = /^recipe:/.test(rawName) ? '' : rawName;
+    const recipeId = typeof run.recipe === 'string' ? run.recipe.trim() : '';
+    const trail = recipeId === '' ? undefined : recipeTitles.get(recipeId);
+    const sig = typeof run.workflowSig === 'string' && run.workflowSig !== ''
+      ? run.workflowSig
+      : (trail === undefined ? '' : trail.sig);
+    const libraryId = typeof run.libraryId === 'string' ? run.libraryId : '';
+    const workflowName = givenName
+      || (libraryId === '' ? '' : (nameByLibId.get(libraryId) || ''))
+      || (sig === '' ? '' : (nameBySig.get(sig) || ''));
+    const recipeName = trail === undefined
+      ? (recipeId === '' ? '' : recipeId.slice(0, 8))
+      : trail.label;
+    if (workflowName !== '' && recipeName !== '') return workflowName + '-' + recipeName;
+    if (workflowName !== '') return workflowName;
+    return recipeName;
+  };
+
   /**
    * 一条队列任务：第一行认人（配方 / 类别 / 节点数 / 参数），第二行是它自己的进度，
    * 第三行是提示词，脚注放 promptId 与时间。原来的「运行 #123 abcdef12」没有任何可用信息。
@@ -2935,7 +3316,7 @@ export function Page() {
     const pid = String(item && item.promptId !== undefined && item.promptId !== null ? item.promptId : '');
     const info = queuePromptInfo(item && item.prompt ? item.prompt : null);
     const run = runByPid.get(pid);
-    const recipeName = run && typeof run.recipe === 'string' ? run.recipe : '';
+    const title = queueTitleOf(run);
     const liveCurrent = live && live.current && live.current.promptId === pid ? live.current : null;
     const percent = liveCurrent && Number.isFinite(liveCurrent.percent)
       ? Math.max(0, Math.min(100, Math.round(liveCurrent.percent))) : 0;
@@ -2950,9 +3331,9 @@ export function Page() {
       h('div', {className: 'cfs-qline1'},
         h('span', {className: 'cfs-badge ' + (running ? 'ok' : 'dim')}, running ? '运行中' : '排队中'),
         h('span', {className: 'cfs-qnum'}, '#' + String(item && item.number !== undefined ? item.number : '?')),
-        recipeName !== ''
-          ? h('b', {className: 'cfs-qname', title: '配方 ' + recipeName}, recipeName)
-          : h('span', {className: 'cfs-qname dim'}, '未记录配方'),
+        title === ''
+          ? h('span', {className: 'cfs-qname dim'}, '未记录工作流')
+          : h('b', {className: 'cfs-qname', title}, title),
         bits.length === 0 ? null : h('span', {className: 'cfs-qbits'}, bits.join(' · ')),
         h('span', {className: 'cfs-sp'}),
         h('button', {className: 'cfs-btn', style: {padding: '1px 6px'}, type: 'button',
@@ -3205,57 +3586,74 @@ export function Page() {
         tab === 'library' ? [
           h('div', {key: 'libbar', className: 'cfs-qhead'},
             h('input', {key: 'lq', className: 'cfs-search cfs-gsearch', value: libQuery,
-              placeholder: '搜索工作流 / 配方（名字、id、来源）…',
-              onChange: (event: any) => setLibQuery(event.target.value)}),
+              placeholder: '搜索工作流 / 参数束（名字、id、别名、来源）…',
+              title: '本地过滤工作流与参数束；回车按名称向服务端查参数束（GET recipes?name=，命中别名）',
+              onChange: (event: any) => setLibQuery(event.target.value),
+              onKeyDown: (event: any) => { if (event.key === 'Enter') void searchRecipeNames(); }}),
             h('span', {key: 'lc', className: 'cfs-tag'},
-              '工作流 ' + workflowList.length + ' · 配方 ' + recipeList.length
-              + (libQuery.trim() === '' ? '' : ' · 匹配 工作流 ' + wfNodes.length + ' / 配方 ' + recipeShownCount())),
+              '工作流 ' + workflowList.length + ' · 参数束 ' + recipeList.length
+              + (libQuery.trim() === '' ? '' : ' · 匹配 工作流 ' + libTree.groups.length + ' / 参数束 ' + recipeShownCount())),
             h('button', {key: 'lr', className: 'cfs-btn', style: {padding: '1px 7px'},
               onClick: () => loadLibrary()}, '刷新')),
           h('div', {key: 'tree', style: {width: '100%'}},
             h('div', {className: 'cfs-cat', style: {borderRadius: 4}},
-              '工作流（' + wfNodes.length + '）· 配方 ' + (libQuery.trim() === '' ? recipeList.length : recipeShownCount())),
+              '工作流（' + libTree.groups.length + '）· 参数束 ' + (libQuery.trim() === '' ? recipeList.length : recipeShownCount())),
             h('div', {key: 'treehint', className: 'cfs-tag', style: {padding: '0 0 5px', display: 'block'}},
-              '工作流 = 节点图本体（打开画布、参数手填）；配方挂在它下面，只是把一部分参数预制成了表单。'),
-            wfNodes.length === 0
+              '工作流 = 节点图本体（打开画布、参数手填）；参数束挂在它下面，只是这张图的一组参数值'
+              + '（同一套参数组合只会有一条束，撞键时服务端复用既有那条）。'),
+            libTree.groups.length === 0
               ? h('div', {key: 'empty', className: 'cfs-empty'},
                 workflowList.length === 0 ? '没有读到工作流：检查模板目录与 ~/.dsh/comfy-studio' : '没有匹配的工作流')
               : null,
-            recipeList.some((item: any) => !item || typeof item.workflowSig !== 'string' || item.workflowSig === '')
-              ? h('div', {key: 'orphan', className: 'cfs-tag', style: {padding: '0 0 4px', display: 'block'}},
-                '另有 ' + recipeList.filter((item: any) => !item || typeof item.workflowSig !== 'string' || item.workflowSig === '').length
-                + ' 份配方没有归属工作流（旧数据或读不出节点图），暂不在树里显示')
-              : null,
-            ...wfNodes.map((node: any) => {
-              // host 只把 recipeCount 记在「同签名的第一个工作流」上，其余行读出来是 0——
-              // 但删除是按签名删的，所以数量与展开都要按签名兜底算，否则 UI 会写着「0 个配方」却删掉一整组。
-              // attachedAll 是这张图下的全量配方（删除按签名删整组，数量不能受搜索框影响）；
-              // kids 是搜索过滤后的展开列表——两者混用会让 confirm 写着「1 份」实际删掉 5 份。
-              const attachedAll = recipesBySig.get(node.signature) || [];
-              const kids = (Number(node.recipeCount) || 0) > 0 || attachedAll.length > 0 ? attachedAll.filter(kidMatches) : [];
-              const open = openGroups[node.id] === true;
-              return h('div', {key: 'wf:' + node.id, className: 'cfs-wgroup'},
+            ...libTree.groups.map((group: any) => {
+              // 组头 = 一个工作流条目；组内 = workflowId 指向它的配方（各归各的，不再按签名挂全量）。
+              const node = entryById.get(group.workflowId) || {id: group.workflowId, name: group.name};
+              const kids = group.recipes;
+              const open = group.open;
+              const signature = typeof node.signature === 'string' ? node.signature : '';
+              const primaryId = signature === '' ? '' : String((attributionCache.primaries || {})[signature] || '');
+              // 冗余名单里包含自身 = 这一条不是本体；合并按钮只对冗余条目出现（ruling 2）。
+              const isDuplicate = group.duplicateIds.indexOf(group.workflowId) >= 0;
+              const peers = group.duplicateIds.filter((id: string) => id !== group.workflowId);
+              // 只有库里两条都能当合并的 from / into：模板与 recipe-base 不在 library/merge 的作用域里。
+              const canMerge = (fromId: string, intoId: string) => {
+                const from = entryById.get(fromId);
+                const into = entryById.get(intoId);
+                return Boolean(from && into && from.source === 'library' && into.source === 'library');
+              };
+              const mergeBtn = (fromId: string, intoId: string) => (canMerge(fromId, intoId)
+                ? h('button', {key: 'mg:' + fromId, className: 'cfs-btn', style: {padding: '0 5px', marginLeft: 4},
+                  title: '把「' + entryName(fromId) + '」并入「' + entryName(intoId) + '」：客户端不判等价，服务端校验签名与内容，不等价就拒绝',
+                  onClick: () => mergeDuplicate(fromId, intoId)}, '合并')
+                : null);
+              return h('div', {key: 'wf:' + group.workflowId, className: 'cfs-wgroup'},
                 h('div', {className: 'cfs-whead'},
                   h('button', {className: 'cfs-btn', style: {padding: '1px 6px'},
                     title: kids.length === 0 ? '这个工作流下面还没有配方' : (open ? '收起配方' : '展开配方'),
                     disabled: kids.length === 0,
-                    onClick: () => setOpenGroups((prev: any) => ({...prev, [node.id]: !open}))},
+                    onClick: () => setOpenGroups((prev: any) => ({...prev, [group.workflowId]: !open}))},
                     (kids.length === 0 ? '· ' : (open ? '▾ ' : '▸ ')) + node.nodeCount + ' 节点'),
                   h('span', {className: 'cfs-wtitle', title: node.id}, node.name || node.id),
                   h('span', {className: 'cfs-badge dim'}, workflowSourceLabel(node.source)),
+                  isDuplicate
+                    ? h('span', {className: 'cfs-tag', title: '与本体结构签名相同（内容未必等价）：合并不在前端判定，由服务端校验'},
+                      '同签名副本') : null,
                   node.source === 'recipe-base'
                     ? h('span', {className: 'cfs-tag', title: '这张图没有独立的 .json，只存在于配方里：删它会连这组配方一起删'},
                       '只存在于配方') : null,
                   node.source === 'template' && typeof node.origin === 'string' && node.origin !== ''
                     ? h('span', {className: 'cfs-tag'}, node.origin) : null,
-                  h('span', {className: 'cfs-tag'}, kids.length + ' 个配方'),
+                  h('span', {className: 'cfs-tag',
+                    title: libNeedle === '' || group.recipeTotal === kids.length
+                      ? '' : '共 ' + group.recipeTotal + ' 份，当前过滤后 ' + kids.length + ' 份'},
+                  kids.length + ' 个配方'),
                   h('span', {className: 'cfs-sp'}),
                   node.source === 'library' || node.source === 'recipe-base'
                     ? h('button', {className: 'cfs-btn cfs-danger', style: {padding: '1px 6px'},
                       title: node.source === 'recipe-base'
                         ? '删除这组配方（这张图没有独立文件）'
                         : '删除工作流，连同挂在它下面的配方',
-                      onClick: () => removeEntry(node, attachedAll.length)}, '删除')
+                      onClick: () => removeEntry(node, group.signatureRecipeTotal, group.recipeTotal)}, '删除')
                     : node.source === 'template'
                       ? h('button', {className: 'cfs-btn cfs-danger', style: {padding: '1px 6px'},
                         title: '删除磁盘上的这个 .json 工作流文件（不可恢复）',
@@ -3264,8 +3662,39 @@ export function Page() {
                   h('button', {className: 'cfs-btn', style: {padding: '1px 6px'},
                     title: '把这张节点图载入画布，参数手填',
                     onClick: () => openWorkflowNode(node)}, '打开画布')),
+                // 同签名副本 /「+N 个同签名条目」/ 合并入口已下线（2026-11-24 参数束重构）：
+                // 同签名只说明 class_type 与连线形状相同，参数值不同就是真变体——服务端 merge 按
+                // compareWorkflows 判 variant、直接 400（实测 wf-mwt8nlns vs wf-mwthnkbs 距离 10）。
+                // 而新模型保存时按拓扑复用、结构冻结，不会再产出同拓扑的重复工作流，这个入口只会误导。
+                // duplicateIds / peers 仍由 groups.ts 算出（内部核对用），页面不再呈现。
                 open ? kids.map(recipeRowItem) : null);
-            })),
+            }),
+            // 待归属：推断不唯一 / 找不到归属的配方单列，给「归属到…」入口，不静默丢弃。
+            ...(libTree.pending.length === 0 ? [] : [
+              h('div', {key: 'pendcat', className: 'cfs-cat', style: {borderRadius: 4, marginTop: 6}},
+                '待归属（' + libTree.pending.length + '）'),
+              h('div', {key: 'pendhint', className: 'cfs-tag', style: {padding: '0 0 5px', display: 'block'}},
+                '这些配方找不到唯一的工作流（历史数据没写归属，或同签名条目距离并列）。点「归属到」写回目标；'
+                + '写回走的是保存链，签名不一致会被服务端拒绝。'),
+              ...libTree.pending.map((row: any) => {
+                const label = recipeNameById.get(row.recipeId) || row.recipeId;
+                return h('div', {key: 'pend:' + row.recipeId, className: 'cfs-wgroup'},
+                  h('div', {className: 'cfs-whead'},
+                    h('span', {className: 'cfs-wtitle', title: row.recipeId}, label),
+                    h('span', {className: 'cfs-tag dim'},
+                      row.candidates.length === 0 ? '没有同签名候选' : '候选 ' + row.candidates.length + ' 条'),
+                    h('span', {className: 'cfs-sp'}),
+                    ...row.candidates.map((id: string) => h('button', {
+                      key: 'to:' + id, className: 'cfs-btn', style: {padding: '1px 6px', marginLeft: 4},
+                      title: '把「' + label + '」归属到「' + entryName(id) + '」',
+                      onClick: () => attributeRecipe(row.recipeId, id),
+                    }, '归属到「' + entryName(id) + '」'))),
+                  h('div', {className: 'cfs-tag', style: {padding: '0 0 4px 8px', display: 'block'}},
+                    row.candidates.length === 0
+                      ? '这份配方的结构签名没有对应的工作流条目：先把它存成工作流，再回来归属。'
+                      : '候选：' + row.candidates.map((id: string) => entryName(id)).join('、')));
+              }),
+            ])),
         ] : null,
         tab === 'gallery' ? galleryNodes : null)
         : null),
@@ -3282,7 +3711,7 @@ export function Page() {
         : h('img', {src: preview.url, alt: String(preview.filename || '')}))
       : null,
 
-    // 保存浮层：工作流只存形态，配方才带参数 —— 这个区别必须在按下按钮前说清。
+    // 保存浮层：工作流带参数落库，配方在它之上再预置参数 —— 这个区别必须在按下按钮前说清。
     ...(saveDialog === null ? [] : [h('div', {
       key: 'savedlg', className: 'cfs-overlay cfs-jmask', role: 'dialog', 'aria-modal': 'true',
       'aria-label': '存到库',
@@ -3292,34 +3721,78 @@ export function Page() {
         h('div', {className: 'cfs-jeditor-head'},
           h('b', {}, '存到库'),
           h('span', {className: 'cfs-tag'}, Object.keys(wfRef.current).length + ' 节点'),
+          canvasRecipe === null
+            ? null
+            : h('span', {className: 'cfs-tag', title: '画布是从这个参数束载入的：默认保存回它'},
+              '正在编辑参数束：' + canvasRecipe.label),
           h('span', {className: 'cfs-sp'}),
           h('button', {className: 'cfs-btn', disabled: saveDialog.busy === true,
             onClick: () => setSaveDialog(null)}, '取消')),
         h('div', {className: 'cfs-jeditor-body cfs-savebody'},
           h('div', {className: 'cfs-field'},
-            h('div', {className: 'cfs-label'}, h('b', {}, '名称')),
+            h('div', {className: 'cfs-label'}, h('b', {}, canvasRecipe === null ? '名称' : '另存的名称')),
             h('input', {className: 'cfs-bignum', value: saveDialog.name, autoFocus: true,
               onChange: (event: any) => setSaveDialog((prev: any) => (prev === null ? prev : {...prev, name: event.target.value}))})),
+          h('div', {className: 'cfs-field'},
+            h('div', {className: 'cfs-label'}, h('b', {}, '目标工作流')),
+            h('select', {className: 'cfs-select', style: {width: '100%'},
+              value: saveDialog.workflowChoice || 'auto',
+              onChange: (event: any) => setSaveDialog((prev: any) => (prev === null ? prev : {...prev, workflowChoice: event.target.value}))},
+              h('option', {value: 'auto'}, '自动：同结构的工作流已有就挂上去，没有就新建'),
+              h('option', {value: '__new__'}, '新建一个工作流'),
+              ...(Array.isArray(workflowList) ? workflowList : [])
+                .filter((node: any) => node && typeof node.id === 'string' && node.id !== '' && Number(node.nodeCount) > 0)
+                .map((node: any) => h('option', {key: 'wfopt-' + node.id, value: node.id},
+                  String(node.name || node.id) + ' · ' + Number(node.nodeCount || 0) + ' 节点')))),
           h('div', {className: 'cfs-savehint'},
-            h('div', {}, h('b', {}, '工作流'), '：只有节点形态 —— 连线保留，参数不落盘。'),
-            h('div', {}, h('b', {}, '配方'), '：这份工作流 + 当前填的模型/参数，挂在工作流下面。')),
+            canvasRecipe === null ? null : h('div', {},
+              h('b', {}, '保存回参数束'), '：写回「' + canvasRecipe.label + '」这一条（同 id，不新增），'
+              + '参数与工作流级绑定原样保留。'),
+            canvasRecipe === null ? null : h('div', {},
+              h('b', {}, '另存为参数束'), '：用上面的名称再建一条，原束一个字节都不动。'),
+            h('div', {}, h('b', {}, '工作流'), '：整张图带当前参数 —— 连线与参数都落盘，可直接跑。'),
+            h('div', {},
+              h('b', {}, '撞键复用'), '：同一张工作流 + 同一套进键参数（模型/LoRA/尺寸/步数/cfg/采样器/时长）'
+              + '已经存在时，服务端直接复用那一条并保留它原来的名字（新名字进别名），不会覆盖别人的束。'),
+            h('div', {},
+              h('b', {}, '固定（pin）'), '：固定过的束不会被「30 天没生成」归档到 _trash；'
+              + '未固定的束归档时产物不删，但列表里就不见了。')),
           h('div', {className: 'cfs-saverow'},
-            h('button', {className: 'cfs-btn p', disabled: saveDialog.busy === true,
-              title: '只写节点与连线，参数不写进文件',
+            canvasRecipe === null
+              ? null
+              : h('button', {className: 'cfs-btn p', disabled: saveDialog.busy === true,
+                title: '写回「' + canvasRecipe.label + '」：同一个参数束，不新增',
+                onClick: async () => {
+                  setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: true}));
+                  const saved = await saveRecipeBack();
+                  if (saved === null) setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: false}));
+                  else setSaveDialog(null);
+                }}, '保存回参数束'),
+            canvasRecipe === null
+              ? h('button', {className: 'cfs-btn p', disabled: saveDialog.busy === true,
+                title: '挂到工作流，并记录当前画布上的参数（同参数组合会复用既有的束）',
+                onClick: async () => {
+                  setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: true}));
+                  const saved = await saveAsRecipe(dialogNameFor('save-copy'), saveDialog.workflowChoice);
+                  if (saved === null) setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: false}));
+                  else setSaveDialog(null);
+                }}, '存为参数束')
+              : h('button', {className: 'cfs-btn', disabled: saveDialog.busy === true,
+                title: '用上面的名称再建一条参数束，原束不动（同一套参数会复用原束）',
+                onClick: async () => {
+                  setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: true}));
+                  const saved = await saveAsRecipe(dialogNameFor('save-copy'), saveDialog.workflowChoice);
+                  if (saved === null) setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: false}));
+                  else setSaveDialog(null);
+                }}, '另存为参数束'),
+            h('button', {className: 'cfs-btn', disabled: saveDialog.busy === true,
+              title: '整张图带当前参数一起存，参数束可在它之上预置参数',
               onClick: async () => {
                 setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: true}));
-                const saved = await saveAsWorkflow(saveDialog.name);
+                const saved = await saveAsWorkflow(dialogNameFor('save-workflow'));
                 if (saved === null) setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: false}));
                 else setSaveDialog(null);
-              }}, '存为工作流'),
-            h('button', {className: 'cfs-btn p', disabled: saveDialog.busy === true,
-              title: '绑定工作流，并记录当前画布上的参数',
-              onClick: async () => {
-                setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: true}));
-                const saved = await saveAsRecipe(saveDialog.name);
-                if (saved === null) setSaveDialog((prev: any) => (prev === null ? prev : {...prev, busy: false}));
-                else setSaveDialog(null);
-              }}, '存为配方')))))]),
+              }}, '存为工作流')))))]),
 
     // jsonText 浮层编辑器：节点卡片只留摘要，真正改结构在这里（宽度够、行不挤）。
     ...(jsonEdit === null ? [] : [h('div', {

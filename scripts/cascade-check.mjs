@@ -267,7 +267,7 @@ await check('B4：启动重放 tombstone（半途崩溃能续删）', async () =
   writeFileSync(join(meta, A + '__s9-0.json'), JSON.stringify({ v: 2, id: A + '__s9-0', promptId: A, nodeId: '9', slot: { index: 0, mid: false }, kind: 'image', file, state: 'ready' }), 'utf8');
   writeFileSync(join(tombDir, A + '.json'), JSON.stringify({ promptId: A, files: [file], slots: [A + '__s9-0'], at: '2026-11-20T10:00:00Z' }), 'utf8');
   const replayed = await deletion.replayTombstones({ stateDir, trashDays: 0 });
-  assert.ok(replayed >= 1, '应重放至少一条 tombstone');
+  assert.ok(replayed.done >= 1, '应重放至少一条 tombstone，实际 ' + JSON.stringify(replayed));
   assert.equal(existsSync(file), false, '残留产物应被清掉');
   assert.equal(existsSync(join(tombDir, A + '.json')), false, 'tombstone 收尾后应删除');
 });

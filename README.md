@@ -1,6 +1,6 @@
 # dsh-comfy-studio
 
-在 DSH 里直接编辑、运行 ComfyUI 工作流的插件。侧边栏多一个 **ComfyUI** 面板：只有一个节点画布（配方就是预置了参数的图，点一下载入画布就能改参数、运行）。底部四个 tab：队列 / 任务记录 / 工作流（含配方）/ 图库。同时注册两个技能：`comfy-workflow`（一段描述 → 镜头表 → 拼出完整工作流并跑起来）与 `comfy-json-tree`（结构化参数怎么用级联树编辑，而不是手写 JSON）。
+在 DSH 里直接编辑、运行 ComfyUI 工作流的插件。侧边栏多一个 **ComfyUI** 面板：只有一个节点画布（参数束 = 某条工作流 + 一组结构性参数，点一下载入画布就能改参数、运行）。底部四个 tab：队列 / 任务记录 / 工作流（含参数束）/ 图库。同时注册两个技能：`comfy-workflow`（一段描述 → 镜头表 → 拼出完整工作流并跑起来）与 `comfy-json-tree`（结构化参数怎么用级联树编辑，而不是手写 JSON）。
 
 ## 装了会多出什么
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 侧边栏 → ComfyUI | 可视化工作流编辑器（拖动节点、拉线、改参数、运行） |
 | 工具 | `comfy_status` `comfy_monitor`（带 `prompt_id` 查单个任务） `comfy_start_service` `comfy_release` `comfy_free` `comfy_nodes` `comfy_build` `comfy_run` `comfy_cancel` `comfy_workflow_list`（带 `id` 取节点图） `comfy_workflow_save` `comfy_workflow_delete`（默认连配方一起删，`recipes:"keep"` 只删本体） `comfy_recipe_list` `comfy_recipe_save` `comfy_recipe_run` `comfy_recipe_delete` |
-| HTTP | `/api/comfy-studio/*` 共 34 条路由（含配方 `GET recipes` / `POST recipe` / `POST recipe/run` / `POST recipe/save` / `POST recipe/delete`、图库 `GET gallery` / `POST gallery/delete`、工作流 `GET workflows` / `POST library/delete`（默认连配方一起删）/ `POST template/delete`，以及面板顶栏实时进度用的 `GET monitor`） |
+| HTTP | `/api/comfy-studio/*` 共 36 条路由（含参数束 `GET recipes`（`name` 模糊查）/ `POST recipe` / `POST recipe/run` / `POST recipe/save` / `POST recipe/pin` / `POST recipe/delete`、图库 `GET gallery` / `POST gallery/delete`、工作流 `GET workflows` / `POST library/delete`（默认连参数束一起删）/ `POST template/delete`，以及面板顶栏实时进度用的 `GET monitor`） |
 | 技能 | `comfy-workflow`（自然语言 → 镜头分解 → 节点组装 → 校验执行）· `comfy-json-tree`（对象/数组参数 → 级联树编辑器） |
 | 数据 | `~/.dsh/comfy-studio/`（`config.json`、`workflows/`、`jobs.json`、`outputs/`） |
 
@@ -24,7 +24,7 @@
 - **导入 / 导出**：导出是纯 API 格式（可再导入），也支持把 ComfyUI 前端导出的 UI 格式（`nodes`/`links`/`widgets_values`）转成 API 格式，`widgets_values` 按定义的控件顺序按位映射。
 - **运行**：先本地跑一遍校验（类名存在、必填齐、引用有效、无环），再提交 `/prompt`。结果按图片 / 视频 / 音频分类预览，`/api/comfy-studio/view` 做二进制代理，不带 ComfyUI 的跨域问题。
 - **队列 / 中断 / 清空**、任务记录（保留最近 80 条，含 prompt_id、工作流名、状态、耗时）。
-- **创作台**（顶栏切到「创作」）：左 220px 配方列表（按图像/视频分组 + 搜索），右侧表单由配方的 `ui.fields` 驱动，改的是配方参数、不是节点图。生成走 `POST recipe/run`，成功后自动切到「结果」。
+- **创作台**（顶栏切到「创作」）：左 220px 参数束列表（按图像/视频分组 + 服务端名称搜索 + pin 标记），右侧表单由束的 `bind`（参数名 → `节点id.输入名`）+ `params` 派生（响应带 `ui` 时优先用它），改的是参数、不是节点图。结构性参数撞上已有组合会提示「已复用」并把新名字记成别名；生成走 `POST recipe/run`，成功后自动切到「结果」。
 - **LoRA 多选**：选项来自 `GET nodes` 的 `LoraLoader.lora_name`（本机 44 项），可搜索、按 `field.max`（默认 4）限个数，每项带 0–1 / 步 0.05 的权重滑杆（默认 0.8）。提交形状两种：名字形如 `dsh/<64位sha>.safetensors` 的提交成 `{sha, scale}`（配方 graph 里正是这么拼的），其它合法文件名（裸名、`cnface\` 子目录）提交成 `{name, scale}`，直接当 `LoraLoader.lora_name` 用。只有含 `..` 或绝对路径的名字会被拒。
 - **参考图**：点选或拖入图片 → 算 sha256 → 以 `<sha>.png` 上传到 ComfyUI 的 `input/dsh/` → 显示缩略图、可逐张移除，最多 8 张。提交时 1 张写 `source_sha` 走单图参考；2–8 张写 `source_shas` 并自动带 `reference_mode: 'edit'`（服务端这两组键互斥）。多图编辑有两条硬约束——宽高必须是 32 的倍数、采样器固定 `linear`——控件里有常显提示，提交前不满足的值会被收敛并在 toast 里说明。
 - **视频时长守卫**：`duration_seconds` 限制 1–15 秒，字段下方常显帧网格（1 秒 = 39、5 秒 = 124、10 秒 = 243、15 秒 = 362 帧）。超过 15 秒**不会**被静默截断：提示标红并给出换算出的帧数，点「生成」直接中文报错并中止。
@@ -92,7 +92,7 @@ node scripts/json-tree-check.mjs    # 23 项：级联树的值语义层（类别
 node scripts/json-schema-check.mjs  # 32 项：json 字段推导 / 规范化 / 校验联动 + JSON 文本白名单
 node scripts/json-tree-ui-check.mjs # 31 项：级联树渲染 / 增删改移 / 白名单三档（自建 react 桩）
 node scripts/selfcheck.mjs    # 44 项：spec 归一、object_info 精简、引用解析、环检测、UI 格式转换、布局、spec 生成、媒体识别、库读写、启动参数
-node scripts/host-smoke.mjs   # 68 项：mock Cordis 上下文，验证 22 条路由、16 个工具（含 comfy_recipe_save 带 ui）、图库默认 200、两个技能注册、离线响应
+node scripts/host-smoke.mjs   # 68 项：mock Cordis 上下文，验证 22 条路由、18 个工具（含 comfy_recipe_save 带 ui）、图库默认 200、两个技能注册、离线响应
 node scripts/client-smoke.mjs # 23 项：mock 模块加载器 + react-dom/server，验证槽位注册、首屏渲染、样式前缀、布局几何、框选命中、根容器不脱离文档流
 node scripts/recipe-check.mjs # 29 项：配方读写、slim 视图、ui 校验前置、保存不改 workflow
 node scripts/ui-check.mjs     # 58 项：deriveUi / normalizeUi / validateAgainstUi 纯函数，含 59 份配方 ui 与 provider 约束一致性

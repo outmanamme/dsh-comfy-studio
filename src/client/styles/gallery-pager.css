@@ -1,0 +1,15 @@
+/* 图库分页条吸底（2026-11-22）。
+ *
+ * 抽屉的可视区常常只剩 100px 上下（顶部还有搜索 / 筛选 / 分组三行工具栏），
+ * 分页条排在网格之后，用户得先滚到内容末尾才点得到「下一页」——以前那次滚动还会
+ * 落进虚拟列表的空白区（分页白屏事故的伴生现象）。
+ *
+ * sticky 让它在滚动时贴在抽屉底部，翻页按钮始终可点；.cfs-gwrap 预留同等高度，
+ * 滚动到末尾时最后一格不会被它压住。
+ *
+ * 单独成段而不是改 gallery.css：那 12 个旧段与 client.js 有逐字节对照
+ * （test/client/m4b5-styles.test.mjs），新增覆盖层必须排在它们之后。
+ */
+.cfs-gwrap{padding-bottom:46px}
+.cfs-pager{position:sticky;bottom:0;z-index:3;
+  background:var(--cfs-surface);border-top:1px solid var(--cfs-border);padding:6px 0}

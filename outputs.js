@@ -6,15 +6,41 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 
 const SUBDIR = { image: 'images', video: 'videos' };
 const META_SUBDIR = '.meta';
 /** 侧车名就是产物 stem：只允许这些字符，免得拼出目录穿越。 */
 const SAFE_STEM = /^[A-Za-z0-9._-]{1,128}$/;
 
+/**
+ * 产物根目录：默认 <stateDir>/outputs；config.json 写了 outputDir 就以它为准。
+ *
+ * 图库、侧车、级联删除、提交落盘全走这一个函数，改一处就整体搬走。
+ * 每次调用都读盘会让图库扫描变成磁盘风暴，所以按 config.json 的 mtime 缓存。
+ */
+const OUTPUT_ROOT_CACHE = new Map();
+
+function configuredOutputRoot(stateDir) {
+  const base = String(stateDir ?? '');
+  const configPath = join(base, 'config.json');
+  let stamp;
+  try { stamp = statSync(configPath).mtimeMs; } catch { return undefined; }
+  const hit = OUTPUT_ROOT_CACHE.get(base);
+  if (hit !== undefined && hit.stamp === stamp) return hit.root;
+  let root;
+  try {
+    // 记事本/PowerShell 5.1 写出来的 UTF-8 带 BOM，JSON.parse 会直接抛，必须剥掉。
+    const own = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+    const custom = own !== null && typeof own === 'object' && typeof own.outputDir === 'string' ? own.outputDir.trim() : '';
+    if (custom !== '') root = resolve(custom);
+  } catch { /* 坏配置按默认走，不能因为一行 JSON 让图库起不来 */ }
+  OUTPUT_ROOT_CACHE.set(base, { stamp, root });
+  return root;
+}
+
 export function outputsDir(stateDir) {
-  return join(String(stateDir), 'outputs');
+  return configuredOutputRoot(stateDir) ?? join(String(stateDir), 'outputs');
 }
 
 export function metaDir(stateDir) {

@@ -6,16 +6,18 @@
  * a set of agent tools that can build, validate and run graphs, and the
  * comfy-workflow skill that turns a shot description into an assembled graph.
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, createReadStream, unlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, readdirSync, statSync, createReadStream, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { PassThrough, Readable, Writable } from 'node:stream';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { PassThrough, Readable, Writable, pipeline } from 'node:stream';
 
 import {
   ComfyError,
   STATE_DIR,
+  bindOf,
   compactObjectInfo,
+  deriveBind,
   discoverBase,
   freeModels,
   freeSettings,
@@ -23,12 +25,16 @@ import {
   hostToken,
   listJobs,
   listLibrary,
+  libraryEntriesWithGraph,
+  mergeLibraryEntries,
   makeClient,
   mediaKind,
   normalizeWorkflow,
+  normalizeWorkflowBind,
   readLibrary,
   rememberJob,
   requireBase,
+  safeId,
   promptStatusLabel,
   queuePosition,
   STUDIO_CLIENT_ID,
@@ -37,7 +43,10 @@ import {
   resolveRefs,
   saveLibrary,
   gpuInfo,
+  gatewayOnline,
   instances,
+  managedInstance,
+  startupGuide,
   comfyLogPath,
   closeStudioLog,
   lastSubmit,
@@ -50,13 +59,16 @@ import {
   waitForPrompt,
   writeJson,
 } from './comfy.js';
-import { baseWorkflowName, groupRecipes, loadRecipes, readRecipe, runRecipe, saveRecipe, saveRecipeUi, workflowSignature } from './recipes.js';
+import { archiveIdleBundles, applyBind, assertRecipeRebindable, baseWorkflowName, deleteRecipe, groupRecipes, listRecipes, loadRecipes, readRecipe, recipeAliases, recipeFile, recipeId, resolveRecipeRef, runRecipe, saveRecipe, saveRecipeUi, setRecipePinned, workflowSignature } from './recipes.js';
+import { canonicalValue, isVolatileOverride, splitOverrides, stableText } from './params-bundle.js';
+import { countParams } from './signature.js';
 import { deleteOneRecipe, deleteWorkflowWithRecipes } from './studio-deletion.js';
+import { libraryAttribution } from './attribution.js';
 import { GALLERY_MAX_LIMIT, deleteGalleryItem, deleteGalleryItems, isGalleryMedia, isInsideGallery, linkCounts, normalizeDeleteItems, queryGallery, scanGallery, writeMeta } from './gallery.js';
 import { recoverWorkflow } from './recover.js';
 import { submitTracked } from './submit.js';
-import { deleteOutputs, deleteRun, pruneOrphanRuns } from './deletion.js';
-import { promptIdsWithOutputs } from './outputs.js';
+import { deleteOutputs, deleteRun, pruneOrphanRuns, replayTombstones } from './deletion.js';
+import { outputsDir, promptIdsWithOutputs } from './outputs.js';
 import { createMonitor, monitorReply } from './monitor.js';
 import { isTerminalStatus, listRuns, listStaleRuns, markLost, pruneRuns, readRun, recordHistory, recordSubmit, updateRun } from './runs.js';
 import { deriveUi, normalizeUi } from './recipe-ui.js';
@@ -64,7 +76,7 @@ import { h3Prepare, h3Validate } from './recipe-h3.js';
 import { qwenPrepare, qwenValidate } from './recipe-qwen.js';
 
 /**
- * M3-A：16 个工具的 schema 唯一来源是 src/server/tools/registry.ts（构建进 dist/server.js）。
+ * M3-A：18 个工具的 schema 唯一来源是 src/server/tools/registry.ts（构建进 dist/server.js）。
  *
  * 这里用**动态 import + 顶层 await** 取它，而不是静态 import：
  *   - 静态 import 一旦失败（产物没构建、宿主不允许 node:sqlite、路径不对），整个插件
@@ -118,7 +130,7 @@ export const name = 'comfy-studio';
 export const inject = ['tools'];
 
 const PREFIX = '/api/comfy-studio/';
-const OUTPUT_DIR = join(STATE_DIR, 'outputs');
+const OUTPUT_DIR = outputsDir(STATE_DIR);
 const BUNDLED_TEMPLATES = fileURLToPath(new URL('./workflows/', import.meta.url));
 // 迁移后的模板都住在这里（h3/ 子目录也算），必须递归扫才看得见。
 const UNIFIED_TEMPLATES = join(STATE_DIR, 'workflows');
@@ -620,6 +632,16 @@ export function issueTicket(claims = {}) {
   return payload + '.' + mac;
 }
 
+/**
+ * 票据 scope：GET/HEAD 只读，其余方法写。
+ * 这不是装饰——同一条 path 上 GET 与 POST 共存的（queue / library）必须按**本次方法**取 scope，
+ * 否则"只读票"能打写接口，scope 就等于没做。
+ */
+export function needOf(method) {
+  const normalized = String(method ?? 'GET').toUpperCase();
+  return normalized === 'GET' || normalized === 'HEAD' ? 'read' : 'write';
+}
+
 export function verifyTicket(ticket, need) {
   const raw = typeof ticket === 'string' ? ticket.trim() : '';
   const at = raw.lastIndexOf('.');
@@ -1119,8 +1141,17 @@ async function handleStart(req, res) {
   if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
   const { base, config } = await connect(true);
   if (base !== undefined) {
-    sendJson(res, 200, { ok: true, already: true, baseUrl: base, hint: 'ComfyUI 已在线，无需再次启动。' });
-    return;
+    const who = managedInstance(config);
+    // 只有「网关托管」的实例才算无需启动。未托管的实例（手动 python main.py、旧直启残留）
+    // 继续往下走，由 startService 返回 foreign + howTo —— 否则用户点启动只会看到一句
+    // 「已在线」，完全看不出这个实例根本不受管、换载和显存回收都会失败。
+    if (who.managed) {
+      sendJson(res, 200, {
+        ok: true, already: true, managed: true, baseUrl: base, pid: who.recordPid,
+        hint: 'ComfyUI 已在线且由网关托管（归属 pid ' + who.recordPid + '），无需再次启动。',
+      });
+      return;
+    }
   }
   const gpu = gpuInfo();
   const result = await startService(config);
@@ -1312,6 +1343,10 @@ async function handlePrompt(req, res) {
       clientId,
       front: body.front === true,
       waitSeconds: 0,
+      // 队列列表要显示「工作流名-配方名」：名字与签名必须在提交那一刻记进 run 记录。
+      workflowName: typeof body.name === 'string' ? body.name : '',
+      libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
+      workflowSig: workflowSignature(workflow),
     }, {
       client,
       stateDir: STATE_DIR,
@@ -1388,38 +1423,127 @@ async function handleHistory(req, res) {
   sendJson(res, 200, { online: true, promptId: id, status: result.status, error: result.error, files: result.files });
 }
 
+/**
+ * GET view?filename=&subfolder=&type=&w= —— 取 ComfyUI 的产物。
+ *
+ * 顺序：本地 ComfyUI 目录 → 代理落盘缓存 → 回源（带并发闸门，拿到就落盘）。
+ * 前两步是毫秒级，只有这台机器上真正没见过的文件才会碰到 ComfyUI ——
+ * 任务记录里的缩略图与输出预览因此不再受采样期排队影响（实测曾要 2.5-11.5 秒）。
+ */
 async function handleView(req, res) {
   const query = params(req);
   const filename = query.get('filename');
   if (filename === null || filename === '') throw new ComfyError('缺少 filename', 400);
-  const { client } = await connect(false);
-  if (client === undefined) throw new ComfyError('ComfyUI 未运行', 503);
-  // 转发 Range：视频才拖得动进度，也才能边下边播。
+  // 只认单段文件名：分隔符 / 通配符一律拒；localViewPath 里还会再挡一次路径穿越。
+  if (!/^[^\\/:*?"<>|]{1,255}$/.test(filename)) throw new ComfyError(`filename 不合法：${filename}`, 400);
+  const subfolder = query.get('subfolder') ?? '';
+  const type = query.get('type') ?? 'output';
+  const thumbId = viewThumbId(filename, subfolder, type);
+  // output 用 ComfyUI 的递增命名（唯一且内容不变）→ 可以 immutable；
+  // input/temp 会被同名覆盖 → 必须每次回源校验，否则一次错缓存能钉住 7 天。
+  const kindOfType = String(type).trim().toLowerCase();
+  const cacheControl = kindOfType === 'input' || kindOfType === 'temp'
+    ? 'private, max-age=0, must-revalidate'
+    : 'private, max-age=604800, immutable';
+
+  // 1) ComfyUI 自己的目录（output/input/temp）：命中就直读磁盘，不碰 HTTP。
+  const local = localViewPath(filename, subfolder, type);
+  if (local !== undefined) {
+    try {
+      const stat = statSync(local);
+      if (stat.isFile()) {
+        await serveLocalMedia(req, res, local, stat.size, thumbId, local, cacheControl);
+        return;
+      }
+    } catch { /* 不在本地：往下走 */ }
+  }
+
+  // 2) 代理缓存：这台机器上曾经取到过的产物，第二次起不再回源。
+  //    两个前提：本地目录里原本有的文件被删了，就不能再拿旧缓存糊上去；
+  //    缓存本身也有 TTL（ComfyUI 的 temp/input 会复用文件名，永久缓存是错的）。
+  const cached = viewCachePath(filename, subfolder, type);
+  // 「该有却没有」才算产物被删：本地子目录本身存在才成立。只看文件不存在的话，
+  // studioDir 配错一格就会让整个缓存层静默失效（每次回源、写完永不读）。
+  const localGone = local !== undefined && existsSync(dirname(local)) && !existsSync(local);
+  if (!localGone) {
+    try {
+      const stat = statSync(cached);
+      if (stat.isFile() && stat.size > 0 && Date.now() - stat.mtimeMs < VIEW_CACHE_TTL_MS) {
+        await serveLocalMedia(req, res, cached, stat.size, thumbId, cached, cacheControl);
+        return;
+      }
+    } catch { /* 没缓存 */ }
+  }
+
+  // 3) 回源：Range 请求（视频拖进度）原样转发；图片整块取回并落盘。
   const range = req.headers.range;
-  const response = await client.view({ filename, subfolder: query.get('subfolder') ?? '', type: query.get('type') ?? 'output' },
-    range ? {range} : {});
-  if (!response.ok || response.body === null) {
-    sendJson(res, response.status === 200 ? 502 : response.status, { error: `ComfyUI /view 返回 ${response.status}` });
+  const outcome = await withViewSlot(async () => {
+    const { client } = await connect(false);
+    if (client === undefined) return { offline: true };
+    // 注意：这里**不能**给 fetch 挂 AbortSignal.timeout。signal 会一路绑到 body 上，
+    // 流式分支（视频、拖进度）在 15 秒后被一起砍断 —— header 已承诺的长度就短发了。
+    // 超时只包住「整块读图片」这一段，见下面的 withTimeout。
+    const response = await client.view({ filename, subfolder, type }, range ? { range } : {});
+    if (!response.ok || response.body === null) return { failed: response.status };
+    const contentType = response.headers.get('content-type') ?? guessContentType(filename);
+    const encoded = response.headers.get('content-encoding');
+    const uncompressed = encoded === null || encoded === 'identity';
+    // 图片走「整块读完再一次写完」：writeHead 先声明长度再边读边发时，背压/并发时序
+    // 会让 body 比 header 短，Chromium 判 net::ERR_CONTENT_LENGTH_MISMATCH 直接当坏图。
+    if (range === undefined && uncompressed && /^image\//i.test(contentType)) {
+      let bytes;
+      try {
+        bytes = Buffer.from(await withTimeout(response.arrayBuffer(), VIEW_SOURCE_TIMEOUT_MS, 'view body'));
+      } catch {
+        return { readFailed: true };
+      }
+      if (bytes.length > 0 && bytes.length <= VIEW_CACHE_MAX_BYTES) {
+        try {
+          mkdirSync(VIEW_CACHE_DIR, { recursive: true });
+          const tmp = cached + '.' + process.pid + '.' + randomBytes(4).toString('hex') + '.tmp';
+          writeFileSync(tmp, bytes);
+          renameSync(tmp, cached);
+        } catch { /* 缓存写不进去不影响这次响应 */ }
+      }
+      return { bytes, contentType };
+    }
+    return { response, contentType, encoded };
+  });
+
+  if (outcome.offline === true) throw new ComfyError('ComfyUI 未运行', 503);
+  if (outcome.readFailed === true) throw new ComfyError('读取 ComfyUI 产物超时（' + VIEW_SOURCE_TIMEOUT_MS + 'ms）', 504);
+  if (outcome.failed !== undefined) {
+    sendJson(res, outcome.failed === 200 ? 502 : outcome.failed, { error: `ComfyUI /view 返回 ${outcome.failed}` });
     return;
   }
-  const type = response.headers.get('content-type') ?? guessContentType(filename);
-  const length = response.headers.get('content-length');
-  const encoded = response.headers.get('content-encoding');
+  if (outcome.bytes !== undefined) {
+    // 长度取自实际读到的字节，header 与 body 不可能再对不上。
+    res.writeHead(200, {
+      'content-type': outcome.contentType,
+      'content-length': String(outcome.bytes.length),
+      'cache-control': cacheControl,
+    });
+    res.end(outcome.bytes);
+    return;
+  }
+
+  const response = outcome.response;
   const headers = {
-    'content-type': type,
-    'cache-control': 'private, max-age=120',
+    'content-type': outcome.contentType,
+    'cache-control': cacheControl,
     'accept-ranges': response.headers.get('accept-ranges') ?? 'bytes',
   };
   const contentRange = response.headers.get('content-range');
   if (contentRange !== null) headers['content-range'] = contentRange;
+  const length = response.headers.get('content-length');
   // 只有未压缩的响应才能照搬 content-length，否则长度与实际字节不符、浏览器会截断。
-  if (length !== null && (encoded === null || encoded === 'identity')) headers['content-length'] = length;
+  if (length !== null && (outcome.encoded === null || outcome.encoded === 'identity')) headers['content-length'] = length;
   res.writeHead(response.status === 206 ? 206 : 200, headers);
-  const stream = Readable.fromWeb(response.body);
-  // 用户中途关页面/中断几十 MB 视频是常态：没有 error 监听会变成 uncaughtException，打死 DSH 主进程。
-  stream.on('error', () => { try { res.destroy(); } catch { /* 已断开 */ } });
-  res.on('close', () => stream.destroy());
-  stream.pipe(res);
+  // pipeline 而不是 pipe：源结束才 end、任一端出错就双向收尾，不会变成 uncaughtException。
+  pipeline(Readable.fromWeb(response.body), res, (error) => {
+    if (error === null || error === undefined || res.destroyed) return;
+    try { res.destroy(); } catch { /* 已断开 */ }
+  });
 }
 
 async function handleUpload(req, res) {
@@ -1457,8 +1581,185 @@ async function handleLibrarySave(req, res) {
   if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
   const body = (await readBody(req)) ?? {};
   if (!body.workflow || typeof body.workflow !== 'object') throw new ComfyError('缺少 workflow', 400);
-  const entry = saveLibrary(body);
+  // newCopy 走 options 而不是塞进 body：saveLibrary 的 entry 是条目内容，选项是另一回事。
+  // 两种键名都认：工具侧叫 new_copy，画布/浮层的 HTTP 载荷沿用 camelCase。
+  const entry = saveLibrary(body, { newCopy: body.newCopy === true || body.new_copy === true });
   sendJson(res, 200, { ok: true, ...entry });
+}
+
+/**
+ * GET library/attribution —— 每份配方属于哪个工作流 + 每个签名组的主条目。
+ *
+ * 纯转发：读盘、算距离、挑主条目都在 attribution.js（它同时 import comfy.js 与
+ * recipes.js，是这个方向的唯一上层）。这里不缓存 —— 配方与库都是文件，用户刚存完
+ * 就刷新面板，缓存会让归属落后一步。
+ */
+async function handleLibraryAttribution(req, res) {
+  sendJson(res, 200, libraryAttribution());
+}
+
+/**
+ * 磁盘上这份配方原文里有没有 ui 段。
+ *
+ * 为什么要读原文：loadRecipes 的 attachUi **总是**给内存对象补 ui —— 文件没写就按 params
+ * 推导。拿那个 ui 去 saveRecipeUi 等于把推导值固化成用户从没写过的表单定义，
+ * 所以只有原文真有这个键时才补回去。
+ */
+function storedRecipeHasUi(kind, id) {
+  try {
+    const data = JSON.parse(readFileSync(recipeFile(kind, id), 'utf8'));
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) return false;
+    // 新模型把用户改过的表单存在 uiOverride；旧 `ui` 键只在迁移前的文件里出现。
+    const stored = Object.hasOwn(data, 'uiOverride') ? data.uiOverride : (Object.hasOwn(data, 'ui') ? data.ui : undefined);
+    if (stored === undefined) return false;
+    // 原文有 ui 但非法：在写盘之前就抛（normalizeUi 的 400），而不是先重绑再补写失败。
+    normalizeUi(stored);
+    return true;
+  } catch (error) {
+    if (error instanceof ComfyError) throw error;
+    return false;
+  }
+}
+
+/**
+ * 合并时的配方重绑：把归属在 from 名下的配方改挂到 into 上。
+ *
+ * 三件必须做对的事：
+ *  1. **显式传 into 的 id**。saveRecipe 的 workflowId 是三态的：undefined = 沿用磁盘既有值。
+ *     传 undefined 会把旧归属原样留住，合并看起来成功、配方还挂在被删掉的 id 上。
+ *  2. **整份字段带回去**。saveRecipe 是整份 payload 重写：kind / name / workflow 必填，
+ *     bind / params / output / label 漏一个就被洗掉。
+ *  3. **ui 单独补**。saveRecipe 不写 ui（它只负责配方本体），所以原文有 ui 的要在重绑后
+ *     saveRecipeUi 写回；原文没有的（ui 是推导出来的）不写。
+ *
+ * 一次 merge 只算一遍 attribution：要的是「合并前指向 from 的那批配方」。逐条重算会把
+ * 已经改走的那批重新分组，白读一遍盘。
+ */
+function recipeRebinder() {
+  const buckets = new Map();
+  for (const [recipeId, workflowId] of Object.entries(libraryAttribution().map)) {
+    const bucket = buckets.get(workflowId);
+    if (bucket === undefined) buckets.set(workflowId, [recipeId]);
+    else bucket.push(recipeId);
+  }
+  return (fromId, intoId) => {
+    const ids = buckets.get(fromId) ?? [];
+    // bind 属于工作流：合并时先把 from 的参数名映射并进 into，再重绑束。
+    // 顺序不能反 —— 束重绑后 id 由 (into, params) 派生，但参数名能不能落到节点全靠 bind；
+    // 不合并的话，合并完的束参数全部落空（看上去成功，跑起来静默不生效）。
+    // from 已经没有条目时跳过（重试路径），不影响后面的重绑。
+    try {
+      const fromLib = readLibrary(fromId);
+      const fromBind = bindOf(fromLib);
+      if (Object.keys(fromBind).length > 0) {
+        const intoLib = readLibrary(intoId);
+        saveLibrary({
+          id: intoId,
+          name: intoLib.name,
+          note: intoLib.note ?? '',
+          tags: intoLib.tags ?? [],
+          workflow: intoLib.workflow ?? {},
+          bind: { ...bindOf(intoLib), ...fromBind },
+        });
+      }
+    } catch {
+      /* from 已经不在了：重绑照做，bind 以 into 现有为准 */
+    }
+    if (ids.length === 0) return ids;
+    // 先把这批束全读出来并校验 ui：任何一条不合法都在写盘之前失败，不留半途状态。
+    const rows = ids.map((recipeId) => {
+      const recipe = readRecipe(recipeId);
+      return { recipeId, recipe, hasStoredUi: storedRecipeHasUi(recipe.kind, recipeId) };
+    });
+    for (const row of rows) {
+      // 束 id 由「工作流 + 参数」派生：换成 into 之后 id 会变，所以是「在新 id 下写一份，再删旧的」。
+      // 写完再删的顺序不能反：中途失败时最差是两条同内容的束，不会一条都不剩。
+      const saved = saveRecipe({
+        kind: row.recipe.kind,
+        name: row.recipe.name,
+        label: row.recipe.label,
+        params: row.recipe.params,
+        workflowId: intoId,
+        workflow: row.recipe.workflow,
+        h3: row.recipe.h3,
+        qwen: row.recipe.qwen,
+      });
+      if (saved.id !== row.recipeId) {
+        try {
+          deleteRecipe(row.recipeId);
+        } catch {
+          /* 旧束已经不在了：重绑本身已经成功 */
+        }
+      }
+      if (row.hasStoredUi) saveRecipeUi(saved.id, row.recipe.ui);
+    }
+    return ids;
+  };
+}
+
+/**
+ * 合并前的整批预校验：把所有 from 名下会被重绑的配方一次性读出来，全部过 assertRecipeRebindable 与 normalizeUi。
+ *
+ * 为什么必须有这一层：`mergeLibraryEntries` 的校验段只校**等价性**，执行段是「一个 from 接一个」地
+ * 重绑 + 删条目。只看单个 from 的预校验挡不住跨 from 的半途状态 —— from: ['wf-a','wf-b'] 时
+ * wf-a 已经重绑并删掉、轮到 wf-b 才因为某份配方的 bind 含保留名（saveRecipe 抛 400）失败，
+ * 接口回失败，wf-a 却已经没了。所以把「写盘时才会触发的数据校验」整体前移到一个批次里：
+ * 任一条非法就整批 400，一个字节都不写。
+ *
+ * 校验用的就是落盘时那几个函数（saveRecipe 自己调的就是 assertRecipeRebindable，加上 ui 的
+ * normalizeUi），不另写一套规则 —— 否则预校验放过、saveRecipe 当场抛，等于白做。
+ * 曾经这里只查 bind 与 ui，漏掉「workflow 必须非空」（loadRecipes 读得进 {}、saveRecipe 写不出），
+ * 结果与下面的跨 from 半途状态完全同形 —— 所以现在一律走复合校验，不再逐项拼。
+ *
+ * 顺序：这层在等价校验（409）之前。两个都是「整批拒绝、零写入」；同时命中时先报数据错误 ——
+ * 数据本身不合法时，讨论它跟 into 是否等价没有意义。
+ */
+function assertRebindableRecipes(fromIds) {
+  const targets = new Set();
+  for (const raw of Array.isArray(fromIds) ? fromIds : []) {
+    if (typeof raw !== 'string') continue;
+    const id = raw.trim();
+    if (id === '') continue;
+    // 按归一化身份比对：comfy.js 内部会把 from 归到 safeId（'wf-a/' → 'wf-a'）再重绑，
+    // 这里若用原串，'wf-a/' 名下的配方就漏检 —— 预校验报「没事」，执行段照样半途。
+    targets.add(safeId(id));
+  }
+  if (targets.size === 0) return;
+  const map = libraryAttribution().map;
+  for (const [recipeId, workflowId] of Object.entries(map)) {
+    if (!targets.has(workflowId)) continue;
+    const recipe = readRecipe(recipeId);
+    // 复合校验就是 saveRecipe 自己那一份（kind / name / workflow 非空 / bind / output），
+    // 不再在这里拼规则：漏掉任何一条，执行段就会在「前几条 from 已删」之后才炸。
+    assertRecipeRebindable(recipe);
+    // ui 不进 saveRecipe 的 payload，但它会在重绑后由 saveRecipeUi 写回，所以同样要前置校验；
+    // 只在原文真有 ui 键时查（推导出来的 ui 本来就不落盘）。
+    if (storedRecipeHasUi(recipe.kind, recipeId)) normalizeUi(recipe.ui);
+  }
+}
+
+/**
+ * 合并的唯一入口：HTTP 路由与 comfy_workflow_merge 工具都走这里，两条路不可能一条有预校验、
+ * 一条没有（工具直连 mergeLibraryEntries 时同样会踩跨 from 的半途状态）。
+ */
+function mergeWorkflows(from, into) {
+  assertRebindableRecipes(from);
+  return mergeLibraryEntries(from, into, { rebind: recipeRebinder() });
+}
+
+/**
+ * POST library/merge —— 把几条重复的工作流合并成一条。
+ *
+ * 分工：等价校验与删条目在 comfy.js 的 mergeLibraryEntries（它先全量校验再写，variant 整批 409）；
+ * 配方重绑在本文件 —— 这里同时持有 comfy.js 与 recipes.js，而 comfy.js 不许 import recipes.js（成环）。
+ */
+async function handleLibraryMerge(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req, 64 * 1024)) ?? {};
+  if (!Array.isArray(body.from)) throw new ComfyError('缺少 from：要合并掉的工作流 id 数组', 400);
+  if (typeof body.into !== 'string' || body.into.trim() === '') throw new ComfyError('缺少 into：要保留的工作流 id', 400);
+  const result = mergeWorkflows(body.from, body.into);
+  sendJson(res, 200, { ok: true, moved: result.moved, deleted: result.deleted });
 }
 
 async function handleLibraryDelete(req, res) {
@@ -1850,6 +2151,214 @@ function thumbUrlOf(url, width = 320) {
   return url + (url.includes('?') ? '&' : '?') + 'w=' + width;
 }
 
+/* ------------------------------------------------------------------ *
+ * 产物直读 + 代理缓存（M6：任务记录取图不再穿透 ComfyUI）
+ *
+ * 实测（2026-11-22，ComfyUI 正在跑采样时，本机环回）：
+ *   - 一张 747KB 的 png 走 /view 要 11.5 秒；
+ *   - 8 张并发时最小的那张（54KB）也要 2.5 秒，最大的 5 秒；
+ *   - 浏览器 <img> 等不到字节就只画一个白框 —— 用户看到的就是「白图 / 裂图」，
+ *     刷新一次有时又好了，因为那一拍 ComfyUI 的事件循环恰好空着。
+ *
+ * 产物文件本来就在本机磁盘上（<studioDir>/output），直读是毫秒级，也不占
+ * ComfyUI 一分算力。所以这里的顺序是：本地磁盘 → 代理落盘缓存 → 回源（限并发）。
+ * ------------------------------------------------------------------ */
+
+/** base 指向的是不是本机的 ComfyUI：只有本机才允许直读它的磁盘目录。 */
+function isLocalComfyBase(baseUrl) {
+  try {
+    const host = new URL(String(baseUrl)).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * ComfyUI 落盘根（output / input / temp 的上级）；没配置或 ComfyUI 不在本机时返回
+ * undefined，退回代理。为什么要这条校验：baseUrl 指向另一台机器时，本机残留的
+ * studioDir 里可能有同名旧文件 —— 直读会把那张旧图当成产物发出去。
+ */
+let studioDirMemo = { at: 0, dir: undefined, base: undefined };
+function comfyStudioDir() {
+  if (studioDirMemo.dir !== undefined && Date.now() - studioDirMemo.at < 60_000) return studioDirMemo.dir;
+  let dir;
+  try {
+    const conn = resolveConnection();
+    const base = Array.isArray(conn.candidates) && conn.candidates.length > 0 ? conn.candidates[0] : undefined;
+    if (isLocalComfyBase(base) && typeof conn.studioDir === 'string' && conn.studioDir.trim() !== '') {
+      dir = resolve(conn.studioDir.trim());
+    }
+  } catch { /* 没配置：不直读 */ }
+  studioDirMemo = { at: Date.now(), dir };
+  return dir;
+}
+
+/** 在 baseDir 内安全拼接 subfolder/filename：越界（../、绝对路径）一律 undefined。 */
+function safeJoinInside(baseDir, subfolder, filename) {
+  const base = resolve(baseDir);
+  const target = resolve(join(base, String(subfolder ?? ''), String(filename ?? '')));
+  if (target === base || !target.startsWith(base + sep)) return undefined;
+  return target;
+}
+
+/** /view 的 filename+subfolder+type → 本地磁盘路径；type 决定子目录，与 ComfyUI 的约定一致。 */
+function localViewPath(filename, subfolder, type) {
+  const root = comfyStudioDir();
+  if (root === undefined) return undefined;
+  const kind = String(type ?? '').trim().toLowerCase();
+  const sub = kind === 'input' ? 'input' : kind === 'temp' ? 'temp' : 'output';
+  return safeJoinInside(join(root, sub), subfolder, filename);
+}
+
+/**
+ * 代理回源只发生一次：拿到的字节落到 <stateDir>/.viewcache，之后 /view 直读本地。
+ * 键含 type+subfolder+filename，扩展名保留给 content-type 与缩略图判断。
+ */
+const VIEW_CACHE_DIR = join(STATE_DIR, '.viewcache');
+/** 超过这个体积不做内存中转缓存：几十 MB 的视频首次仍走流式 + Range。 */
+const VIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+function viewCachePath(filename, subfolder, type) {
+  const key = createHash('sha256')
+    .update(String(type ?? 'output') + '|' + String(subfolder ?? '') + '|' + String(filename ?? ''))
+    .digest('hex').slice(0, 24);
+  const ext = extname(String(filename ?? '')).toLowerCase().replace(/[^.a-z0-9]/g, '');
+  return join(VIEW_CACHE_DIR, key + (ext === '' ? '.bin' : ext));
+}
+
+/** 给一个 promise 加超时；定时器一定被清掉，不会因为提前完成而泄漏。 */
+async function withTimeout(promise, ms, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(label + ' 超过 ' + ms + 'ms')), ms);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 同一个产物在缓存与直读两条路径上共用一个缩略图槽位。 */
+function viewThumbId(filename, subfolder, type) {
+  return 'view-' + createHash('sha256')
+    .update(String(type ?? 'output') + '|' + String(subfolder ?? '') + '|' + String(filename ?? ''))
+    .digest('hex').slice(0, 24);
+}
+
+/**
+ * 发一个本地媒体文件：可选缩略图（w=）、Range、长缓存。
+ *
+ * 产物文件名唯一且内容永不改写（ComfyUI 递增编号），所以可以直接 immutable；
+ * 原来 /view 只给 120 秒，等于每次展开详情都重新拉一遍原图。
+ */
+async function serveLocalMedia(req, res, file, size, thumbId, thumbSource, cacheControl) {
+  // 只有「文件名唯一且内容不变」的产物才配 immutable；input/temp 会被同名覆盖，
+  // 那边必须回源校验，否则一次错缓存能让用户 7 天看不到新图。
+  const cache = typeof cacheControl === 'string' && cacheControl !== ''
+    ? cacheControl
+    : 'private, max-age=604800, immutable';
+  const query = params(req);
+  const widthRaw = (query.get('w') ?? '').trim();
+  if (widthRaw !== '') {
+    const width = Number(widthRaw);
+    if (Number.isFinite(width) && width > 0) {
+      const thumb = await ensureThumbForOutput(thumbId, thumbSource ?? file, Math.min(Math.trunc(width), 1600));
+      if (thumb !== undefined) {
+        res.writeHead(200, {
+          'content-type': 'image/webp',
+          'content-length': String(thumb.bytes),
+          'cache-control': cache,
+          'x-cfs-thumb': thumb.cached === true ? 'hit' : 'miss',
+        });
+        pipeline(createReadStream(thumb.path), res, () => {});
+        return;
+      }
+    }
+  }
+  const total = size;
+  const requested = req.headers?.range;
+  const range = parseRange(requested, total);
+  if (range === null) {
+    const body = JSON.stringify({ error: `Range ${String(requested)} 超出文件大小 ${total}`, size: total });
+    res.writeHead(416, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-range': `bytes */${total}`,
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(body);
+    return;
+  }
+  const start = range === undefined ? 0 : range.start;
+  const end = range === undefined ? total - 1 : range.end;
+  const headers = {
+    'content-type': guessContentType(file),
+    'accept-ranges': 'bytes',
+    'cache-control': cache,
+    'content-length': String(Math.max(0, end - start + 1)),
+  };
+  if (range !== undefined) headers['content-range'] = `bytes ${start}-${end}/${total}`;
+  res.writeHead(range === undefined ? 200 : 206, headers);
+  if (total === 0) {
+    res.end();
+    return;
+  }
+  pipeline(createReadStream(file, { start, end }), res, (error) => {
+    if (error === null || error === undefined || res.destroyed) return;
+    try { res.destroy(); } catch { /* 已断开 */ }
+  });
+}
+
+/**
+ * 回源的并发闸门：ComfyUI 忙时一次只会往前推一两个请求。
+ * 十几个 <img> 一起打进去不是更快，是一起排队 —— 实测 8 并发总耗时 5 秒，
+ * 全部落在同一批 ComfyUI 事件循环空档上。
+ */
+const VIEW_PARALLEL = 2;
+/** 回源单次下载的总时长上限（含 body）：超时回 504，而不是无限占着槽位。 */
+const VIEW_SOURCE_TIMEOUT_MS = 15_000;
+/** 排队等槽的上限：等太久不如让前端自己重试（重试那一次往往已经进了本地/缓存）。 */
+const VIEW_WAIT_TIMEOUT_MS = 12_000;
+/** 代理缓存 TTL（7 天）：temp/input 会复用文件名，永久缓存是错的。 */
+const VIEW_CACHE_TTL_MS = 7 * 24 * 3600_000;
+let viewRunning = 0;
+const viewWaiting = [];
+async function withViewSlot(task) {
+  if (viewRunning >= VIEW_PARALLEL) {
+    const got = await new Promise((release) => {
+      let settled = false;
+      const entry = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        release('slot');
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        // 超时的等待者必须把自己从队列里摘掉，否则它会在槽位释放时白白吃掉一个名额。
+        const at = viewWaiting.indexOf(entry);
+        if (at >= 0) viewWaiting.splice(at, 1);
+        release('timeout');
+      }, VIEW_WAIT_TIMEOUT_MS);
+      timer.unref?.();
+      viewWaiting.push(entry);
+    });
+    if (got === 'timeout') throw new ComfyError('取图排队超时（ComfyUI 正忙）：稍后重试这一张即可', 504);
+  }
+  viewRunning += 1;
+  try {
+    return await task();
+  } finally {
+    viewRunning -= 1;
+    const next = viewWaiting.shift();
+    if (next !== undefined) next();
+  }
+}
+
 /** 按 taskId 直接回放落盘产物；视频必须支持 Range，否则进度条拖不动。 */
 async function handleOutput(req, res) {
   const query = params(req);
@@ -1871,63 +2380,8 @@ async function handleOutput(req, res) {
     sendJson(res, 404, { error: `找不到任务 ${taskId} 的产物`, checked: found.dirs });
     return;
   }
-  // 缩略图：w 存在才走这条分支，且只在验签/id 白名单/findOutput 都过了之后。
-  // 缩略图很小，不切 Range（整块发 + 长缓存），原图路径一行未改。
-  const widthRaw = (query.get('w') ?? '').trim();
-  if (widthRaw !== '') {
-    const width = Number(widthRaw);
-    if (Number.isFinite(width) && width > 0) {
-      const thumb = await ensureThumbForOutput(taskId, found.file, Math.min(Math.trunc(width), 1600));
-      if (thumb !== undefined) {
-        res.writeHead(200, {
-          'content-type': 'image/webp',
-          'content-length': String(thumb.bytes),
-          'cache-control': 'private, max-age=86400',
-          'x-cfs-thumb': thumb.cached === true ? 'hit' : 'miss',
-        });
-        createReadStream(thumb.path).pipe(res);
-        return;
-      }
-    }
-  }
-  const total = found.size;
-  const requested = req.headers?.range;
-  const range = parseRange(requested, total);
-  if (range === null) {
-    const body = JSON.stringify({ error: `Range ${String(requested)} 超出文件大小 ${total}`, size: total });
-    res.writeHead(416, {
-      'content-type': 'application/json; charset=utf-8',
-      'content-range': `bytes */${total}`,
-      'content-length': Buffer.byteLength(body),
-    });
-    res.end(body);
-    return;
-  }
-  const start = range === undefined ? 0 : range.start;
-  const end = range === undefined ? total - 1 : range.end;
-  const headers = {
-    'content-type': guessContentType(found.file),
-    'accept-ranges': 'bytes',
-    'cache-control': 'private, max-age=300',
-    'content-length': String(Math.max(0, end - start + 1)),
-  };
-  if (range !== undefined) headers['content-range'] = `bytes ${start}-${end}/${total}`;
-  res.writeHead(range === undefined ? 200 : 206, headers);
-  if (total === 0) {
-    res.end();
-    return;
-  }
-  const stream = createReadStream(found.file, { start, end });
-  // 用户中途关页面/拖进度是常态：没有 error 监听会变成 uncaughtException。
-  stream.on('error', () => {
-    try {
-      res.destroy();
-    } catch {
-      /* 已断开 */
-    }
-  });
-  if (typeof res.on === 'function') res.on('close', () => stream.destroy());
-  stream.pipe(res);
+  // 缩略图（w=）+ Range + 长缓存：与 /view 共用同一条本地直发路径。
+  await serveLocalMedia(req, res, found.file, found.size, taskId, found.file);
 }
 
 async function handleJobs(req, res) {
@@ -1946,22 +2400,78 @@ function kindParam(query) {
   return raw;
 }
 
-/** GET recipes?kind= —— 创作台左栏：只回元数据 + ui，不带 workflow（59 份配方带图有几十 MB）。 */
-async function handleRecipes(req, res) {
-  const items = loadRecipes({ kind: kindParam(params(req)), slim: true });
-  // 两级视图：groups 是 base 工作流（工作流是本体，配方是它下面的预置参数版本）；
-  // items 保持扁平，旧客户端与工具调用不受影响。
-  sendJson(res, 200, { items, groups: groupRecipes(items) });
+/**
+ * GET recipes?kind=&name=&workflowId=&pinned=&exact=&limit=&offset=
+ * 创作台左栏：参数束列表（不再带节点图——图在工作流库里，束只引用 workflowId）。
+ * name 是对 id / name / label / aliases 的模糊匹配；exact=1 时要求唯一命中。
+ */
+/**
+ * 归档节流：GET recipes 是面板最热的请求，不能每次都扫一遍全部束。
+ * 一小时一次足够 —— 归档判据是 30 天，早一小时晚一小时没有区别。
+ */
+let lastArchiveMs = 0;
+function maybeArchiveIdleBundles() {
+  if (Date.now() - lastArchiveMs < 3600_000) return;
+  lastArchiveMs = Date.now();
+  try {
+    archiveIdleBundles(30);
+  } catch {
+    /* 归档失败不该让列表接口失败 */
+  }
 }
 
-/** POST recipe {id} —— 切到某份配方时取完整内容（含 workflow，供表单回填与复现）。 */
+async function handleRecipes(req, res) {
+  const query = params(req);
+  // 归档是写盘动作（把束文件移到 recipes/_trash），不能挂在读接口上：
+  // 以前 GET recipes 每小时会自动移一次文件，而全仓没有恢复入口（归档后新旧 id 都 404）。
+  // 现在只在这个显式开关下执行。
+  if (query.get('archive') === '1') {
+    try {
+      archiveIdleBundles(30);
+    } catch {
+      /* 归档失败不该让列表失败 */
+    }
+  }
+  const rawName = (query.get('name') ?? query.get('q') ?? '').trim();
+  const rawPinned = (query.get('pinned') ?? '').trim();
+  const options = {
+    kind: kindParam(query),
+    ...(rawName === '' ? {} : { name: rawName }),
+    ...(rawPinned === '' ? {} : { pinned: rawPinned === '1' || rawPinned === 'true' }),
+    ...((query.get('workflowId') ?? '').trim() === '' ? {} : { workflowId: query.get('workflowId').trim() }),
+    exact: query.get('exact') === '1' || query.get('exact') === 'true',
+    limit: positiveIntParam(query, 'limit', 200, 500),
+    offset: positiveIntParam(query, 'offset', 0, 100000),
+  };
+  const { items, total, errors } = listRecipes(options);
+  // 列表必须带 bind 与派生 ui：前端拿它直接渲染表单与「这个参数落到哪个节点」，
+  // 否则每条束都要再 POST recipe 一次（19 条 = 19 次往返）。ui=0 可显式关掉。
+  const withUi = query.get('ui') !== '0';
+  const bindCache = new Map();
+  const rows = items.map((item) => {
+    const bind = bindOfWorkflow(item.workflowId, bindCache);
+    if (!withUi) return { ...item, bind };
+    try {
+      const full = readRecipe(item.id);
+      return { ...item, bind: Object.keys(bind).length > 0 ? bind : full.bind, ui: full.ui };
+    } catch {
+      return { ...item, bind };
+    }
+  });
+  // 两级视图：groups 是工作流本体，items 是参数束（扁平，旧客户端不受影响）。
+  // errors 必须一起交出去：以前 HTTP 只回 items/total，坏文件在面板上完全不可见
+  // （工具侧有 errors，两个入口对同一批坏数据的说法不一致）。
+  sendJson(res, 200, { items: rows, total, errors, groups: groupRecipes(rows) });
+}
+
+/** POST recipe {id|recipe} —— 切到某条束时取完整内容（含工作流图、bind、ui，供表单回填与复现）。 */
 async function handleRecipe(req, res) {
   if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
   const body = (await readBody(req, 256 * 1024)) ?? {};
-  const id = typeof body.id === 'string' ? body.id.trim() : '';
-  if (id === '') throw new ComfyError('需要 id：要读哪一份配方', 400);
-  // 未知 id 由 readRecipe 抛 ComfyError(404)「找不到配方 X」，与 templates 的 404 同一套话术。
-  sendJson(res, 200, readRecipe(id));
+  const ref = (typeof body.id === 'string' ? body.id.trim() : '') || (typeof body.recipe === 'string' ? body.recipe.trim() : '');
+  if (ref === '') throw new ComfyError('需要 id：要读哪一条参数束', 400);
+  // ref 可以是 id、完整名称或唯一模糊名；未知由 resolveRecipeRef 抛 404 / 多命中的 400。
+  sendJson(res, 200, resolveRecipeRef(ref));
 }
 
 /**
@@ -2008,7 +2518,7 @@ export function recordRunMeta({ stateDir, taskId, recipe, kind, params, files, s
     : (recipe !== null && typeof recipe === 'object' && typeof recipe.id === 'string' ? recipe.id.trim() : '');
   const meta = recipeRunMeta({ taskId, recipe: recipeId, kind, params, files, startedAt, elapsed });
   try {
-    return { meta, file: writeMeta(join(stateDir, 'outputs', '.meta'), meta) };
+    return { meta, file: writeMeta(join(outputsDir(stateDir), '.meta'), meta) };
   } catch (error) {
     return { meta, error: error instanceof Error ? error.message : String(error) };
   }
@@ -2027,8 +2537,8 @@ async function handleRecipeRun(req, res) {
     && !(Number.isInteger(body.floor_mib) && body.floor_mib >= 0)) {
     throw new ComfyError(`floor_mib 需要是不小于 0 的整数，收到 ${String(body.floor_mib)}`, 400);
   }
-  // 侧车要写配方 id，所以字符串 id 先读出来：未知 id 也在建连之前就以 404 失败。
-  const recipe = typeof ref === 'string' ? readRecipe(ref.trim()) : ref;
+  // 侧车要写束 id，所以字符串引用先解析出来：未知 id / 多命中都在建连之前失败。
+  const recipe = typeof ref === 'string' ? resolveRecipeRef(ref.trim()) : ref;
 
   // 运行记录要的是**真正入队**的那张图：runRecipe 内部会按 H3/Qwen 钩子改工作流
   // （秒转帧、参考图上传接线），所以用代理 client 在 submit 那一层取值，
@@ -2115,67 +2625,75 @@ async function handleRecipeRun(req, res) {
 }
 
 /**
- * POST recipe/save {id?, kind, name, label, workflow?, bind?, params?, ui?, output}
+ * 参数束保存的唯一实现：HTTP POST /recipe/save 与工具 comfy_recipe_save 都调它。
  *
- * 两种语义：
- *  - 带 workflow：按 kind + name 落一份配方（id 由 kind+name 派生），若同时带 ui 再走
- *    saveRecipeUi —— 旧 saveRecipe 是整份重写，会把 ui 丢掉，所以 ui 只能单独写。
- *  - 只给 id + ui：当成「只改这份配方的表单」，saveRecipeUi 只动 ui 段，workflow / params
- *    字节一个不变。
- * ui 一律先过 normalizeUi：非法 ui 在写任何文件之前就以 400 失败。
- */
-/**
- * 配方保存的唯一实现：HTTP POST /recipe/save 与工具 comfy_recipe_save 都调它。
+ * 新模型（2026-11-24）：
+ *  - 束只存「工作流引用 + 结构性参数」，不存节点图、不存 bind；
+ *  - 只给 workflowId：直接挂到那条工作流（结构由工作流自己冻结）；
+ *  - 给 workflow 图：先 saveLibrary 拿一条工作流（同结构复用、结构变了新建），再建束；
+ *  - 参数组合撞上已有束时 saveRecipe 会返回既有那条（matched:true），名字进 aliases。
  *
- * 两条入口的差别只允许是「回执怎么拼」——workflowId 校验、写盘、ui 推导必须同一套，
- * 否则会出现「工具里打错 workflowId 报 404、HTTP 传同一个 id 却静默存下去」这种分叉。
- *
- * @param {{kind?: string, name?: string, label?: string, workflow: object, bind?: object,
- *   params?: object, output?: object, ui?: object, workflowId?: string}} input
- * @returns {{saved: {id: string, kind: string, name: string, path: string}, ui: object, derivedUi: boolean}}
+ * @param {{kind?: string, name?: string, label?: string, params?: object, workflowId?: string,
+ *   workflow?: object, workflowName?: string, bind?: object, output?: object, pinned?: boolean,
+ *   ui?: object, h3?: object, qwen?: object, newCopy?: boolean, new_copy?: boolean}} input
+ * @returns {{saved: object, ui: object, derivedUi: boolean, matched: boolean,
+ *   aliases: string[], warnings: string[], workflowCreated: boolean}}
  */
 export function saveRecipeCore(input = {}) {
   const wanted = typeof input.workflowId === 'string' ? input.workflowId.trim() : '';
+  const hasGraph = input.workflow !== null && typeof input.workflow === 'object' && Object.keys(input.workflow).length > 0;
+  // 落盘一律存**规范 id**：wf-<签名> / 裸签名 / 库 id / 模板 id 四种写法要收敛成一个字符串，
+  // 否则同一归属会变成多个不同的 workflowId，按 workflowId 分组的视图就挂不上。
+  let canonicalWorkflowId = '';
   if (wanted !== '') {
     let found;
     try {
       found = readWorkflow(wanted);
     } catch (error) {
-      // 只把「找不到」改写成 404；模板 JSON 解析失败之类原样抛，别伪装成 404 掩盖真因。
       if (error instanceof ComfyError && error.status === 404) {
         throw new ComfyError('找不到工作流 ' + wanted + '：workflowId 要用库 id、模板 id 或 wf-<签名>', 404);
       }
       throw error;
     }
-    const wantSig = workflowSignature(found.workflow);
-    const gotSig = workflowSignature(input.workflow);
-    if (wantSig !== gotSig) {
-      throw new ComfyError('配方的结构签名 ' + gotSig + ' 与工作流 ' + wanted + ' 的 ' + wantSig + ' 不一致', 400);
+    if (hasGraph && workflowSignature(found.workflow) !== workflowSignature(input.workflow)) {
+      throw new ComfyError(
+        '参数束不存图：传了 workflow 就必须与工作流 ' + wanted + ' 结构一致（当前结构不同）。'
+        + '要基于另一张图建束，就不传 workflowId，或先单独保存那张工作流',
+        400,
+      );
     }
+    canonicalWorkflowId = typeof found.id === 'string' && found.id !== '' ? found.id : wanted;
   }
-  // ui 先规范化再做任何写入：坏 ui 不该留下半份配方。
+  // ui 先规范化再做任何写入：坏 ui 不该留下半份束。
   const explicitUi = input.ui === undefined || input.ui === null ? undefined : normalizeUi(input.ui);
   const saved = saveRecipe({
     kind: input.kind,
     name: input.name,
     label: input.label,
-    workflow: input.workflow,
-    bind: input.bind ?? {},
     params: input.params,
-    output: input.output,
+    ...(canonicalWorkflowId === '' ? {} : { workflowId: canonicalWorkflowId }),
+    // 只在没有 workflowId 时才把图交下去：saveRecipe 会顺手存成一条工作流。
+    ...(hasGraph && canonicalWorkflowId === '' ? { workflow: input.workflow } : {}),
+    ...(typeof input.workflowName === 'string' && input.workflowName.trim() !== '' ? { workflowName: input.workflowName } : {}),
+    ...(input.bind === undefined ? {} : { bind: input.bind }),
+    ...(input.output === undefined ? {} : { output: input.output }),
+    ...(typeof input.pinned === 'boolean' ? { pinned: input.pinned } : {}),
+    ...(explicitUi === undefined ? {} : { ui: explicitUi }),
+    ...(input.h3 === undefined ? {} : { h3: input.h3 }),
+    ...(input.qwen === undefined ? {} : { qwen: input.qwen }),
+    newCopy: input.newCopy === true || input.new_copy === true || input.workflowMode === 'new',
   });
-  // 不传 ui 就按配方推导：两条入口同一行为。HTTP 以前不推导，从面板存出来的配方
-  // 因此在创作台里没有表单定义，只能用工作流模式打开。
-  const effectiveUi = explicitUi ?? normalizeUi(deriveUi({
-    kind: input.kind,
-    name: input.name,
-    workflow: input.workflow,
-    bind: input.bind ?? {},
-    params: input.params,
-    output: input.output,
-  }));
-  saveRecipeUi(saved.id, effectiveUi);
-  return { saved, ui: effectiveUi, derivedUi: explicitUi === undefined };
+  // 不传 ui 就按工作流 bind + 参数推导：两条入口同一行为。
+  const full = readRecipe(saved.id);
+  return {
+    saved: { id: saved.id, kind: saved.kind, name: saved.name, path: saved.path, workflowId: saved.workflowId },
+    ui: full.ui,
+    derivedUi: explicitUi === undefined,
+    matched: saved.matched,
+    aliases: saved.aliases,
+    warnings: saved.warnings,
+    workflowCreated: saved.workflowCreated,
+  };
 }
 
 async function handleRecipeSave(req, res) {
@@ -2184,25 +2702,99 @@ async function handleRecipeSave(req, res) {
   const ui = body.ui === undefined || body.ui === null ? undefined : normalizeUi(body.ui);
   const id = typeof body.id === 'string' ? body.id.trim() : '';
   const hasWorkflow = Boolean(body.workflow) && typeof body.workflow === 'object' && Object.keys(body.workflow).length > 0;
-  if (!hasWorkflow) {
-    if (id === '') throw new ComfyError('需要 workflow（新建配方）或 id + ui（只改已有配方）', 400);
-    if (!ui) throw new ComfyError('只改已有配方时也需要 ui', 400);
-    sendJson(res, 200, saveRecipeUi(id, ui));
+  const hasParams = body.params !== undefined && body.params !== null;
+  // 只给 id + ui：改表单，束的参数与归属一个字节都不动。
+  if (!hasWorkflow && !hasParams && id !== '') {
+    if (!ui) throw new ComfyError('只改已有参数束时也需要 ui', 400);
+    sendJson(res, 200, { saved: true, ...saveRecipeUi(id, ui) });
     return;
   }
-  // 与工具同一条实现：body.workflowId 也在这里断言，不再是「HTTP 传了也不理」。
-  const { saved } = saveRecipeCore({
+  const result = saveRecipeCore({
     kind: body.kind,
     name: body.name,
     label: body.label,
-    workflow: body.workflow,
-    bind: body.bind,
     params: body.params,
+    workflow: body.workflow,
+    workflowName: body.workflowName,
+    bind: body.bind,
     output: body.output,
+    pinned: body.pinned,
     ui,
     workflowId: body.workflowId,
+    workflowMode: body.workflowMode,
+    newCopy: body.newCopy === true || body.new_copy === true,
   });
-  sendJson(res, 200, { saved: true, id: saved.id, kind: saved.kind, name: saved.name });
+  sendJson(res, 200, {
+    saved: true,
+    ...result.saved,
+    matched: result.matched,
+    aliases: result.aliases,
+    warnings: result.warnings,
+    workflowCreated: result.workflowCreated,
+    derivedUi: result.derivedUi,
+    ui: result.ui,
+  });
+}
+
+/** POST recipe/pin {id, pinned} —— 固定/取消固定一条束（未固定的长期不用会被归档）。 */
+async function handleRecipePin(req, res) {
+  if (crossSite(req)) throw new ComfyError('拒绝跨站请求', 403);
+  const body = (await readBody(req, 64 * 1024)) ?? {};
+  const id = typeof body.id === 'string' ? body.id.trim() : '';
+  if (id === '') throw new ComfyError('需要 id：要固定哪一条参数束', 400);
+  if (typeof body.pinned !== 'boolean') throw new ComfyError('需要 pinned：true 固定 / false 取消', 400);
+  sendJson(res, 200, { ok: true, ...setRecipePinned(id, body.pinned) });
+}
+
+/**
+ * 某条工作流的节点 id 集合（bind 目标校验用）。cache 让同一批列表只读一次盘。
+ */
+function workflowNodeIds(workflowId, cache = new Map()) {
+  const key = String(workflowId ?? '');
+  if (cache.has(key)) return cache.get(key);
+  let ids = new Set();
+  if (key !== '') {
+    try {
+      ids = new Set(Object.keys(readLibrary(key).workflow ?? {}));
+    } catch {
+      ids = new Set();
+    }
+  }
+  cache.set(key, ids);
+  return ids;
+}
+
+/** 把 wf-<签名> / 裸签名 / 库 id / 模板 id 收敛成库 id；认不出来就原样返回（过滤为空比抛错好）。 */
+function canonicalWorkflowRef(ref) {
+  const text = typeof ref === 'string' ? ref.trim() : '';
+  if (text === '') return '';
+  try {
+    const found = readWorkflow(text);
+    return typeof found.id === 'string' && found.id !== '' ? found.id : text;
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * 某条工作流的 bind（参数名 → 节点输入）。没有显式 bind 时按节点 widget 自动推导，
+ * 保证「刚存进来的工作流」也能直接开参数束跑。cache 让同一批列表只读一次盘。
+ */
+function bindOfWorkflow(workflowId, cache = new Map()) {
+  const key = String(workflowId ?? '');
+  if (cache.has(key)) return cache.get(key);
+  let bind = {};
+  if (key !== '') {
+    try {
+      const entry = readLibrary(key);
+      const explicit = bindOf(entry);
+      bind = Object.keys(explicit).length > 0 ? explicit : deriveBind(entry.workflow ?? {});
+    } catch {
+      bind = {};
+    }
+  }
+  cache.set(key, bind);
+  return bind;
 }
 
 /**
@@ -2775,8 +3367,9 @@ async function handleRuns(req, res) {
     limit = Number(rawLimit);
     if (!Number.isFinite(limit) || limit < 0) throw new ComfyError(`limit 需要是不小于 0 的数字，收到 ${rawLimit}`, 400);
   }
-  // 点开「运行记录」时值得多等一小会儿：对账跑完，失效的条目才会当场变成「已失效」。
-  await Promise.race([reconcileRuns(), sleep(1500)]);
+  // 对账只等半秒：它跑完时失效条目才会当场变成「已失效」，但让整张列表
+  // 一直干等 1.5 秒才是「点开任务记录卡一下」的主因，剩下的结果下一拍再说。
+  await Promise.race([reconcileRuns(), sleep(500)]);
   sendJson(res, 200, listRuns(STATE_DIR, {
     limit,
     status: optionalQuery(query, 'status'),
@@ -2834,6 +3427,10 @@ export const ROUTES = [
   ['GET', 'library', handleLibrary],
   ['POST', 'library', handleLibrarySave],
   ['POST', 'library/delete', handleLibraryDelete],
+  // library/attribution 是**新 path**（只声明 GET）：同 path 的第二个方法要写进同一条
+  // path 的合并表里，另起一行会被判重复注册、整条丢掉。
+  ['GET', 'library/attribution', handleLibraryAttribution],
+  ['POST', 'library/merge', handleLibraryMerge],
   ['GET', 'templates', handleTemplates],
   ['POST', 'template/delete', handleTemplateDelete],
   ['GET', 'workflows', handleWorkflows],
@@ -2841,6 +3438,7 @@ export const ROUTES = [
   ['POST', 'recipe', handleRecipe],
   ['POST', 'recipe/run', handleRecipeRun],
   ['POST', 'recipe/save', handleRecipeSave],
+  ['POST', 'recipe/pin', handleRecipePin],
   ['POST', 'recipe/delete', handleRecipeDelete],
   ['GET', 'gallery', handleGallery],
   ['POST', 'gallery/delete', handleGalleryDelete],
@@ -2885,17 +3483,20 @@ function toFetchDispatch(handlers, suffix) {
   for (const [method, handler] of handlers) routes.set(method, toRoute(handler, method));
   const guarded = !PUBLIC_SUFFIXES.has(String(suffix ?? ''));
   return async (request) => {
-    const route = routes.get((request.method ?? 'GET').toUpperCase());
-    if (route === undefined) return jsonResponse(405, { error: '只支持 ' + [...routes.keys()].join(' / ') });
-    // 每请求求值：authMode 是排障开关，改配置不该要求重载插件。
+    const method = String(request.method ?? 'GET').toUpperCase();
+    // 顺序：先验票、再判方法。方法表本身是「这个 path 能做什么」的信息，不该免费发给
+    // 未授权的调用方（未声明方法一律先撞 401）。这是有意的 parity 契约变更，见 CHANGELOG。
+    // authMode 每请求求值：它是排障开关，改配置不该要求重载插件。
     const mode = authModeOf();
     if (guarded && mode !== 'off') {
-      const claims = verifyTicket(headerOf(request, 'x-cfs-ticket'), 'write');
+      const claims = verifyTicket(headerOf(request, 'x-cfs-ticket'), needOf(method));
       if (claims === undefined) {
         if (mode !== 'warn') return jsonResponse(401, TICKET_401);
         console.warn('[comfy-studio] 无票请求（authMode=warn，已放行）：' + String(suffix));
       }
     }
+    const route = routes.get(method);
+    if (route === undefined) return jsonResponse(405, { error: '只支持 ' + [...routes.keys()].join(' / ') });
     return route(request);
   };
 }
@@ -2905,36 +3506,65 @@ function toFetchDispatch(handlers, suffix) {
  * cordis 的 effect 挂在 inject fiber 上：任何一条 register 抛错（重复注册最常见）都会让
  * 整个 fiber 回滚，25 条一起消失、面板全 401 —— 正是本次修的故障形态，所以逐条隔离。
  */
-/** 重载重叠窗口的退让时长：旧实例的 disposer 跑完远小于这个量级。 */
-const RETRY_DELAY_MS = 50;
+/**
+ * CFS_CONNECTION_PROBE_MS > 0 时的告警文案（纯函数，便于单测）。
+ *
+ * 默认 0 = 探测一次就定型。打开重探会让插件优先切到 connection.fetch 分支，
+ * 那种请求先过宿主的 connection.admit()，没有 host 认证 cookie 的调用方一律 401
+ * （2026-11-21 修过一次，见提交 3abcc59）。非排障场景应设回 0。
+ */
+export function connectionProbeWarning(budgetMs) {
+  const ms = Number(budgetMs);
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return '[comfy-studio] CFS_CONNECTION_PROBE_MS=' + String(ms) + '：connection 晚注册重探已开启，' +
+    '无 host 认证 cookie 的调用方将收到 401（见 3abcc59）。非排障场景请设回 0。';
+}
 
-function registerRoute(owner, register, label) {
-  // 失败一次就永久放弃，会让重载重叠后的实例丢掉全部路由（面板全 401）；
-  // 所以退一个 tick 再补一次，补不上才真的跳过。
-  let retried = false;
-  const scheduleRetry = () => {
-    if (retried) return;
-    retried = true;
-    const timer = setTimeout(attempt, RETRY_DELAY_MS);
-    timer?.unref?.();
-  };
-  const attempt = () => {
+/** 重载重叠窗口的退避序列：旧实例的 disposer 跑完远小于这个量级。 */
+const RETRY_DELAYS_MS = [50, 200, 800];
+
+/**
+ * 注册一条路由，失败按退避序列补，补满才放弃。
+ *
+ * 为什么不是"补一次就行"：重载重叠窗口里首次注册必然撞重复，补一次只覆盖 50ms 的窗口；
+ * 一次性 reload 里 25+ 条路由的 disposer 队列常常超过它，剩下的 path 就永久丢失（面板全 401）。
+ * 为什么失败的那几次仍然各包一层 effect：cordis 里任何一条 register 抛错都会回滚整个 fiber，
+ * 逐条隔离是硬约束；失败层的 disposer 是 no-op，真正的注册只发生在成功的那一次。
+ *
+ * @param {{ effect: (fn: () => unknown, label: string) => unknown }} owner
+ * @param {() => unknown} register
+ * @param {string} label
+ * @param {{ delaysMs?: number[], onWarn?: (label: string, error: unknown) => void }} [options]
+ */
+export function registerRoute(owner, register, label, options = {}) {
+  const delays = Array.isArray(options.delaysMs) && options.delaysMs.length > 0 ? options.delaysMs : RETRY_DELAYS_MS;
+  const onWarn = typeof options.onWarn === 'function' ? options.onWarn : warnRegister;
+  const attempt = (index) => {
+    let failure;
+    let ok = false;
     try {
       owner.effect(() => {
         try {
-          return register();
+          const dispose = register();
+          ok = true;
+          return dispose === undefined ? () => {} : dispose;
         } catch (error) {
-          warnRegister(label, error);
-          scheduleRetry();
+          failure = error;
           return () => {};
         }
       }, label);
     } catch (error) {
-      warnRegister(label, error);
-      scheduleRetry();
+      failure = error;
     }
+    if (ok) return;
+    if (index + 1 >= delays.length) {
+      onWarn(label, failure);
+      return;
+    }
+    const timer = setTimeout(() => attempt(index + 1), delays[Math.min(index, delays.length - 1)]);
+    timer?.unref?.();
   };
-  attempt();
+  attempt(0);
 }
 
 function registerProbe(owner) {
@@ -2977,8 +3607,8 @@ function registerHttp(owner, connection = owner.get('connection')) {
       try {
         koaRoutes = createKoaFetchHandlersFromRegistry({
           routes: ROUTES,
-          // 旧实现固定按 'write' 校验（toFetchDispatch），这里保持同一语义。
-          verifyTicket: (ticket) => verifyTicket(ticket, 'write'),
+          // 按本次方法取 need（needOf）；?? 'write' 只是兜底，createApp 的 dispatch 总会传。
+          verifyTicket: (ticket, need) => verifyTicket(ticket, need ?? 'write'),
           publicSuffixes: PUBLIC_SUFFIXES,
           // PREFIX 带尾斜杠（'/api/comfy-studio/'），装配器要的是不带尾斜杠的挂载前缀。
           prefix: PREFIX.replace(/\/+$/, ''),
@@ -3037,19 +3667,20 @@ function registerHttp(owner, connection = owner.get('connection')) {
           path,
           handler: async (req, res) => {
             const method = (req.method ?? 'GET').toUpperCase();
+            // 与 fetch 分支同序：先验票、再判方法（未声明方法不再免费暴露方法表）。
+            const mode = authModeOf();
+            if (guarded && mode !== 'off') {
+              const claims = verifyTicket(headerOf(req, 'x-cfs-ticket'), needOf(method));
+              if (claims === undefined && mode !== 'warn') {
+                sendJson(res, 401, TICKET_401);
+                return;
+              }
+            }
             const handler = handlers.get(method);
             if (handler === undefined) {
               // 文案与 fetch 分支的 toFetchDispatch 逐字同形：两种 transport 对调用方没有区别。
               sendJson(res, 405, { error: '只支持 ' + [...handlers.keys()].join(' / ') });
               return;
-            }
-            const mode = authModeOf();
-            if (guarded && mode !== 'off') {
-              const claims = verifyTicket(headerOf(req, 'x-cfs-ticket'), 'write');
-              if (claims === undefined && mode !== 'warn') {
-                sendJson(res, 401, TICKET_401);
-                return;
-              }
             }
             try {
               await handler(req, res);
@@ -3205,7 +3836,7 @@ function tool(def) {
       .then((result) => (result === undefined ? result : toLosslessJson(result))),
   };
   // M3：把 tool() 的**入参原件**挂成不可枚举属性。registry.ts 侧据此取裸 run 与
-  // schema 原件（legacyRunMap），不必把 16 个工具的业务逻辑复制第二份。
+  // schema 原件（legacyRunMap），不必把 18 个工具的业务逻辑复制第二份。
   // 不可枚举：ctx.tools.register 看到的仍是原来的六个字段，序列化/校验都看不见它。
   Object.defineProperty(definition, '__spec', { value: def, enumerable: false, configurable: true });
   return definition;
@@ -3241,6 +3872,9 @@ async function runAndCollect(body, options = {}) {
     origin: options.origin === 'ui' || options.origin === 'gateway' ? options.origin : 'tool',
     source: 'canvas',
     ticketRef: typeof options.ticketRef === 'string' ? options.ticketRef : undefined,
+    workflowName: typeof body.name === 'string' ? body.name : '',
+    libraryId: typeof body.libraryId === 'string' ? body.libraryId : undefined,
+    workflowSig: workflowSignature(workflow),
     waitSeconds: options.waitSeconds === 0
       ? 0
       : Math.max(5, Number.isFinite(options.waitSeconds) ? options.waitSeconds : 60),
@@ -3300,7 +3934,7 @@ export function recipeRunInput(args = {}) {
 }
 
 /**
- * 16 个工具的**裸定义**（含 run），tool() 负责包装成宿主认得的花括号形状。
+ * 18 个工具的**裸定义**（含 run），tool() 负责包装成宿主认得的花括号形状。
  * 这样拆开是为了让 M3 的 src/server/tools/registry.ts 能复用同一批 run 实现
  * （`legacyRunMap()`），而不必把业务逻辑复制一份。
  */
@@ -3312,11 +3946,20 @@ export function toolSet() {
       properties: { refresh: { type: 'boolean', description: '强制重新探测端口，默认 false。' } },
       run: async (args) => {
         const { base, config, client } = await connect(args.refresh === true);
+        const who = managedInstance(config);
         if (client === undefined) {
+          const squatter = who.listeners.length > 0
+            ? `端口 ${who.port} 上还有 pid ${who.listeners.join('、')}，但它不应答 /system_stats：先 comfy_release（只杀归属记录在案的 pid），或 taskkill /PID <pid> /T /F。`
+            : '';
           return {
             status: 'offline',
             online: false,
-            message: `ComfyUI 未监听 ${config.candidates[0]}。调用 comfy_start_service 直接拉起统一实例；路径不对就核对 ~/.dsh/comfy-studio/config.json 里的 studioDir 与 python。`,
+            gateway: gatewayOnline(config),
+            port: who.port,
+            listeners: who.listeners,
+            message: `ComfyUI 未监听 ${config.candidates[0]}。` + squatter
+              + '启动只有一条路：comfy_start_service —— 它先确保 19488 网关在跑，再由网关 spawn main.py（网关没跑时会自动拉起）。',
+            howTo: startupGuide(config),
           };
         }
         const [stats, queue] = await Promise.all([client.systemStats().catch(() => undefined), client.queue().catch(() => undefined)]);
@@ -3324,12 +3967,17 @@ export function toolSet() {
         const running = Array.isArray(queue?.queue_running) ? queue.queue_running.length : 0;
         const pending = Array.isArray(queue?.queue_pending) ? queue.queue_pending.length : 0;
         const gpu = devices.map((d) => `${d.name ?? 'device'} 空闲 ${Math.round((d.vram_free ?? 0) / 1048576)}MB / 共 ${Math.round((d.vram_total ?? 0) / 1048576)}MB`).join('；');
+        const ownership = who.managed
+          ? `网关托管中（归属 pid ${who.recordPid}，root ${who.root ?? '未记录'}）`
+          : `未托管：${who.port} 上有 pid ${who.listeners.join('、')}，但不在网关的归属记录里（多半是手动 python main.py 起的）——comfy_release 不会碰它，显存也无法由网关回收；正确做法是 comfy_release 后走 comfy_start_service`;
         return {
           status: 'online',
           online: true,
+          managed: who.managed,
           baseUrl: base,
-          message: `ComfyUI ${stats?.system?.comfyui_version ?? ''} 在线：${base}；队列 运行 ${running} / 等待 ${pending}${gpu ? `；${gpu}` : ''}`,
-          items: [{ running, pending, gpu: devices }],
+          message: `ComfyUI ${stats?.system?.comfyui_version ?? ''} 在线：${base}；队列 运行 ${running} / 等待 ${pending}${gpu ? `；${gpu}` : ''}；${ownership}`,
+          items: [{ running, pending, gpu: devices, managed: who.managed, listeners: who.listeners }],
+          ...(who.managed ? {} : { howTo: startupGuide(config) }),
         };
       },
     }),
@@ -3340,8 +3988,9 @@ export function toolSet() {
         sample_ms: { type: 'integer', description: '先等这么久（毫秒）再取快照，让新的 tqdm 进度行落盘；默认 0 表示立刻返回缓存快照；上限 5000。' },
         watch_hint: { type: 'boolean', description: 'true 时追加一句中文建议，例如「队列还有 2 个任务」。' },
         prompt_id: { type: 'string', description: '传了就查这个任务的最终状态与产物（含图/视频链接）；不传则看实时快照。' },
+        wait_seconds: { type: 'integer', description: '配合 prompt_id 用：最多等这么多秒，每 2 秒查一次，任务跑完（或失败/查不到）就立刻返回。默认 0 = 只查一次。用它替代自己 sleep：在短超时的执行环境里硬等会把整段代码拖超时。' }
       },
-      timeoutMs: 30000,
+      timeoutMs: 900000,
       // 只有这个工具返回这些字段：监控的形状与别的工具不同，别往共享 schema 里塞假契约。
       outputProperties: {
         summary: { type: 'string' },
@@ -3369,11 +4018,27 @@ export function toolSet() {
           // 等于把一次网络抖动说成任务丢失（I3，与 D-05 的教训相反）。
           let queue = {};
           let queueFailed = false;
-          try { queue = await client.queue(); } catch { queueFailed = true; }
           let entry;
           let historyFailed = false;
-          try { entry = await client.history(pid); } catch { historyFailed = true; }
-          const promptState = resolvePromptStatus(pid, queue, entry === undefined ? {} : { [pid]: entry }, { queueFailed, historyFailed });
+          let promptState;
+          // wait_seconds：在这里等，而不是让调用方 sleep 一个固定秒数。
+          // 实测代价：别的会话用 setTimeout(115s) 硬等，撞上 run_code 的 120s 预算直接超时。
+          const waitSeconds = Number.isInteger(args.wait_seconds) && args.wait_seconds > 0 ? args.wait_seconds : 0;
+          const deadline = Date.now() + waitSeconds * 1000;
+          for (;;) {
+            queue = {};
+            queueFailed = false;
+            entry = undefined;
+            historyFailed = false;
+            try { queue = await client.queue(); } catch { queueFailed = true; }
+            try { entry = await client.history(pid); } catch { historyFailed = true; }
+            promptState = resolvePromptStatus(pid, queue, entry === undefined ? {} : { [pid]: entry }, { queueFailed, historyFailed });
+            // 只有真的还在跑 / 还在排队才继续等：done / unknown / unavailable 都是终局判断。
+            if (waitSeconds === 0) break;
+            if (promptState.status !== 'running' && promptState.status !== 'pending') break;
+            if (Date.now() >= deadline) break;
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+          }
           if (promptState.status === 'unavailable') {
             return {
               status: 'unavailable',
@@ -3430,7 +4095,7 @@ export function toolSet() {
     }),
     tool({
       name: 'comfy_start_service',
-      description: '启动本机统一 ComfyUI（8188，一套实例同时服务 Qwen 图像与 H3 视频）。流程：已在线就直接复用 → 否则直启 python main.py → 轮询到在线。',
+      description: '启动本机统一 ComfyUI（8188，一套实例同时服务 Qwen 图像与 H3 视频）。这是唯一允许的启动入口：已在线就直接复用 → 否则让 19488 网关 spawn 实例；网关没在跑会先把它拉起来。不会再直启 python main.py——那样出来的实例没有归属记录（网关接管不了、显存回收不了），ComfyUI 入口守卫也会拒绝。失败回执带 howTo：该看哪个日志、端口被外来进程占了怎么处理。',
       timeoutMs: 30000,
       run: async () => {
         const config = resolveConnection();
@@ -3558,10 +4223,10 @@ export function toolSet() {
     tool({
       name: 'comfy_build',
       description:
-        '装配并校验工作流。传 workflow 直接规范化（把 "3" 这类引用转成 ["3",0]，自动补布局）；传 spec 则按 {"nodes":[{id,class_type,inputs}],"links":[{"from":"3:0","to":"5.prompt"}]} 组装。返回校验后的 API 格式工作流与错误/提示清单。产物是「工作流」本体：要长期复用就 comfy_workflow_save，要预置参数就基于它 comfy_recipe_save。',
+        '装配并校验工作流。传 workflow 直接规范化（把 "3" 这类引用转成 ["3",0]，自动补布局）；传 spec 则按 {"nodes":[{id,class_type,inputs,ui}],"links":[{"from":"3:0","to":"5.prompt"}]} 组装。返回校验后的 API 格式工作流与错误/提示清单。产物是「工作流」本体：要长期复用就 comfy_workflow_save，要预置参数就基于它 comfy_recipe_save。【节点命名是硬要求】给每个节点的 __ui.title 写这个节点在本图里的用途（如「风格化lora」「人物lora」「正向提示词」「首帧参考」「尺寸控制」），不许留空、不许照抄 class_type：同名 class_type 在一张图里常常有好几个（两条 LoraLoaderModelOnly、三四个 CLIPTextEncode），不写用途，图存下来之后人和 agent 都分不清哪个是哪个。spec 形式把同一对象放在 nodes[].ui。',
       properties: {
-        workflow: { type: 'object', description: 'API 格式工作流对象（节点 id → {class_type, inputs}）。' },
-        spec: { type: 'object', description: '简化装配描述：nodes + links。' },
+        workflow: { type: 'object', description: 'API 格式工作流对象（节点 id → {class_type, inputs, __ui}）。__ui 写 {title, x, y}：title 是节点用途名，必须每个节点都给。' },
+        spec: { type: 'object', description: '简化装配描述：nodes + links。nodes[].ui 与 workflow 的 __ui 同形（{title,x,y}），按用途命名。' },
         validate: { type: 'boolean', description: '是否对照在线节点库强校验，默认 true。' },
       },
       run: async (args) => {
@@ -3573,10 +4238,21 @@ export function toolSet() {
         // 悬空链接、环形依赖）始终跑。以前这个参数完全没接进链路，true/false/缺省返回逐字节
         // 相同、verified 恒 true（D-09）。
         const wantValidate = args.validate !== false;
-        const { workflow, report } = await prepareWorkflow(
+        // 返回给调用方的是 normalized，不是 prepareWorkflow 的 workflow：后者是 stripEditorFields
+        // 过的「提交体」（__ui / 注释全剥），拿它接着去 comfy_workflow_save 就等于把节点用途名丢掉。
+        // normalized 带 __ui.title 与自动布局，才是下一步要写进库里的那张图。
+        const { normalized, report } = await prepareWorkflow(
           { workflow: raw, validateOnly: true, skipValidation: !wantValidate },
           client,
         );
+        const workflow = normalized ?? {};
+        // 软约束：不拦下这次装配，但把「还有几个节点没按用途命名」明说出来。
+        const untitled = Object.values(workflow).filter(
+          (node) => !(node && node.__ui && typeof node.__ui.title === 'string' && node.__ui.title !== ''),
+        ).length;
+        const namingHints = untitled === 0
+          ? []
+          : [`${untitled} 个节点没有 __ui.title：按用途给每个节点命名（同名 class_type 在面板和以后读这张图时全靠它区分）。`];
         // 只有「在线且没关校验」才算 verified；否则只能说未对照节点库校验，不能说校验通过。
         const verified = client !== undefined && wantValidate;
         const why = !wantValidate
@@ -3587,7 +4263,7 @@ export function toolSet() {
           verified,
           workflow,
           errors: report.errors,
-          warnings: verified ? report.warnings : [...report.warnings, why + '。'],
+          warnings: verified ? [...report.warnings, ...namingHints] : [...report.warnings, why + '。', ...namingHints],
           message: !verified
             ? `已规范化 ${Object.keys(workflow).length} 个节点（未对照节点库校验）`
             : report.ok ? `校验通过，${Object.keys(workflow).length} 个节点` : `校验失败：${report.errors.slice(0, 6).join('；')}`,
@@ -3608,6 +4284,11 @@ export function toolSet() {
         const body = { validateOnly: false };
         if (typeof args.library_id === 'string' && args.library_id !== '') {
           const entry = readLibrary(args.library_id);
+          // 空壳（只剩连线）提交上去只会换回一串「缺必需输入」的 ComfyUI 报错；
+          // 在这里拦下并说清怎么修，比让调用方猜更有用。
+          if (countParams(entry.workflow) === 0) {
+            throw new ComfyError('这份工作流没有参数：请先在画布上填参数再保存，或改用配方运行', 400);
+          }
           body.workflow = entry.workflow;
           body.name = entry.name;
           body.libraryId = entry.id;
@@ -3666,30 +4347,127 @@ export function toolSet() {
     }),
     tool({
       name: 'comfy_workflow_save',
-      description: '把工作流存进 DSH 的工作流库（~/.dsh/comfy-studio/workflows），之后面板里能直接用 library_id 打开与运行。存的是「工作流本体」；要带预置参数的版本，用 comfy_recipe_save 基于它创建配方（一个工作流可以有多个配方）。',
+      description: '把工作流存进 DSH 的工作流库（~/.dsh/comfy-studio/workflows），之后面板里能直接用 library_id 打开与运行。存的是「工作流本体」：节点与连线一经保存就冻结，参数值可以改，结构不能改 —— 要改结构请新建一条（不传 id 或 new_copy:true）。bind 是「参数名 → 节点id.输入名」的映射，属于工作流；参数束只带参数值。要建参数束用 comfy_recipe_save。【保存前给每个节点写 __ui.title】按用途命名（「风格化lora」「人物lora」「正向提示词」「参考图」…），这是面板与后续读取唯一能认出节点的东西；缺了它，以后打开这张图只能看到一片 class_type。title 不参与结构签名，改名不会把图判成变体，也不会影响已有配方。',
       properties: {
         name: { type: 'string' },
-        workflow: { type: 'object' },
-        id: { type: 'string', description: '覆盖已有工作流时给 id。' },
+        workflow: { type: 'object', description: 'API 格式工作流（节点 id → {class_type, inputs, __ui:{title,x,y}}）。__ui.title 按用途命名，每个节点都要有。' },
+        id: { type: 'string', description: '同一条工作流重存时给 id（只允许改参数值，结构变了会 400）。' },
         note: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
+        bind: { type: 'object', description: '{ 参数名: "节点id.输入名" }：参数束按这张表把参数写进节点。不传则沿用既有映射；传 {} 清空。' },
+        new_copy: { type: 'boolean', description: 'true 时跳过复用，强制新建一条同形态条目（用户要独立命名的副本时用）。' },
       },
       required: ['name', 'workflow'],
       run: async (args) => {
-        const entry = saveLibrary({
-          id: typeof args.id === 'string' && args.id !== '' ? args.id : undefined,
-          name: args.name,
-          note: args.note ?? '',
-          tags: Array.isArray(args.tags) ? args.tags : [],
-          workflow: args.workflow,
-        });
+        // 空图不该进库：以前 pass 一次就落一条点不开的空壳（实测两条 workflow:{}）。
+        if (args.workflow === null || typeof args.workflow !== 'object' || Array.isArray(args.workflow)
+          || Object.keys(args.workflow).length === 0) {
+          throw new ComfyError('需要非空 workflow：nodes 里至少要有一个节点，否则存进库里只是个点不开的空壳', 400);
+        }
+        const entry = saveLibrary(
+          {
+            id: typeof args.id === 'string' && args.id !== '' ? args.id : undefined,
+            name: args.name,
+            note: args.note ?? '',
+            tags: Array.isArray(args.tags) ? args.tags : [],
+            workflow: args.workflow,
+            ...(args.bind === undefined ? {} : { bind: args.bind }),
+          },
+          { newCopy: args.new_copy === true },
+        );
         // id / path 必须回给调用方：从 message 里正则捞 id 是踩过坑的（取错就删错同签名条目）。
-        return { status: 'saved', id: entry.id, name: entry.name, path: entry.path, message: `已保存 ${entry.name}（id=${entry.id}）到 ${entry.path}` };
+        // 复用分支要把「请求的名字没采用」说清：否则调用方会以为库里多了它要的那条。
+        const message = entry.reused
+          ? `已并入既有工作流 ${entry.name}（id=${entry.id}）到 ${entry.path}`
+            + (entry.requestedName === undefined ? '' : `；请求的名字「${entry.requestedName}」未采用，要独立条目请传 new_copy:true`)
+          : `已保存 ${entry.name}（id=${entry.id}）到 ${entry.path}`;
+        // 软约束：入库照旧，但把「还有几个节点没按用途命名」写进回执，别让它悄悄沉进库底。
+        const untitled = Object.values(args.workflow).filter(
+          (node) => !(node && node.__ui && typeof node.__ui.title === 'string' && node.__ui.title !== ''),
+        ).length;
+        const namingNote = untitled === 0 ? '' : `；${untitled} 个节点没有 __ui.title，打开面板只能看到 class_type（建议按用途补名）`;
+        return {
+          status: 'saved',
+          id: entry.id,
+          name: entry.name,
+          path: entry.path,
+          message: message + namingNote + (entry.bindCount > 0 ? `；bind ${entry.bindCount} 个参数` : '；还没有 bind，运行时按节点 widget 自动推导'),
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_workflow_bind',
+      description: '只改一条工作流的 bind（参数名 → "节点id.输入名" 的映射），不动节点图、不动任何参数束。参数束只存参数值，落点全靠这张表：bind 少一个键，对应参数在运行时就没有落点（会被拒绝，而不是静默用节点默认值）。mode=merge（默认）逐键覆盖、未提到的键沿用；mode=replace 整表替换。每个目标节点的 nodeId 必须真的存在于这条工作流里，否则 400 点名——写错 nodeId 的后果是「参数看着有、跑起来不生效」。',
+      properties: {
+        id: { type: 'string', description: '工作流 id（库 id / wf-<签名>）。' },
+        bind: { type: 'object', description: '{ 参数名: "节点id.输入名" }；参数名不能用保留名 recipe / wait_seconds。' },
+        mode: { type: 'string', enum: ['merge', 'replace'], description: 'merge（默认）逐键覆盖；replace 整表替换。' },
+      },
+      required: ['id', 'bind'],
+      outputProperties: {
+        id: { type: 'string' },
+        bindCount: { type: 'integer' },
+        added: { type: 'array', items: { type: 'string' } },
+        removed: { type: 'array', items: { type: 'string' } },
+      },
+      run: async (args) => {
+        const raw = typeof args.id === 'string' ? args.id.trim() : '';
+        if (raw === '') throw new ComfyError('需要 id：要改哪条工作流的 bind', 400);
+        if (args.bind === null || typeof args.bind !== 'object' || Array.isArray(args.bind)) {
+          throw new ComfyError('需要 bind：{ 参数名: "节点id.输入名" }', 400);
+        }
+        const found = readWorkflow(raw);
+        const workflow = found.workflow !== null && typeof found.workflow === 'object' ? found.workflow : {};
+        // readWorkflow 只保证「找得到这张图」，不带 bind（模板条目也没有）；既有 bind 一律从库条目读。
+        const libId = typeof found.id === 'string' && found.id !== '' ? found.id : raw;
+        let libEntry = null;
+        try {
+          libEntry = readLibrary(libId);
+        } catch {
+          libEntry = null;
+        }
+        const next = normalizeWorkflowBind(args.bind);
+        // 目标节点必须存在：打错一个 nodeId，运行期就是「参数静默不生效」。
+        const missing = [];
+        for (const [param, target] of Object.entries(next)) {
+          const nodeId = String(target).split('.')[0];
+          if (!Object.hasOwn(workflow, nodeId)) missing.push(param + ' → ' + target);
+        }
+        if (missing.length > 0) {
+          const ids = Object.keys(workflow).slice(0, 12).join(', ');
+          throw new ComfyError(
+            `bind 指向不存在的节点：${missing.join('、')}（这条工作流的前 12 个节点 id：${ids}）`,
+            400,
+          );
+        }
+        const before = libEntry === null ? {} : bindOf(libEntry);
+        const mode = args.mode === 'replace' ? 'replace' : 'merge';
+        const merged = mode === 'replace' ? next : { ...before, ...next };
+        const saved = saveLibrary({
+          id: libId,
+          name: typeof found.name === 'string' && found.name !== '' ? found.name : libId,
+          note: typeof (libEntry ?? {}).note === 'string' ? libEntry.note : '',
+          tags: Array.isArray((libEntry ?? {}).tags) ? libEntry.tags : [],
+          workflow,
+          bind: merged,
+        }, { bindMode: mode });
+        const added = Object.keys(merged).filter((key) => !Object.hasOwn(before, key));
+        const removed = Object.keys(before).filter((key) => !Object.hasOwn(merged, key));
+        return {
+          status: 'ok',
+          id: String(saved.id),
+          bindCount: Object.keys(merged).length,
+          added,
+          removed,
+          message: `${mode === 'replace' ? '整表替换' : '合并'}完成：bind ${Object.keys(before).length} → ${Object.keys(merged).length} 个参数`
+            + (added.length > 0 ? `；新增 ${added.join('、')}` : '')
+            + (removed.length > 0 ? `；移除 ${removed.join('、')}` : ''),
+        };
       },
     }),
     tool({
       name: 'comfy_workflow_list',
-      description: '列出工作流（节点图本体）：模板（磁盘上的历史工作流）、工作流库（用 workflow_save 存的）、以及只存在于配方里的 base 工作流。每个工作流带 recipeCount / recipeIds —— 配方是它的下一级：基于它 + 预置参数，不复制节点图，也不能脱离它存在。要图就用本工具（传 id），要参数就用 comfy_recipe_list。',
+      description: '列出工作流（节点图本体）：模板（磁盘上的历史工作流）、工作流库（用 workflow_save 存的）、以及只存在于配方里的 base 工作流。每个工作流带 recipeCount / recipeIds —— 配方是它的下一级：基于它 + 预置参数，不复制节点图，也不能脱离它存在。要图就用本工具（传 id），要参数就用 comfy_recipe_list。读图先看每个节点的 __ui.title：那是保存时写的用途名（「风格化lora」「正向提示词」…），没有 title 才退回去看 class_type。',
       properties: {
         source: { type: 'string', enum: ['all', 'template', 'library', 'recipe-base'], description: '只看某一类来源，默认全部；传 id 时作为读取来源提示（不传则依次尝试三种）。' },
         withRecipes: { type: 'boolean', description: 'true 时附带每个工作流下面的配方清单（id / name / label / kind / outputs）。' },
@@ -3759,41 +4537,111 @@ export function toolSet() {
       },
     }),
     tool({
-      name: 'comfy_recipe_list',
-      description: '列出配方。配方 = 「某个工作流 + 预置参数」的下一级版本，不复制节点图：baseSig/workflowSig 就是它的工作流结构签名，与 comfy_workflow_list 的 signature 对应。可按 kind 过滤，也可用 workflowId 只看某个工作流下面的配方。',
+      name: 'comfy_workflow_merge',
+      description: '把几条重复的工作流合并成一条：from 里的形态副本（equal / shape-copy）并入 into，挂在副本下的配方改归属到 into，副本条目删除。任一条是真实变体就整批 409 且一个字节都不写（先全量校验再执行写）。合并只换归属，不删任何配方。面板与清理脚本共用这条能力。',
       properties: {
-        kind: { type: 'string', enum: ['image', 'video'], description: '只看图像配方或视频配方，默认两类都列。' },
-        workflowId: { type: 'string', description: '只看挂在某个工作流下面的配方：传 wf-<签名> 或签名本身。' },
+        from: { type: 'array', items: { type: 'string' }, description: '要合并掉的工作流 id 数组（只接受与 into 等价的形态副本；id 来自 comfy_workflow_list）。' },
+        into: { type: 'string', description: '保留的工作流 id：name / note / tags / 节点图一律保持原样。' },
+      },
+      required: ['from', 'into'],
+      // 合并回执的专属形状：moved 是被重绑的配方，deleted 是被删掉的副本 id。
+      outputProperties: {
+        moved: { type: 'array', items: { type: 'object' }, description: '被重绑的配方：[{recipeId, from}]' },
+        deleted: { type: 'array', items: { type: 'string' }, description: '被合并掉的（已删除的）工作流 id' },
       },
       run: async (args) => {
-        const loaded = loadRecipes(typeof args.kind === 'string' && args.kind !== '' ? args.kind : undefined);
-        // errors 挂在 loadRecipes 的返回数组上，filter 出来的新数组没有它——必须先取出来再过滤。
-        const errors = Array.isArray(loaded.errors) ? loaded.errors : [];
-        const rawWanted = typeof args.workflowId === 'string' ? args.workflowId.trim() : '';
-        // 支持三种写法：wf-<签名>、裸签名、工作流 id（模板 / 库 / 配方 base）。
-        let wantedWf = rawWanted.replace(/^wf-/i, '').toLowerCase();
-        if (rawWanted !== '' && !/^[0-9a-f]{12}$/.test(wantedWf)) {
-          try {
-            const found = readWorkflow(rawWanted);
-            wantedWf = workflowSignature(found.workflow);
-          } catch { /* 认不出来就按原样比，返回空列表比抛错好 */ }
+        // 等价门槛与 409 在 comfy.js：任一条 variant 整批拒绝，且写之前就失败。
+        const result = mergeWorkflows(args.from, args.into);
+        return {
+          status: 'ok',
+          moved: result.moved,
+          deleted: result.deleted,
+          message: `把 ${result.deleted.length} 条工作流并进 ${args.into}，重绑配方 ${result.moved.length} 份`,
+        };
+      },
+    }),
+    tool({
+      name: 'comfy_recipe_list',
+      description: '列出参数束。参数束 = 「某条工作流 + 一组结构性参数」：不复制节点图、不存 bind；同一工作流下参数组合唯一，填一样的参数就是同一条束（撞键自动复用）。每条回执都带 bind（{参数名:"节点id.输入名"}）与 params，拿到就能直接 comfy_recipe_run。name 对 id / 名称 / label / 别名做模糊匹配，一律返回集合；exact:true 时要求唯一命中。',
+      properties: {
+        kind: { type: 'string', enum: ['image', 'video'], description: '只看图像束或视频束，默认两类都列。' },
+        name: { type: 'string', description: '按名称模糊查（同时匹配 id / 名称 / label / 别名）。' },
+        workflowId: { type: 'string', description: '只看挂在某条工作流下的束（库 id / wf-<签名> / 模板 id 都认）。' },
+        params: { type: 'object', description: '按结构性参数精确筛选：只返回参数与这几项完全相同的束。' },
+        exact: { type: 'boolean', description: 'true 时名称必须精确命中一条，多命中直接报错。' },
+        pinned: { type: 'boolean', description: 'true 只看已固定；false 只看未固定。' },
+        limit: { type: 'integer', description: '最多返回多少条，默认 50。' },
+        offset: { type: 'integer', description: '跳过前 N 条，默认 0。' },
+      },
+      run: async (args) => {
+        const { items, total, errors } = listRecipes({
+          ...(typeof args.kind === 'string' && args.kind !== '' ? { kind: args.kind } : {}),
+          ...(typeof args.name === 'string' && args.name.trim() !== '' ? { name: args.name.trim() } : {}),
+          ...(typeof args.workflowId === 'string' && args.workflowId.trim() !== ''
+            ? { workflowId: canonicalWorkflowRef(args.workflowId) }
+            : {}),
+          ...(args.params !== null && typeof args.params === 'object' ? { params: args.params } : {}),
+          exact: args.exact === true,
+          ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
+          limit: Number.isInteger(args.limit) && args.limit >= 0 ? args.limit : 50,
+          offset: Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0,
+        });
+        const bindCache = new Map();
+        const nodeCache = new Map();
+        const rows = items.map((item) => {
+          const bind = bindOfWorkflow(item.workflowId, bindCache);
+          // bind 的目标节点在这条工作流里不存在 = 这个参数运行时必然没有落点。
+          // 提前标出来，比等到 applyBind 抛「指向不存在的节点」早一步，也解释了「为什么这个参数不生效」。
+          const nodeIds = workflowNodeIds(item.workflowId, nodeCache);
+          const bindMissing = Object.entries(bind)
+            .filter(([, target]) => nodeIds.size > 0 && !nodeIds.has(String(target).split('.')[0]))
+            .map(([param, target]) => ({ param, target }));
+          return {
+            id: item.id,
+            kind: item.kind,
+            name: item.name,
+            ...(item.label === '' ? {} : { label: item.label }),
+            ...(item.aliases.length === 0 ? {} : { aliases: item.aliases }),
+            workflowId: item.workflowId,
+            workflowSig: item.workflowSig,
+            params: item.params,
+            bind,
+            ...(bindMissing.length === 0 ? {} : { bindMissing }),
+            // 形状与 HTTP 一致（{type}，不是裸字符串）：前端两处都读 output.type。
+            output: item.output,
+            pinned: item.pinned,
+            // 工作流被删/被重建时前端要能标出「这条束跑不了」，不能等到点生成才报错。
+            stale: item.stale === true,
+            updatedAt: item.updatedAt,
+          };
+        });
+        // 两类「查不到」必须给出可操作的下一步，否则调用方会反复怀疑缓存/重启：
+        // ① 旧 id（已迁到新 id）；② 旧格式配方文件（内嵌 workflow、没有 workflowId，被跳过）。
+        // 实测另一个会话为此绕了 6 次调用，最后手写回一份旧格式文件还是查不到。
+        const notes = [];
+        const asked = typeof args.name === 'string' ? args.name.trim() : '';
+        if (asked !== '' && rows.length === 0) {
+          const alias = recipeAliases()[asked];
+          if (typeof alias === 'string' && alias !== '') {
+            const target = listRecipes({ name: alias, exact: true }).items[0];
+            notes.push('「' + asked + '」是旧 id，已迁移为 ' + alias + (target ? '（' + target.name + '）' : '') + '，换新 id 再查');
+          }
         }
-        const items = wantedWf === '' ? loaded : loaded.filter((item) => item.workflowSig === wantedWf);
-        const rows = items.map((item) => ({
-          id: item.id,
-          kind: item.kind,
-          name: item.name,
-          workflowSig: item.workflowSig,
-          nodeCount: Object.keys(item.workflow ?? {}).length,
-          params: Object.keys(item.bind ?? {}),
-          output: item.output.type,
-          updatedAt: item.updatedAt,
-        }));
+        const legacyCount = errors.filter((text) => text.includes('缺少 workflowId')).length;
+        if (legacyCount > 0) {
+          notes.push(
+            legacyCount + ' 个旧格式配方被跳过（内嵌 workflow、没有 workflowId）：'
+            + '用 scripts/migrate-bundles.mjs 迁移，或调 comfy_recipe_save 传它的 workflow + bind + params 建成参数束',
+          );
+        }
         return {
           status: 'ok',
           items: rows,
           errors,
-          message: `配方 ${items.length} 份${errors.length > 0 ? `；${errors.length} 个文件读不出来` : ''}`,
+          message: `参数束 ${rows.length} 条（共 ${total} 条）`
+            + (rows.length > 0 ? `；工作流 ${new Set(rows.map((row) => row.workflowId)).size} 条` : '')
+            + (errors.length > 0 ? `；${errors.length} 个文件读不出来，首条：${errors[0]}` : '')
+            + (notes.length > 0 ? '；' + notes.join('；') : ''),
         };
       },
     }),
@@ -3816,60 +4664,51 @@ export function toolSet() {
     }),
     tool({
       name: 'comfy_recipe_save',
-      description: '把一份配方存进配方库：工作流 + bind 参数映射 + 产物类型，并可带 ui（表单 schema）、params（默认参数）与 label（显示名）——不带 ui 的配方在创作台里没有表单定义，只能当纯工作流用。id 恒由 sha256(kind:name) 前 16 位派生（同名同类型直接覆盖）；bind 的参数名不能用保留名 recipe / wait_seconds。必须指向一个已存在的工作流（workflowId，或用内联 workflow 算出同一结构签名）；同一工作流可以有多个配方。',
+      description: '保存参数束：某条工作流 + 一组结构性参数（模型/lora 名与强度、尺寸/画幅、时长、步数、cfg、sampler）。束不存节点图、不存 bind：图与 bind 都在工作流上。唯一性：同一工作流下参数组合相同就是同一条束 —— 撞键时不新建，直接返回既有那条（matched:true），你给的新名字记进别名。prompt / negative / seed / 参考图不是结构性参数，不参与唯一性（运行时临时覆盖即可），作为束的运行时默认值保存。只传 workflowId 表示挂到已有工作流；同时传 workflow 图会先按「结构冻结」规则存成/复用一条工作流（结构变了会新建）。',
       properties: {
-        kind: { type: 'string', enum: ['image', 'video'], description: '配方类型：image 出图，video 出视频。' },
-        name: { type: 'string', description: '配方名，例如 h3-turbo480。' },
-        workflow: { type: 'object', description: 'API 格式工作流（节点 id → {class_type, inputs}）。' },
-        bind: { type: 'object', description: '{ 参数名: "节点id.输入名" }，运行时按参数写进对应节点；recipe 与 wait_seconds 是保留名。' },
-        label: { type: 'string', description: '显示名（创作台配方列表里显示的名字）；不传就用 name。' },
-        params: { type: 'object', description: '参数默认值，键名与 bind 一致；创作台一打开就填这些值。' },
-        ui: { type: 'object', description: '表单 schema（{version:1, fields:[...]}），与 POST recipe/save 的 ui 同形状；非法 ui 在写盘前就以 400 失败。' },
-        output: { type: 'object', description: '{type:"image"|"video"}，决定产物落 images 还是 videos。' },
-        workflowId: { type: 'string', description: '可选：断言这份配方确实基于该工作流（wf-<签名> / 裸签名 / 工作流 id），不匹配直接报错。' },
+        kind: { type: 'string', enum: ['image', 'video'], description: '束类型：image 出图，video 出视频。' },
+        name: { type: 'string', description: '束名（标签）。撞键时既有名字优先，这里给的名字进 aliases。' },
+        params: { type: 'object', description: '结构性参数。键名对应工作流 bind（如 width/lora_strength）；提示词、种子、参考图也可放进来，它们不进唯一键。' },
+        workflowId: { type: 'string', description: '挂到哪条工作流（库 id / wf-<签名> / 模板 id）。推荐：先 comfy_workflow_save，再只传 workflowId。' },
+        workflow: { type: 'object', description: '可选：API 格式节点图。不传 workflowId 时先用它存成一条工作流；工作流结构一经保存不可覆盖。同样给每个节点带 __ui.title 按用途命名。' },
+        workflowName: { type: 'string', description: '同时传 workflow 时，新建工作流用的名字；不传就用 label 或 name。' },
+        bind: { type: 'object', description: '可选：{ 参数名: "节点id.输入名" }，写进工作流（首个束建立映射时用）。' },
+        label: { type: 'string', description: '显示名（面板里显示的名字）。' },
+        output: { type: 'object', description: '{type:"image"|"video"}；不传就按工作流里的输出节点推断。' },
+        pinned: { type: 'boolean', description: 'true 固定这条束（未固定且 30 天不用会被归档）。' },
+        ui: { type: 'object', description: '可选表单 schema（{version:1, fields:[...]}）。不传就按工作流 bind + 参数自动推导。' },
       },
-      required: ['kind', 'name', 'workflow'],
+      required: ['kind', 'params'],
       run: async (args) => {
-        // workflowId 是断言，不是装饰：描述里承诺「必须指向已存在的工作流」，就真的校验一次，
-        // 否则打错一个 id 也能存进去，等到运行时才发现配方挂错了图。
-        const wantedWf = typeof args.workflowId === 'string' ? args.workflowId.trim() : '';
-        if (wantedWf !== '') {
-          let found;
-          try {
-            found = readWorkflow(wantedWf);
-          } catch (error) {
-            // 只把「找不到」改写成 404；模板 JSON 解析失败之类原样抛，别伪装成 404 掩盖真因。
-            if (error instanceof ComfyError && error.status === 404) {
-              throw new ComfyError('找不到工作流 ' + wantedWf + '：workflowId 要用库 id、模板 id 或 wf-<签名>', 404);
-            }
-            throw error;
-          }
-          const wantSig = workflowSignature(found.workflow);
-          const gotSig = workflowSignature(args.workflow);
-          if (wantSig !== gotSig) {
-            throw new ComfyError('配方的结构签名 ' + gotSig + ' 与工作流 ' + wantedWf + ' 的 ' + wantSig + ' 不一致', 400);
-          }
-        }
         // 校验与写盘全在 saveRecipeCore：这个工具与 HTTP /recipe/save 是同一套 CRUD。
-        const { saved, ui, derivedUi } = saveRecipeCore(args);
+        const result = saveRecipeCore(args);
+        const saved = result.saved;
+        const message = result.matched
+          ? `参数组合已存在参数束「${saved.name}」（id=${saved.id}），已复用；参数与名字保持原样`
+            + (result.aliases.length > 0 ? `，别名：${result.aliases.join('、')}` : '')
+          : `已新建参数束 ${saved.name}（id=${saved.id}）→ 工作流 ${saved.workflowId}`
+            + (result.workflowCreated ? '（新建）' : '（复用）');
         return {
           status: 'saved',
           id: saved.id,
           name: saved.name,
           path: saved.path,
-          message: `已保存配方 ${saved.name}（id=${saved.id}）到 ${saved.path}`
-            + (derivedUi ? `，已按配方自动推导 ui（${ui.fields.length} 个字段）` : `，ui 共 ${ui.fields.length} 个字段`),
+          matched: result.matched,
+          aliases: result.aliases,
+          warnings: result.warnings,
+          message: message + (result.derivedUi ? `；表单按 bind 推导 ${result.ui.fields.length} 个字段` : `；表单 ${result.ui.fields.length} 个字段`),
         };
       },
     }),
     tool({
       name: 'comfy_recipe_run',
-      description: '用户要出图、画图、生成图片、出片、生成视频时用我（首选入口）。按配方出图或出视频：把 params 里每个参数按 bind 写进工作流对应节点的 inputs，提交 /prompt、轮询 /history，再用 /view 取回产物存到 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>。返回 taskId、本地路径、sha256 与 /api/comfy-studio/output?id=<taskId> 播放地址。注意：真正提交的是配方背后的那个工作流（bind 只是把参数写进它的节点）；要临时改图或拼新图，用 comfy_run。',
+      description: '用户要出图、画图、生成图片、出片、生成视频时用我（首选入口）。按参数束出图或出视频：束只带参数，图与 bind 取自它所属的工作流；params 按 bind 写进节点，提交 /prompt、轮询 /history，再用 /view 取回产物存到 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>。返回 taskId、本地路径、sha256 与 /api/comfy-studio/output?id=<taskId> 播放地址。recipe 可传束 id 或束名（唯一模糊命中即可）。params 只放行运行时覆盖：prompt / negative / seed / 参考图 / wait_seconds —— 结构性参数（尺寸、lora 强度、时长、步数）要改就新建一条束，否则跑出来的东西没有对应的束。要临时改图或拼新图，用 comfy_run。时长上限 17 秒（17 秒 = 413 帧，17.2 秒以上不接受）；「时长必须在 1 到 15 之间」是旧版本的报错，已经放开到 17，看到它说明你在跟旧数据/旧会话对话，不要据此把镜头降到 15 秒。',
       properties: {
-        recipe: { type: 'string', description: '配方 id；也可以把配方对象 JSON.stringify 后传进来。' },
-        workflowId: { type: 'string', description: '可选：断言这份配方确实基于该工作流（wf-<签名> 或签名），不匹配直接报错。' },
-        params: { type: 'object', description: '要写进工作流的参数，键名对应配方的 bind；没传的参数沿用工作流默认值。wait_seconds 也可以放在这里。' },
+        recipe: { type: 'string', description: '参数束：id 或名称（名称多命中会列出候选并报错）；也可以把束对象 JSON.stringify 后传进来。' },
+        workflowId: { type: 'string', description: '可选断言：这条束必须属于该工作流（库 id / wf-<签名>），不匹配直接报错。' },
+        params: { type: 'object', description: '运行时覆盖，放行 prompt / negative / seed / 参考图路径 / wait_seconds / duration_seconds。**duration_seconds 可单次覆盖**（1–17 秒，17 秒 = 413 帧）：想跑 17 秒就直接传，不必新建束；遇到「时长」相关报错时先确认上限是 17，不要自己降到 15。值为本地图片路径（绝对或相对）时先上传到 ComfyUI input 的 dsh-ref/，文件名取内容 sha256：换图必换名，不受节点缓存影响；路径写错或落不到 LoadImage 槽位会直接报错。' },
         wait_seconds: { type: 'integer', description: '等待结果的秒数，默认图像 600、视频 1800。只对「已经在跑 / 排在队首」的任务生效：前面还有别的任务时立即返回 status=queued + queue_position，不占用会话空等。' },
+        dry_run: { type: 'boolean', description: 'true 时只做预检：把你给的 params 按 bind 试写一遍，报出「哪些参数没有落点 / bind 指向不存在的节点 / 工作流已失效」，不提交任何任务。调参数时先用它，别靠跑实验试。' },
       },
       required: ['recipe'],
       timeoutMs: 1800000,
@@ -3885,28 +4724,64 @@ export function toolSet() {
             throw new ComfyError('recipe 不是合法 JSON');
           }
         }
-        // 强约束校验：配方必须基于指定工作流（配方 = 该工作流的预置参数版本）。
-        // workflowId 支持三种写法：wf-<签名>、裸签名、工作流 id（模板 / 库 / 配方 base）。
+        // 断言：这条束必须属于指定工作流。束模型下归属就是 workflowId 字段，不必再比签名。
         if (typeof args.workflowId === 'string' && args.workflowId.trim() !== '') {
           const raw = args.workflowId.trim();
-          let wanted = raw.replace(/^wf-/, '');
-          if (!/^[0-9a-f]{12}$/.test(wanted)) {
-            const found = readWorkflow(raw);
-            wanted = workflowSignature(found.workflow);
+          const wanted = canonicalWorkflowRef(raw);
+          const bundle = typeof recipe === 'string' ? resolveRecipeRef(recipe.trim()) : recipe;
+          const actual = typeof bundle?.workflowId === 'string' ? bundle.workflowId.trim() : '';
+          if (actual === '' || (actual !== wanted && actual !== raw)) {
+            const label = typeof recipe === 'string' ? recipe : (bundle?.id ?? '（对象）');
+            throw new ComfyError(`参数束 ${label} 不属于工作流 ${raw}（它属于 ${actual || '未知工作流'}）`, 400);
           }
-          // 配方侧两种形态都要查：字符串 id 读磁盘记录；内联对象直接算它的图，不能跳过。
-          let actual = '';
-          let label = '';
-          if (typeof recipe === 'string') {
-            label = recipe;
-            try { actual = readRecipe(recipe).workflowSig || ''; } catch { actual = ''; }
-          } else if (recipe !== null && typeof recipe === 'object' && recipe.workflow !== null && typeof recipe.workflow === 'object') {
-            label = typeof recipe.id === 'string' ? recipe.id : '内联配方';
-            actual = workflowSignature(recipe.workflow);
+          recipe = bundle;
+        }
+        // schema 写了 required:['recipe']，执行体也必须自己拦：宿主不一定替我们校验
+        // （实测传 dry_run 不带 recipe 会一路走到 bundle.defaults，抛 TypeError 变成 500）。
+        if (recipe === undefined || recipe === null || (typeof recipe === 'string' && recipe.trim() === '')) {
+          throw new ComfyError('需要 recipe：参数束 id 或名称（也可以把束对象 JSON 传进来）', 400);
+        }
+        // dry_run：只做「参数能不能真的落到节点上」的预检，不提交任何任务。
+        // 实测代价：另一个会话为了确认参数完整可用，反复跑 1 秒实验，每条 1–2 分钟。
+        if (args.dry_run === true) {
+          const bundle = typeof recipe === 'string' ? resolveRecipeRef(recipe.trim()) : recipe;
+          const merged = {
+            ...(bundle.defaults !== null && typeof bundle.defaults === 'object' ? bundle.defaults : {}),
+            ...(bundle.params !== null && typeof bundle.params === 'object' ? bundle.params : {}),
+            ...(args.params !== null && typeof args.params === 'object' ? args.params : {}),
+          };
+          const bound = applyBind(bundle, merged);
+          const loose = bound.unbound.filter((key) => !isVolatileOverride(key, merged[key]));
+          // 预检必须和真跑用同一套白名单判定：以前只查「有没有落点」，
+          // 于是改一个结构性参数（例如 resolution）预检说通过、真跑却 400 —— 预检结论直接骗人。
+          const rawParams = args.params !== null && typeof args.params === 'object' ? args.params : {};
+          const conflicting = splitOverrides(rawParams).rejected.filter((key) => {
+            const stored = bundle.params !== null && typeof bundle.params === 'object' ? bundle.params[key] : undefined;
+            if (stored === undefined) return false;
+            return stableText(canonicalValue(stored)) !== stableText(canonicalValue(rawParams[key]));
+          });
+          const problems = [];
+          for (const key of conflicting) {
+            problems.push('参数 ' + key + ' 是结构性参数，单次运行不能覆盖（要改就新建一条束）');
           }
-          if (actual !== '' && wanted !== '' && actual !== wanted) {
-            throw new ComfyError(`配方 ${label} 不属于工作流 ${raw}（它的 base 签名是 ${actual}）`, 400);
+          if (bundle.stale === true) problems.push('工作流 ' + bundle.workflowId + ' 已不存在或结构与快照不一致');
+          for (const key of loose) problems.push('参数 ' + key + ' 在 bind 里没有落点');
+          for (const [key, target] of Object.entries(bundle.bind ?? {})) {
+            if (!Object.hasOwn(bundle.workflow ?? {}, String(target).split('.')[0])) {
+              problems.push('bind ' + key + ' → ' + target + ' 指向不存在的节点');
+            }
           }
+          return {
+            status: problems.length === 0 ? 'ok' : 'invalid',
+            bundle: { id: bundle.id, name: bundle.name, workflowId: bundle.workflowId },
+            applied: bound.applied.map((item) => item.param + '→' + item.nodeId + '.' + item.inputName),
+            skipped: bound.skipped,
+            unbound: loose,
+            problems,
+            message: problems.length === 0
+              ? `预检通过：${bound.applied.length} 个参数都能落到节点（没有提交任何任务）。`
+              : `预检发现 ${problems.length} 个问题：${problems.join('；')}`,
+          };
         }
         // 运行记录：runRecipe 自己建 client，所以这里代理一个来抓「真正入队的那张图」。
         // 连不上 ComfyUI 时退回原错误路径（runRecipe 自己抛 503）。
@@ -3938,6 +4813,10 @@ export function toolSet() {
           const ahead = Number.isInteger(result.queuedAhead) ? result.queuedAhead : 0;
           // 早退不是超时：ahead=0（我排第一）但队列里别人正在跑，同样是毫秒级返回。
           const early = typeof result.earlyReturn === 'string' ? result.earlyReturn : (ahead > 0 ? 'ahead' : 'timeout');
+          // 参考图上传回执必须跟着 queued 一起交出去：这是「这次到底换没换图」的唯一凭据。
+          // 以前只在成功路径带 ingested，排队早退就丢了，调用方只能靠猜（实测会话为此反复确认 ref）。
+          const ingested = Array.isArray(result.ingested) ? result.ingested : [];
+          const nextStep = '等它跑完用 comfy_monitor 带 prompt_id 再传 wait_seconds（例如 600）：每 2 秒查一次、跑完立刻返回；不要自己 setTimeout，那会把执行预算耗光。';
           return {
             status: 'queued',
             prompt_id: result.taskId,
@@ -3947,12 +4826,18 @@ export function toolSet() {
             submittedAt: result.submittedAt,
             ...(Number.isInteger(result.queuePosition) ? { queue_position: result.queuePosition } : {}),
             waitedMs: early === 'timeout' ? result.timeoutMs : 0,
-            message: early === 'timeout'
-              ? `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列；用 comfy_monitor 带 prompt_id 继续查，或直接看实时进度。`
+            ...(ingested.length === 0 ? {} : { ingested }),
+            ...(result.bundle === undefined ? {} : { bundle: result.bundle }),
+            message: (early === 'timeout'
+              ? `配方 ${label0} 已入队但 ${Math.round(result.timeoutMs / 1000)} 秒内没跑完，任务 ${result.taskId} 仍在 ComfyUI 队列。`
               : early === 'busy'
                 // GPU 忙：任务排在第 1 位，但别人正占着卡，这时候等下去是在等别人的任务。
-                ? `配方 ${label0} 已入队，前面没有排队的任务但 GPU 正被别的任务占用：没有在这里挂着等，轮到它再用 comfy_monitor 带 prompt_id 查，或直接看实时进度。`
-                : `配方 ${label0} 已入队，前面还有 ${ahead} 个任务（队列第 ${ahead + 1} 位）：没有在这里挂着等，跑到了再用 comfy_monitor 带 prompt_id 查，或直接看实时进度。`,
+                ? `配方 ${label0} 已入队，前面没有排队的任务但 GPU 正被别的任务占用。`
+                : `配方 ${label0} 已入队，前面还有 ${ahead} 个任务（队列第 ${ahead + 1} 位）。`)
+              + (ingested.length === 0
+                ? ''
+                : `已上传 ${ingested.length} 张参考图（${ingested.map((item) => item.param + '→' + item.image).join('、')}）。`)
+              + nextStep,
             items: [{
               taskId: result.taskId,
               pending: true,
@@ -3993,8 +4878,14 @@ export function toolSet() {
           elapsed,
           // runRecipe 只有成功路径会带 warnings，pending / 旧配方都没有：缺就空数组。
           warnings: Array.isArray(result.warnings) ? result.warnings : [],
+          // 参考图回执同样要给：成功路径也要能一眼确认「这次用的是哪张图、落在哪个节点」。
+          ...(Array.isArray(result.ingested) && result.ingested.length > 0 ? { ingested: result.ingested } : {}),
+          ...(result.bundle === undefined ? {} : { bundle: result.bundle }),
           items: [{ ...result, kind }],
-          message,
+          message: message
+            + (Array.isArray(result.ingested) && result.ingested.length > 0
+              ? `；已上传 ${result.ingested.length} 张参考图（${result.ingested.map((item) => item.param + '→' + item.image).join('、')}）`
+              : ''),
         };
         if (recorded.error !== undefined) output.metaError = '图库侧车写入失败：' + recorded.error;
         return output;
@@ -4040,7 +4931,7 @@ export function specToWorkflow(spec) {
  *
  * tools 是全局命名空间：同名再注册直接抛 'tool "x" is already registered in this scope'
  * （packages/core/tools/src/index.ts:69）。apply 里裸调 ctx.tools.register 失败会让整个插件
- * fiber 失败回滚 —— 17 个工具、25 条路由、探针一起消失，正是「工具都没注册进来、
+ * fiber 失败回滚 —— 18 个工具、25 条路由、探针一起消失，正是「工具都没注册进来、
  * /__comfy-probe 404、/api 全 401」的故障形态。路由本来就逐条隔离（registerRoute），
  * 工具这条路径是唯一没隔离的致命点。
  *
@@ -4172,6 +5063,9 @@ export function apply(ctx) {
     const probeBudgetMs = Number.isFinite(Number(process.env.CFS_CONNECTION_PROBE_MS)) && Number(process.env.CFS_CONNECTION_PROBE_MS) >= 0
       ? Number(process.env.CFS_CONNECTION_PROBE_MS)
       : 0;
+    // 打开重探是排障动作，不是配置项：出声一次，别让它悄悄把 /api 变成全 401。
+    const probeWarning = connectionProbeWarning(probeBudgetMs);
+    if (probeWarning !== null) console.warn(probeWarning);
     const probeStepMs = 50;
     let settled = false;
     let timer;
@@ -4221,6 +5115,22 @@ export function apply(ctx) {
       warnRegister('comfy-studio storage layer（已跳过 SQLite，继续用 JSON）', error);
     }
   }
+
+  // 启动即收尾上次崩溃留下的删除清单（幂等）。没有这一步，runs/.tombstone/ 就是只写不读的目录，
+  // 「崩在中途能续删」只是一句注释。放在这里而不是 storage 层：清单是文件系统事实，与存储模式无关。
+  void replayTombstones({ stateDir: STATE_DIR })
+    .then((result) => {
+      const done = Number(result?.done ?? 0);
+      const skipped = Number(result?.skipped ?? 0);
+      if (done > 0) console.log('[comfy-studio] tombstone 重放完成：' + done + ' 份');
+      if (skipped > 0) {
+        console.warn('[comfy-studio] ' + skipped + ' 份删除清单被跳过（白名单过滤后为空），见 '
+          + join(STATE_DIR, 'runs', '.tombstone'));
+      }
+    })
+    .catch((error) => {
+      console.warn('[comfy-studio] tombstone 重放失败：', error instanceof Error ? error.message : error);
+    });
 
   // 监控的轮询与 WS 跟着插件生命周期走：插件卸载后还留着一个每 2 秒重连的 socket 就是泄漏。
   ctx.effect(() => () => stopMonitor(), 'comfy-studio monitor lifecycle');

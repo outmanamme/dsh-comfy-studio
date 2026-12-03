@@ -10,6 +10,9 @@
  *
  * 与旧实现不同的是：所有 path 共用同一个 Fetch handler——Koa 自己按 url 路由，
  * 不需要为每条 path 生成一个闭包。
+ *
+ * ⚠ 当前未被装配：线上注册走 index.js 的 registerRoute()（同一套"逐条 effect + 退避重试"
+ * 语义）。这里保留是为了 M3-B 的切片随时可切回来；改重试策略时两处要一起改。
  */
 import type { HttpMethod, RouteRow } from './types.ts';
 

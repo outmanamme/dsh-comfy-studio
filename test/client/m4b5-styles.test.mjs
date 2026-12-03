@@ -50,6 +50,26 @@ const RANGES = [
 
 const readStyle = (name) => readFileSync(resolve(STYLES_DIR, name), 'utf8');
 
+/**
+ * jobs.css 的一处**有意变更**（缩略图破图修复，2026-11-21）：
+ * .cfs-outimg 从 max-width/max-height 改成固定盒子 + object-fit —— 图片加载前就有
+ * 确定尺寸，布局不跳，也不会被懒加载的可见性判定当成「0 高度元素」而永不加载。
+ * 这批改动与 runDetail.ts 的 w=320 / onError 回退同源，行为由 m4b2 的专项测试锁住；
+ * 这里只把它归一回旧行区间，字节对照继续管住其余部分。
+ */
+const NEW_OUTIMG = [
+  '/* 固定盒子 + object-fit：图片加载前就有确定尺寸，布局不跳，',
+  '   也避免「0 高度元素被判成不在视口」这类懒加载误判。 */',
+  '.cfs-outimg{width:min(240px,100%);height:180px;object-fit:contain;border-radius:var(--cfs-r);',
+].join('\n');
+const OLD_OUTIMG = '.cfs-outimg{max-width:min(240px,100%);max-height:180px;border-radius:var(--cfs-r);';
+
+/** 读一份样式并按「有意变更」归一化（目前只有 jobs.css 需要）。 */
+function readStyleForCompare(name) {
+  const text = readStyle(name);
+  return name === 'jobs.css' ? text.split(NEW_OUTIMG).join(OLD_OUTIMG) : text;
+}
+
 /** 四个基元的 8 行（§3.3）：6 条规则，其中 5 条在 308-314、1 条在 327。 */
 const MOVED_A = slice(308, 314);
 const MOVED_B = slice(327, 327);
@@ -65,7 +85,7 @@ test('styles/ 十二个文件都存在且非空', () => {
 test('每个文件逐字节等于它的旧行区间（app/graph 含 §3.3 的重排）', () => {
   for (const [name, ranges] of RANGES) {
     const expected = ranges.map(([a, b]) => slice(a, b)).join('');
-    assert.equal(readStyle(name), expected, name + ' 与旧行区间不一致');
+    assert.equal(readStyleForCompare(name), expected, name + ' 与旧行区间不一致');
   }
 });
 
@@ -88,7 +108,7 @@ function escapeRe(text) { return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 test('把四个基元放回原位后，12 个文件按 index.ts 的顺序拼接 === 旧模板串（逐字节）', () => {
   const order = segmentOrder();
   assert.deepEqual(order, RANGES.map(([name]) => name), 'index.ts 的段顺序与 §3.2 的行区间顺序不一致');
-  const concatenated = '\n' + order.map(readStyle).join('') + '\n';
+  const concatenated = '\n' + order.map(readStyleForCompare).join('') + '\n';
   const countOf = (haystack, needle) => haystack.split(needle).length - 1;
   const strip = (text) => text.split(MOVED_A).join('').split(MOVED_B).join('');
   assert.equal(concatenated.length, LEGACY_CSS.length, '总字节数必须与旧模板串相同');
@@ -101,7 +121,7 @@ test('把四个基元放回原位后，12 个文件按 index.ts 的顺序拼接 
  * M4 之后新增的样式段：它们没有对应的 client.js 行区间，所以不进字节对照，
  * 但必须在 CSS_SEGMENTS 里排在 12 个旧段之后（否则会改变旧段的级联结果）。
  */
-const EXTRA_SEGMENTS = ['field-editors.css'];
+const EXTRA_SEGMENTS = ['field-editors.css', 'gallery-pager.css'];
 
 /** 从 styles/index.ts 读出 CSS_SEGMENTS 的顺序（唯一真源），只返回参与字节对照的旧段。 */
 function segmentOrder() {

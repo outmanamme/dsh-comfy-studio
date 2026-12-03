@@ -2,7 +2,7 @@
 // 判据：scripts/client-parity.mjs + scripts/json-tree-ui-check.mjs（311-316 直接断言 normalizeFieldValue 的 json 分支）。
 // 这一族决定「打开配方时表单里是什么值」；json 字段必须原样返回对象，
 // 一旦退化成 String(raw)，树编辑器就只会拿到 [object Object]。
-import { loraRowsFromParams, referenceShasFromParams } from './model.ts';
+import { loraRowsFromParams, pickReferenceValues, referenceShasFromParams } from './model.ts';
 
 /** ui 字段没给 default 时的类型兜底值（select 取第一个选项）。 */
 export function fieldFallback(field: any) {
@@ -54,8 +54,12 @@ export function recipeFormValues(recipe: any, fields: any) {
       continue;
     }
     if (field.type === 'images') {
-      // 参考图在配方里是两个键：单张 source_sha、多张 source_shas，表单里合成一个列表。
-      values[field.key] = referenceShasFromParams(params);
+      // 先看字段自己的值与默认值（ref_image / ref_images 这类 key 就是真身），
+      // 再退回 Qwen 系的 source_sha / source_shas 兼容路径。以前只看后者，
+      // 于是「ref_image 填了文件名，表单却显示空」——那正是「为什么是空的」的成因。
+      const own = Object.hasOwn(params, field.key) ? params[field.key] : field.default;
+      const picked = pickReferenceValues(own);
+      values[field.key] = picked.length > 0 ? picked : referenceShasFromParams(params);
       continue;
     }
     values[field.key] = normalizeFieldValue(field, Object.hasOwn(params, field.key) ? params[field.key] : field.default);

@@ -4,7 +4,10 @@
  * 这一条是 B0 的最大回归风险，而旧侧没有把 api / panelTicket 放进 __internals，
  * 所以没法「拿旧实现比对」——只能把 795-837 每一句的语义逐条钉死：
  *   - 票据优先宿主注入的 window.__CFS_TICKET__，其次 /ticket，缓存 6 小时；
+ *   - 注入票带 exp 且已过期（或 60 秒内到期）时跳过它，改向 /ticket 换一张 ——
+ *     面板整夜开着是常态，注入票是页面加载那一刻签的，12 小时 TTL 后必然死；
  *   - 401 表示票据 TTL（12h）过期：清缓存、重取、再试一次，且只重试一次；
+ *     重试那一次跳过注入票（它就是刚被拒的那张），否则第二次必然再 401；
  *   - 错误响应的 error / report / hint / attempts 必须原样带到 Error 上（面板靠它显示排障信息）。
  * 缓存放错层（比如每次请求都重取）在这组断言下会立刻红：第二次请求的 fetch 次数会变。
  */
@@ -136,19 +139,34 @@ test('api：带 body 时序列化并加 content-type', async () => {
   assert.equal(call.init.body, '{"a":1}');
 });
 
-test('api：401 清缓存并只重试一次，第二次带新票', async () => {
+test('api：401 时换一张新票重试一次（注入票过期也救得回来）', async () => {
   const host = createHostMock({});
   host.window.__CFS_TICKET__ = 'stale';
   const fetchStub = createFetchStub([
-    { status: 401, text: '{"error":"bad ticket"}' },
-    { status: 200, text: '{"ok":1}' },
+    { status: 401, text: '{"error":"bad ticket"}' }, // 原始请求：stale 被拒
+    { status: 200, text: '{"ticket":"fresh"}' },     // 重试之前先向 /ticket 换票
+    { status: 200, text: '{"ok":1}' },                // 重试：带 fresh 成功
   ]);
   await withEnv(host.window, async () => {
     globalThis.fetch = fetchStub.stub;
     assert.deepEqual(await api('GET', 'status'), { ok: 1 });
   });
-  assert.equal(fetchStub.calls.length, 2, '401 之后应恰好重试一次');
-  assert.equal(fetchStub.calls[1].init.headers['x-cfs-ticket'], 'stale');
+  assert.equal(fetchStub.calls.length, 3, '401 → 换票 → 重试，共三次请求');
+  assert.equal(fetchStub.calls[1].url, '/api/comfy-studio/ticket');
+  assert.equal(fetchStub.calls[2].init.headers['x-cfs-ticket'], 'fresh', '重试必须带新票，不能复用刚被拒的注入票');
+});
+
+test('panelTicket：注入票已过期就跳过它，向 /ticket 换一张', async () => {
+  const host = createHostMock({});
+  const expired = Buffer.from(JSON.stringify({ exp: Date.now() - 60_000 })).toString('base64url') + '.sig';
+  host.window.__CFS_TICKET__ = expired;
+  const fetchStub = createFetchStub([{ status: 200, text: '{"ticket":"t-new"}' }]);
+  await withEnv(host.window, async () => {
+    globalThis.fetch = fetchStub.stub;
+    assert.equal(await panelTicket(), 't-new');
+  });
+  assert.equal(fetchStub.calls.length, 1);
+  assert.equal(fetchStub.calls[0].url, '/api/comfy-studio/ticket');
 });
 
 test('api：401 之后仍然 401 就抛错，不再无限重试', async () => {
@@ -156,6 +174,7 @@ test('api：401 之后仍然 401 就抛错，不再无限重试', async () => {
   host.window.__CFS_TICKET__ = 'stale';
   const fetchStub = createFetchStub([
     { status: 401, text: '{"error":"bad ticket"}' },
+    { status: 200, text: '{"ticket":"fresh"}' },
     { status: 401, text: '{"error":"still bad"}' },
   ]);
   await withEnv(host.window, async () => {
@@ -165,7 +184,7 @@ test('api：401 之后仍然 401 就抛错，不再无限重试', async () => {
       return true;
     });
   });
-  assert.equal(fetchStub.calls.length, 2);
+  assert.equal(fetchStub.calls.length, 3, '换票之后只重试一次，仍失败就抛');
 });
 
 test('api：错误响应把 report / hint / attempts 原样带到 Error 上', async () => {

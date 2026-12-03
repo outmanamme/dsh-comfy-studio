@@ -48,7 +48,22 @@ export function runDetailSections(input: any, view: any) {
   const nodeList = Array.isArray(record.nodes) ? record.nodes.filter((node: any) => node && typeof node === 'object') : [];
   const expanded = options.expanded === true;
   const shownNodes = expanded ? nodeList : nodeList.slice(0, NODE_FOLD_LIMIT);
-  const groups = flattenOutputs(record.outputs, record.executed);
+  const groups = flattenOutputs(record.outputs, record.executed, record.files);
+  // 缩略图地址：优先用插件落盘的本地副本（/output?id=&w=320 出 webp，二十几 KB），
+  // 没有副本（老记录没 files、副本已被删）才回退 ComfyUI 的 /view 原图。
+  // 这一层分叉和图库同源：图库的缩略图一直稳，就是因为它读的是本地副本。
+  const outputThumbSrc = (item: any): string => {
+    const localId = item && typeof item.localId === 'string' ? item.localId : '';
+    if (localId !== '') return '/api/comfy-studio/output?id=' + encodeURIComponent(localId) + '&w=320';
+    const url = String(item && item.url !== undefined ? item.url : '');
+    // 画布产物只有 ComfyUI 自己 output 目录里的原件，没有 DSH 本地副本：
+    // /view 也认 w=，让它回一张 webp 小图 —— 原来这里拿到的是几 MB 的原图，
+    // ComfyUI 采样时一张就要十几秒，浏览器等不到字节就只画一个白框。
+    if (url.indexOf('/api/comfy-studio/view') >= 0) {
+      return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'w=320';
+    }
+    return url;
+  };
   const params = record.params && typeof record.params === 'object' && !Array.isArray(record.params) ? record.params : null;
   const duration = formatDuration(record.durationSec);
   const promptId = String(record.promptId === undefined || record.promptId === null ? '' : record.promptId);
@@ -158,9 +173,21 @@ export function runDetailSections(input: any, view: any) {
             ? h('video', {key: 'v:' + index, className: 'cfs-outvid', src: item.url, controls: true, preload: 'metadata'})
             : item.kind === 'audio'
               ? h('audio', {key: 'a:' + index, src: item.url, controls: true})
+              // 不用 loading="lazy"：这张图的盒子在加载前没有固有尺寸，
+              // lazy 的可见性判定会把 0 高度的元素判成「还没进视口」，
+              // 结果就是停在破图状态、点开大图却正常。输出通常只有 1~4 张，
+              // 立即加载的代价远小于一张永远不加载的缩略图。
               : h('img', {
-                key: 'i:' + index, className: 'cfs-outimg', src: item.url, alt: item.filename,
-                loading: 'lazy', onClick: () => onPreview(item),
+                key: 'i:' + index, className: 'cfs-outimg', src: outputThumbSrc(item), alt: item.filename,
+                decoding: 'async', onClick: () => onPreview(item),
+                // 本地副本取不到就回退原图，只回退一次（dataset 打标防止来回抖）。
+                onError: (event: any) => {
+                  const el = event && event.currentTarget;
+                  if (el && el.dataset && el.dataset.thumbFallback !== '1') {
+                    el.dataset.thumbFallback = '1';
+                    el.src = String(item.url);
+                  }
+                },
               })))))));
 
   const failure = record.error && typeof record.error === 'object' ? record.error : null;

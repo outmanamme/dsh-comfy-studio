@@ -18,6 +18,8 @@
     "monitor.js",
     "runs.js",
     "recipes.js",
+    "params-bundle.js",
+    "ingest.js",
     "recipe-h3.js",
     "recipe-qwen.js",
     "recipe-ui.js",
@@ -26,6 +28,8 @@
     "recover.js",
     "outputs.js",
     "submit.js",
+    "signature.js",
+    "attribution.js",
     "deletion.js",
     "studio-deletion.js",
     "cordis.patch.yml",
@@ -79,6 +83,14 @@
         "@deepseek-ai/dsh-client-ui-layout"
       ]
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/outmanamme/dsh-comfy-studio.git"
+  },
+  "homepage": "https://github.com/outmanamme/dsh-comfy-studio#readme",
+  "bugs": {
+    "url": "https://github.com/outmanamme/dsh-comfy-studio/issues"
   },
   "engines": {
     "node": ">=22",

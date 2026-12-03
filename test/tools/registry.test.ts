@@ -16,9 +16,9 @@ function stubRuntime(overrides: ToolRuntimeMap = {}): ToolRuntimeMap {
   return { ...runtime, ...overrides };
 }
 
-test('createToolSet：返回 16 条宿主定义，每条都有 name/parameters/output/execute', () => {
+test('createToolSet：返回 18 条宿主定义，每条都有 name/parameters/output/execute', () => {
   const tools = createToolSet({ runtime: stubRuntime() });
-  assert.equal(tools.length, 16);
+  assert.equal(tools.length, 18);
   for (const tool of tools) {
     assert.equal(typeof tool.name, 'string');
     assert.ok(tool.name.startsWith('comfy_'));

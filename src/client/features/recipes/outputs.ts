@@ -85,19 +85,31 @@ export function composeWorkflowFallback(library: any, templates: any, recipes: a
 }
 
 /**
- * 配方的产物标签：以节点图推断的 outputs 为准（一张图可能同时出图和视频），
- * 没有 outputs 的旧数据退回目录 kind。这样列表不会再「按目录撒谎」。
+ * 束的产物类型集合。
+ *
+ * 新形状是 `output:{type:'image'|'video'}`（束只有一种产物）；旧数据可能是 `outputs:[...]`
+ * 或干脆只有目录 kind。三种都认，顺序即可信度：output.type → outputs[] → kind。
  */
-export function recipeOutputLabel(item: any) {
+export function recipeOutputKinds(item: any): string[] {
+  const output = item && typeof item === 'object' ? item.output : undefined;
+  if (output !== null && typeof output === 'object' && typeof output.type === 'string' && output.type !== '') {
+    return [output.type];
+  }
   const raw = item && Array.isArray(item.outputs) && item.outputs.length > 0 ? item.outputs : [item && item.kind];
-  const labels = raw.filter((kind: any) => typeof kind === 'string' && kind !== '')
-    .map((kind: any) => RECIPE_KIND_LABEL[kind] || kind);
-  return labels.length > 0 ? labels.join('+') : '配方';
+  return raw.filter((kind: any) => typeof kind === 'string' && kind !== '');
 }
 
-/** 筛选判据：同样优先用 outputs。 */
+/**
+ * 束的产物标签：以 output.type 为准，没有的旧数据退回目录 kind。
+ * 这样列表不会再「按目录撒谎」（同一份图既出图又出视频时也不会被折叠成一个）。
+ */
+export function recipeOutputLabel(item: any) {
+  const labels = recipeOutputKinds(item).map((kind: any) => RECIPE_KIND_LABEL[kind] || kind);
+  return labels.length > 0 ? labels.join('+') : '参数束';
+}
+
+/** 筛选判据：同样以 output 为优先。 */
 export function recipeMatchesKind(item: any, wanted: any) {
   if (wanted !== 'image' && wanted !== 'video') return true;
-  const raw = item && Array.isArray(item.outputs) && item.outputs.length > 0 ? item.outputs : [item && item.kind];
-  return raw.includes(wanted);
+  return recipeOutputKinds(item).includes(wanted);
 }

@@ -71,10 +71,11 @@ const OLD_HOOKS = hookCallsOf(LEGACY_SOURCE, 'js', 'Page');
 const NEW_HOOKS = hookCallsOf(PAGE_SOURCE, 'ts', 'Page');
 
 /**
- * M4 之后新增的 hook：只允许这三处白名单按序插入，其余顺序仍必须与旧实现逐项相同。
- * 三个 useState 对应 jsonText 浮层编辑器 / 图库选图浮层 / 上传目标字段。
+ * M4 之后新增的 hook：只允许这几处白名单按序插入，其余顺序仍必须与旧实现逐项相同。
+ * 四个 useState 对应 jsonText 浮层编辑器 / 图库选图浮层 / 上传目标字段 / 画布当前配方。
+ * 最后一个是「保存回原配方」需要的：保存浮层要知道画布是从哪份配方载入的，才能默认写回。
  */
-const NEW_HOOK_INSERTIONS = ['useState', 'useState', 'useState', 'useState'];
+const NEW_HOOK_INSERTIONS = ['useState', 'useState', 'useState', 'useState', 'useState'];
 
 /** 从左到右对齐：允许在白名单里的 hook 处跳过新实现多出来的项。 */
 function alignHooks(oldNames, newNames, insertions) {
@@ -90,7 +91,7 @@ function alignHooks(oldNames, newNames, insertions) {
   return {ok: j === oldNames.length && pending.length === 0, at: i, expected: undefined, got: undefined, skippedAt};
 }
 
-test('R1 · Page 的 hooks 顺序与旧实现逐项相同（仅放行三处白名单插入）', () => {
+test('R1 · Page 的 hooks 顺序与旧实现逐项相同（仅放行白名单插入）', () => {
   assert.equal(OLD_HOOKS.length, 123, '旧实现的 hooks 调用数（含 1 个 useTheme）');
   assert.equal(NEW_HOOKS.length, OLD_HOOKS.length + NEW_HOOK_INSERTIONS.length,
     'hook 数量与白名单不符：' + NEW_HOOKS.length);
@@ -98,7 +99,7 @@ test('R1 · Page 的 hooks 顺序与旧实现逐项相同（仅放行三处白�
   assert.ok(aligned.ok, 'hook 顺序错位：第 ' + aligned.at + ' 项期望 '
     + aligned.expected + '，实际 ' + aligned.got);
   assert.deepEqual(aligned.skippedAt.map((index) => NEW_HOOKS[index].name), NEW_HOOK_INSERTIONS,
-    '被跳过的项必须正好是白名单里的三个 useState');
+    '被跳过的项必须正好是白名单里的 useState');
 });
 
 test('R1 · hook 构成与施工图一致：useState 72 / useRef 26 / useEffect 16 / useMemo 5 / useCallback 3 / useTheme 1', () => {
@@ -161,6 +162,10 @@ test('R2 · 25 个 useRef 仍在 Page 体内，且 key ref 的读写点没被搬
 // nodesRef +1：载入外部图后按节点真实尺寸适配视野（fitViewToGraph）。
 // wfRef +7：D1 空图守卫 1 处；保存浮层与「存为工作流 / 存为配方」共 6 处（读当前画布做剥离与提交）。
 // nodesRef +1：载入外部图后按节点真实尺寸适配视野（fitViewToGraph）。
+// wfRef +2：保存回原配方（saveRecipeBack 读画布做 workflow 替换）1 处；「保存为新的配方」
+//   在签名冲突后重建工作流的重试路径多一次读画布 1 处。
+// wfRef -2（2026-11-22）：saveAsRecipe 不再自己 POST library 造容器工作流 —— 归属交给
+//   服务端 ensureRecipeWorkflow，重试分支也去掉了，那 2 处读画布的代码随之删除。
 const allowedExtra = {wfRef: 6, nodesRef: 1, nameRef: 2, libIdRef: 1};
   for (const name of bridges) {
     const oldCount = refUseCount(LEGACY_SOURCE, 'js', name);

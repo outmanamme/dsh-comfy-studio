@@ -71,9 +71,9 @@ export const H3_FPS = 24;
 export const H3_GRID_BASE = 5;
 export const H3_GRID_STEP = 17;
 export const H3_MIN_SECONDS = 1;
-export const H3_MAX_SECONDS = 15;
-export const H3_MAX_FRAMES = 362;
-export const DURATION_GRID_HINT = '帧网格 1 秒 = 39 · 5 秒 = 124 · 10 秒 = 243 · 15 秒 = 362 帧（24 fps，17k+5 取整）';
+export const H3_MAX_SECONDS = 17;
+export const H3_MAX_FRAMES = 413;
+export const DURATION_GRID_HINT = '帧网格 1 秒 = 39 · 5 秒 = 124 · 10 秒 = 243 · 15 秒 = 362 · 17 秒 = 413 帧（24 fps，17k+5 取整；362 以上属未验证区间）';
 
 /**
  * 秒 → 帧数，与 recipe-h3.js 的 framesFor 逐字同式。

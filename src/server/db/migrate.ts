@@ -122,6 +122,11 @@ export function migrateFromJson(options: MigrateOptions): MigrateReport {
     errors: [],
   };
 
+  // 六个域的 UPSERT 包在同一个事务里：中途抛错就整体回滚，不会留下
+  // 「runs 是新的、media 还是旧的」这种半迁移状态。tx 是嵌套感知的，
+  // 调用方（迁移脚本 / 单测）再包一层也不会重复 BEGIN。
+  return db.tx(() => {
+
   const upsertRun = db.db.prepare(`
     INSERT INTO runs (
       prompt_id, at_ms, started_ms, finished_ms, duration_sec, status, source, kind, recipe,
@@ -150,19 +155,20 @@ export function migrateFromJson(options: MigrateOptions): MigrateReport {
       node_count=excluded.node_count, updated_ms=excluded.updated_ms, graph=excluded.graph
   `);
   const upsertRecipe = db.db.prepare(`
-    INSERT INTO recipes (id, kind, name, label, workflow_sig, base_id, bind, params, ui, output, updated_ms, raw)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    INSERT INTO recipes (id, kind, name, label, workflow_id, workflow_sig, base_id, bind, params, defaults, pinned, aliases, ui, output, updated_ms, raw)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET
-      kind=excluded.kind, name=excluded.name, label=excluded.label, workflow_sig=excluded.workflow_sig,
-      base_id=excluded.base_id, bind=excluded.bind, params=excluded.params, ui=excluded.ui,
-      output=excluded.output, updated_ms=excluded.updated_ms, raw=excluded.raw
+      kind=excluded.kind, name=excluded.name, label=excluded.label, workflow_id=excluded.workflow_id,
+      workflow_sig=excluded.workflow_sig, base_id=excluded.base_id, bind=excluded.bind,
+      params=excluded.params, defaults=excluded.defaults, pinned=excluded.pinned, aliases=excluded.aliases,
+      ui=excluded.ui, output=excluded.output, updated_ms=excluded.updated_ms, raw=excluded.raw
   `);
   const upsertMedia = db.db.prepare(`
     INSERT INTO media (
       id, prompt_id, node_id, slot_index, slot_mid, kind, source, abs_path, rel_dir, filename, ext,
       bytes, sha256, state, origin, created_ms, mtime_ms, width, height, duration_ms,
-      thumb_path, thumb_state, deleted_ms, raw
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      thumb_path, thumb_state, raw
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET
       prompt_id=excluded.prompt_id, node_id=excluded.node_id, slot_index=excluded.slot_index,
       slot_mid=excluded.slot_mid, kind=excluded.kind, source=excluded.source, abs_path=excluded.abs_path,
@@ -249,10 +255,12 @@ export function migrateFromJson(options: MigrateOptions): MigrateReport {
         try {
           const raw = asRecord(readJson(join(dir, name)));
           const id = basename(name, '.json');
-          const graph = asRecord(raw.workflow);
+          // 参数束（新模型）：workflow_id / defaults / pinned / aliases 是权威字段；
+          // 旧配方文件没有这些键时逐项退到 null / 0，不做形状判断（DB 只是读模型）。
           upsertRecipe.run(
-            id, kind, strOf(raw.name) ?? id, strOf(raw.label), strOf(raw.workflowSig), strOf(raw.baseId),
-            jsonOf(raw.bind), jsonOf(raw.params), jsonOf(raw.ui), jsonOf(raw.output),
+            id, kind, strOf(raw.name) ?? id, strOf(raw.label), strOf(raw.workflowId), strOf(raw.workflowSig),
+            strOf(raw.baseId), jsonOf(raw.bind), jsonOf(raw.params), jsonOf(raw.defaults),
+            raw.pinned === true ? 1 : 0, jsonOf(raw.aliases), jsonOf(raw.ui), jsonOf(raw.output),
             msOf(raw.updatedAt) ?? 0, JSON.stringify(raw),
           );
           report.recipes.written += 1;
@@ -288,7 +296,7 @@ export function migrateFromJson(options: MigrateOptions): MigrateReport {
         row.id, row.promptId, row.nodeId, row.slotIndex === null ? null : intOf(row.slotIndex),
         intOf(row.slotMid), row.kind, row.source, row.absPath,
         row.relDir, row.filename, row.ext, intOf(row.bytes), row.sha256, row.state, row.origin,
-        intOf(row.createdMs), intOf(row.mtimeMs), null, null, null, null, 0, null, jsonOf(row.raw),
+        intOf(row.createdMs), intOf(row.mtimeMs), null, null, null, null, 0, jsonOf(row.raw),
       );
       report.media.written += 1;
     };
@@ -411,4 +419,5 @@ export function migrateFromJson(options: MigrateOptions): MigrateReport {
     .run('migrated_at', new Date().toISOString());
 
   return report;
+  });
 }

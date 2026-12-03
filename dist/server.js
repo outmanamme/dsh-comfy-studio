@@ -20875,7 +20875,7 @@ var require_content_disposition = __commonJS({
     "use strict";
     module2.exports = contentDisposition;
     module2.exports.parse = parse2;
-    var basename3 = __require("path").basename;
+    var basename4 = __require("path").basename;
     var ENCODE_URL_ATTR_CHAR_REGEXP = /[\x00-\x20"'()*,/:;<=>?@[\\\]{}\x7f]/g;
     var HEX_ESCAPE_REGEXP = /%[0-9A-Fa-f]{2}/;
     var HEX_ESCAPE_REPLACE_REGEXP = /%([0-9A-Fa-f]{2})/g;
@@ -20910,9 +20910,9 @@ var require_content_disposition = __commonJS({
       if (typeof fallback === "string" && NON_LATIN1_REGEXP.test(fallback)) {
         throw new TypeError("fallback must be ISO-8859-1 string");
       }
-      var name2 = basename3(filename);
+      var name2 = basename4(filename);
       var isQuotedString = TEXT_REGEXP.test(name2);
-      var fallbackName = typeof fallback !== "string" ? fallback && getlatin1(name2) : basename3(fallback);
+      var fallbackName = typeof fallback !== "string" ? fallback && getlatin1(name2) : basename4(fallback);
       var hasFallback = typeof fallbackName === "string" && fallbackName !== name2;
       if (hasFallback || !isQuotedString || HEX_ESCAPE_REGEXP.test(name2)) {
         params["filename*"] = name2;
@@ -24458,6 +24458,48 @@ var stateDir = () => join(config.dataHome, "comfy-studio");
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join as join2 } from "node:path";
+function dropLegacyColumns(db) {
+  const dropped = [];
+  const legacy = [
+    { table: "media", column: "deleted_ms" }
+  ];
+  for (const { table, column } of legacy) {
+    let columns;
+    try {
+      columns = db.prepare("PRAGMA table_info(" + table + ")").all();
+    } catch {
+      continue;
+    }
+    if (!columns.some((item) => item.name === column)) continue;
+    try {
+      db.exec("ALTER TABLE " + table + " DROP COLUMN " + column);
+      dropped.push(table + "." + column);
+    } catch (error) {
+      console.warn("[comfy-studio] \u8DF3\u8FC7\u6E05\u7406 " + table + "." + column + "\uFF1A" + (error instanceof Error ? error.message : String(error)));
+    }
+  }
+  return dropped;
+}
+function ensureColumns(db, table, columns) {
+  const added = [];
+  let existing;
+  try {
+    existing = db.prepare("PRAGMA table_info(" + table + ")").all();
+  } catch {
+    return added;
+  }
+  const names = new Set(existing.map((item) => String(item.name ?? "")));
+  for (const { column, ddl } of columns) {
+    if (names.has(column)) continue;
+    try {
+      db.exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + ddl);
+      added.push(table + "." + column);
+    } catch (error) {
+      console.warn("[comfy-studio] \u8DF3\u8FC7\u8865\u5217 " + table + "." + column + "\uFF1A" + (error instanceof Error ? error.message : String(error)));
+    }
+  }
+  return added;
+}
 function openDb(options) {
   const { file, schemaFile, schemaSql, busyTimeoutMs = 5e3 } = options;
   mkdirSync(dirname(file), { recursive: true });
@@ -24470,6 +24512,22 @@ function openDb(options) {
     db.exec(schemaSql);
   } else if (schemaFile !== void 0) {
     db.exec(readFileSync(schemaFile, "utf8"));
+  }
+  dropLegacyColumns(db);
+  ensureColumns(db, "recipes", [
+    { column: "workflow_id", ddl: "TEXT" },
+    { column: "defaults", ddl: "TEXT" },
+    { column: "pinned", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { column: "aliases", ddl: "TEXT" }
+  ]);
+  for (const ddl of [
+    "CREATE INDEX IF NOT EXISTS recipes_workflow ON recipes(workflow_id, updated_ms DESC)",
+    "CREATE INDEX IF NOT EXISTS recipes_name ON recipes(name)"
+  ]) {
+    try {
+      db.exec(ddl);
+    } catch {
+    }
   }
   let depth = 0;
   return {
@@ -24531,8 +24589,7 @@ var LIST_COLUMN_NAMES = [
   "height",
   "duration_ms",
   "thumb_path",
-  "thumb_state",
-  "deleted_ms"
+  "thumb_state"
 ];
 var LIST_COLUMNS = LIST_COLUMN_NAMES.join(", ");
 var LIST_COLUMNS_QUALIFIED = LIST_COLUMN_NAMES.map((column) => "media." + column).join(", ");
@@ -24570,8 +24627,7 @@ function rowToItem(row) {
     height: numOrNull(row.height),
     durationMs: numOrNull(row.duration_ms),
     thumbPath: row.thumb_path ?? null,
-    thumbState: Number(row.thumb_state ?? 0),
-    deletedAt: toIso(row.deleted_ms)
+    thumbState: Number(row.thumb_state ?? 0)
   };
 }
 function listMedia(db, options = {}) {
@@ -24753,7 +24809,8 @@ function migrateFromJson(options) {
     fts: zero(),
     errors: []
   };
-  const upsertRun = db.db.prepare(`
+  return db.tx(() => {
+    const upsertRun = db.db.prepare(`
     INSERT INTO runs (
       prompt_id, at_ms, started_ms, finished_ms, duration_sec, status, source, kind, recipe,
       origin, request_id, client_id, node_count, workflow_slim, error_msg, lost_reason, updated_ms
@@ -24766,34 +24823,35 @@ function migrateFromJson(options) {
       workflow_slim=excluded.workflow_slim, error_msg=excluded.error_msg,
       lost_reason=excluded.lost_reason, updated_ms=excluded.updated_ms
   `);
-  const upsertPayload = db.db.prepare(`
+    const upsertPayload = db.db.prepare(`
     INSERT INTO run_payloads (prompt_id, workflow, nodes, outputs, params, executed, output_slots)
     VALUES (?,?,?,?,?,?,?)
     ON CONFLICT(prompt_id) DO UPDATE SET
       workflow=excluded.workflow, nodes=excluded.nodes, outputs=excluded.outputs,
       params=excluded.params, executed=excluded.executed, output_slots=excluded.output_slots
   `);
-  const upsertWorkflow = db.db.prepare(`
+    const upsertWorkflow = db.db.prepare(`
     INSERT INTO workflows (id, name, note, tags, source, node_count, updated_ms, graph)
     VALUES (?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET
       name=excluded.name, note=excluded.note, tags=excluded.tags, source=excluded.source,
       node_count=excluded.node_count, updated_ms=excluded.updated_ms, graph=excluded.graph
   `);
-  const upsertRecipe = db.db.prepare(`
-    INSERT INTO recipes (id, kind, name, label, workflow_sig, base_id, bind, params, ui, output, updated_ms, raw)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    const upsertRecipe = db.db.prepare(`
+    INSERT INTO recipes (id, kind, name, label, workflow_id, workflow_sig, base_id, bind, params, defaults, pinned, aliases, ui, output, updated_ms, raw)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET
-      kind=excluded.kind, name=excluded.name, label=excluded.label, workflow_sig=excluded.workflow_sig,
-      base_id=excluded.base_id, bind=excluded.bind, params=excluded.params, ui=excluded.ui,
-      output=excluded.output, updated_ms=excluded.updated_ms, raw=excluded.raw
+      kind=excluded.kind, name=excluded.name, label=excluded.label, workflow_id=excluded.workflow_id,
+      workflow_sig=excluded.workflow_sig, base_id=excluded.base_id, bind=excluded.bind,
+      params=excluded.params, defaults=excluded.defaults, pinned=excluded.pinned, aliases=excluded.aliases,
+      ui=excluded.ui, output=excluded.output, updated_ms=excluded.updated_ms, raw=excluded.raw
   `);
-  const upsertMedia = db.db.prepare(`
+    const upsertMedia = db.db.prepare(`
     INSERT INTO media (
       id, prompt_id, node_id, slot_index, slot_mid, kind, source, abs_path, rel_dir, filename, ext,
       bytes, sha256, state, origin, created_ms, mtime_ms, width, height, duration_ms,
-      thumb_path, thumb_state, deleted_ms, raw
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      thumb_path, thumb_state, raw
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET
       prompt_id=excluded.prompt_id, node_id=excluded.node_id, slot_index=excluded.slot_index,
       slot_mid=excluded.slot_mid, kind=excluded.kind, source=excluded.source, abs_path=excluded.abs_path,
@@ -24801,292 +24859,295 @@ function migrateFromJson(options) {
       sha256=excluded.sha256, state=excluded.state, origin=excluded.origin,
       created_ms=excluded.created_ms, mtime_ms=excluded.mtime_ms, raw=excluded.raw
   `);
-  const upsertJob = db.db.prepare(`
+    const upsertJob = db.db.prepare(`
     INSERT INTO jobs (prompt_id, at_ms, status, recipe, kind, file, note, payload)
     VALUES (?,?,?,?,?,?,?,?)
     ON CONFLICT(prompt_id) DO UPDATE SET
       at_ms=excluded.at_ms, status=excluded.status, recipe=excluded.recipe, kind=excluded.kind,
       file=excluded.file, note=excluded.note, payload=excluded.payload
   `);
-  if (only.has("runs")) {
-    const dir = join3(stateDir2, "runs");
-    for (const name2 of readDirSafe(dir)) {
-      if (!name2.endsWith(".json")) continue;
-      if (!isFresh(join3(dir, name2))) continue;
-      report.runs.read += 1;
-      if (only.has("payloads")) report.payloads.read += 1;
-      try {
-        const raw = asRecord(readJson(join3(dir, name2)));
-        const promptId = strOf(raw.promptId) ?? basename(name2, ".json");
-        const atMs = msOf(raw.at) ?? msOf(raw.startedAt) ?? msOf(raw.updatedAt) ?? 0;
-        const error = asRecord(raw.error);
-        upsertRun.run(
-          promptId,
-          atMs,
-          msOf(raw.startedAt),
-          msOf(raw.finishedAt),
-          typeof raw.durationSec === "number" ? raw.durationSec : null,
-          strOf(raw.status) ?? "unknown",
-          strOf(raw.source),
-          strOf(raw.kind),
-          strOf(raw.recipe),
-          strOf(raw.origin),
-          strOf(raw.requestId),
-          strOf(raw.clientId),
-          typeof raw.nodeCount === "number" ? raw.nodeCount : Array.isArray(raw.nodes) ? raw.nodes.length : 0,
-          raw.workflowSlim === true ? 1 : 0,
-          strOf(error.message),
-          strOf(raw.lostReason),
-          msOf(raw.updatedAt) ?? atMs
-        );
-        report.runs.written += 1;
-        if (only.has("payloads")) {
-          upsertPayload.run(
-            promptId,
-            jsonOf(raw.workflow),
-            jsonOf(raw.nodes),
-            jsonOf(raw.outputs),
-            jsonOf(raw.params),
-            jsonOf(raw.executed),
-            jsonOf(raw.outputSlots)
-          );
-          report.payloads.written += 1;
-        }
-      } catch (error) {
-        report.runs.skipped += 1;
-        report.errors.push(name2 + ": " + (error instanceof Error ? error.message : String(error)));
-      }
-    }
-  }
-  if (only.has("workflows")) {
-    const dir = join3(stateDir2, "workflows");
-    for (const name2 of readDirSafe(dir)) {
-      if (!name2.endsWith(".json")) continue;
-      report.workflows.read += 1;
-      try {
-        const raw = asRecord(readJson(join3(dir, name2)));
-        const id = strOf(raw.id) ?? basename(name2, ".json");
-        const graph = asRecord(raw.workflow);
-        upsertWorkflow.run(
-          id,
-          strOf(raw.name) ?? id,
-          typeof raw.note === "string" ? raw.note : "",
-          jsonOf(Array.isArray(raw.tags) ? raw.tags : []),
-          strOf(raw.source) ?? "user",
-          Object.keys(graph).length,
-          msOf(raw.updatedAt) ?? 0,
-          jsonOf(graph) ?? "{}"
-        );
-        report.workflows.written += 1;
-      } catch (error) {
-        report.workflows.skipped += 1;
-        report.errors.push(name2 + ": " + (error instanceof Error ? error.message : String(error)));
-      }
-    }
-  }
-  if (only.has("recipes")) {
-    for (const kind of ["image", "video"]) {
-      const dir = join3(stateDir2, "recipes", kind);
+    if (only.has("runs")) {
+      const dir = join3(stateDir2, "runs");
       for (const name2 of readDirSafe(dir)) {
         if (!name2.endsWith(".json")) continue;
-        report.recipes.read += 1;
+        if (!isFresh(join3(dir, name2))) continue;
+        report.runs.read += 1;
+        if (only.has("payloads")) report.payloads.read += 1;
         try {
           const raw = asRecord(readJson(join3(dir, name2)));
-          const id = basename(name2, ".json");
-          const graph = asRecord(raw.workflow);
-          upsertRecipe.run(
-            id,
-            kind,
-            strOf(raw.name) ?? id,
-            strOf(raw.label),
-            strOf(raw.workflowSig),
-            strOf(raw.baseId),
-            jsonOf(raw.bind),
-            jsonOf(raw.params),
-            jsonOf(raw.ui),
-            jsonOf(raw.output),
-            msOf(raw.updatedAt) ?? 0,
-            JSON.stringify(raw)
+          const promptId = strOf(raw.promptId) ?? basename(name2, ".json");
+          const atMs = msOf(raw.at) ?? msOf(raw.startedAt) ?? msOf(raw.updatedAt) ?? 0;
+          const error = asRecord(raw.error);
+          upsertRun.run(
+            promptId,
+            atMs,
+            msOf(raw.startedAt),
+            msOf(raw.finishedAt),
+            typeof raw.durationSec === "number" ? raw.durationSec : null,
+            strOf(raw.status) ?? "unknown",
+            strOf(raw.source),
+            strOf(raw.kind),
+            strOf(raw.recipe),
+            strOf(raw.origin),
+            strOf(raw.requestId),
+            strOf(raw.clientId),
+            typeof raw.nodeCount === "number" ? raw.nodeCount : Array.isArray(raw.nodes) ? raw.nodes.length : 0,
+            raw.workflowSlim === true ? 1 : 0,
+            strOf(error.message),
+            strOf(raw.lostReason),
+            msOf(raw.updatedAt) ?? atMs
           );
-          report.recipes.written += 1;
-        } catch (error) {
-          report.recipes.skipped += 1;
-          report.errors.push(kind + "/" + name2 + ": " + (error instanceof Error ? error.message : String(error)));
-        }
-      }
-    }
-  }
-  if (only.has("media")) {
-    const outputs = join3(stateDir2, "outputs");
-    const metaDir = join3(outputs, ".meta");
-    const seen = /* @__PURE__ */ new Set();
-    const ownedByMeta = /* @__PURE__ */ new Set();
-    const intOf = (value) => typeof value === "number" && Number.isFinite(value) ? Math.round(value) : 0;
-    const put = (row) => {
-      if (seen.has(row.id)) return;
-      seen.add(row.id);
-      upsertMedia.run(
-        row.id,
-        row.promptId,
-        row.nodeId,
-        row.slotIndex === null ? null : intOf(row.slotIndex),
-        intOf(row.slotMid),
-        row.kind,
-        row.source,
-        row.absPath,
-        row.relDir,
-        row.filename,
-        row.ext,
-        intOf(row.bytes),
-        row.sha256,
-        row.state,
-        row.origin,
-        intOf(row.createdMs),
-        intOf(row.mtimeMs),
-        null,
-        null,
-        null,
-        null,
-        0,
-        null,
-        jsonOf(row.raw)
-      );
-      report.media.written += 1;
-    };
-    for (const name2 of readDirSafe(metaDir)) {
-      if (!name2.endsWith(".json")) continue;
-      report.media.read += 1;
-      try {
-        const raw = asRecord(readJson(join3(metaDir, name2)));
-        const slot = asRecord(raw.slot);
-        const file = strOf(raw.file) ?? "";
-        if (file === "") {
-          report.media.skipped += 1;
-          continue;
-        }
-        const ext = strOf(raw.ext) ?? extname(file).toLowerCase();
-        ownedByMeta.add(file);
-        put({
-          id: strOf(raw.id) ?? basename(name2, ".json"),
-          promptId: strOf(raw.promptId),
-          nodeId: strOf(raw.nodeId),
-          slotIndex: typeof slot.index === "number" ? slot.index : null,
-          slotMid: slot.mid === true ? 1 : 0,
-          kind: strOf(raw.kind) ?? MEDIA_EXT[ext] ?? "image",
-          source: strOf(raw.source) ?? "studio",
-          absPath: file,
-          relDir: null,
-          filename: basename(file),
-          ext,
-          bytes: typeof raw.bytes === "number" ? raw.bytes : 0,
-          sha256: strOf(raw.sha256),
-          state: strOf(raw.state),
-          origin: strOf(raw.origin),
-          createdMs: msOf(raw.createdAt) ?? 0,
-          mtimeMs: 0,
-          raw
-        });
-      } catch (error) {
-        report.media.skipped += 1;
-        report.errors.push(".meta/" + name2 + ": " + (error instanceof Error ? error.message : String(error)));
-      }
-    }
-    const scanDir = (dir, relDir, prefixId) => {
-      for (const name2 of readDirSafe(dir)) {
-        const ext = extname(name2).toLowerCase();
-        const kind = MEDIA_EXT[ext];
-        if (kind === void 0) continue;
-        report.media.read += 1;
-        const file = join3(dir, name2);
-        if (ownedByMeta.has(file)) continue;
-        const stem = name2.slice(0, name2.length - ext.length);
-        const id = prefixId && relDir !== null ? relDir + "/" + stem : taskIdOf(name2);
-        if (seen.has(id)) continue;
-        let stat;
-        try {
-          const s = statSync(file);
-          if (!s.isFile()) continue;
-          stat = { size: s.size, mtimeMs: s.mtimeMs };
-        } catch (error) {
-          report.media.skipped += 1;
-          report.errors.push(file + ": " + (error instanceof Error ? error.message : String(error)));
-          continue;
-        }
-        const match = OUTPUT_ID_RE.exec(id);
-        put({
-          id,
-          promptId: match ? match[1] ?? null : null,
-          nodeId: match ? match[2] ?? null : null,
-          slotIndex: match ? Number(match[3]) : null,
-          slotMid: match && match[4] ? 1 : 0,
-          kind,
-          source: "studio",
-          absPath: file,
-          relDir,
-          filename: name2,
-          ext,
-          bytes: stat.size,
-          sha256: null,
-          state: "ready",
-          origin: "scan",
-          createdMs: stat.mtimeMs,
-          mtimeMs: stat.mtimeMs,
-          raw: null
-        });
-      }
-    };
-    scanDir(join3(outputs, "images"), "images", false);
-    scanDir(join3(outputs, "videos"), "videos", false);
-    for (const name2 of readDirSafe(outputs)) {
-      if (name2 === "images" || name2 === "videos" || name2 === ".meta" || name2 === ".thumbs") continue;
-      const dir = join3(outputs, name2);
-      try {
-        if (!statSync(dir).isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      scanDir(dir, name2, true);
-    }
-    report.fts.read = Number(
-      db.db.prepare("SELECT COUNT(*) AS c FROM media").get().c ?? 0
-    );
-    report.fts.written = rebuildMediaFts(db.db);
-  }
-  if (only.has("jobs")) {
-    const file = join3(stateDir2, "jobs.json");
-    if (existsSync(file)) {
-      try {
-        const list = readJson(file);
-        if (Array.isArray(list)) {
-          for (const item of list) {
-            report.jobs.read += 1;
-            const raw = asRecord(item);
-            const promptId = strOf(raw.promptId);
-            if (promptId === null) {
-              report.jobs.skipped += 1;
-              continue;
-            }
-            upsertJob.run(
+          report.runs.written += 1;
+          if (only.has("payloads")) {
+            upsertPayload.run(
               promptId,
-              msOf(raw.at) ?? 0,
-              strOf(raw.status),
-              strOf(raw.recipe),
-              strOf(raw.kind),
-              strOf(raw.file),
-              strOf(raw.note),
+              jsonOf(raw.workflow),
+              jsonOf(raw.nodes),
+              jsonOf(raw.outputs),
+              jsonOf(raw.params),
+              jsonOf(raw.executed),
+              jsonOf(raw.outputSlots)
+            );
+            report.payloads.written += 1;
+          }
+        } catch (error) {
+          report.runs.skipped += 1;
+          report.errors.push(name2 + ": " + (error instanceof Error ? error.message : String(error)));
+        }
+      }
+    }
+    if (only.has("workflows")) {
+      const dir = join3(stateDir2, "workflows");
+      for (const name2 of readDirSafe(dir)) {
+        if (!name2.endsWith(".json")) continue;
+        report.workflows.read += 1;
+        try {
+          const raw = asRecord(readJson(join3(dir, name2)));
+          const id = strOf(raw.id) ?? basename(name2, ".json");
+          const graph = asRecord(raw.workflow);
+          upsertWorkflow.run(
+            id,
+            strOf(raw.name) ?? id,
+            typeof raw.note === "string" ? raw.note : "",
+            jsonOf(Array.isArray(raw.tags) ? raw.tags : []),
+            strOf(raw.source) ?? "user",
+            Object.keys(graph).length,
+            msOf(raw.updatedAt) ?? 0,
+            jsonOf(graph) ?? "{}"
+          );
+          report.workflows.written += 1;
+        } catch (error) {
+          report.workflows.skipped += 1;
+          report.errors.push(name2 + ": " + (error instanceof Error ? error.message : String(error)));
+        }
+      }
+    }
+    if (only.has("recipes")) {
+      for (const kind of ["image", "video"]) {
+        const dir = join3(stateDir2, "recipes", kind);
+        for (const name2 of readDirSafe(dir)) {
+          if (!name2.endsWith(".json")) continue;
+          report.recipes.read += 1;
+          try {
+            const raw = asRecord(readJson(join3(dir, name2)));
+            const id = basename(name2, ".json");
+            upsertRecipe.run(
+              id,
+              kind,
+              strOf(raw.name) ?? id,
+              strOf(raw.label),
+              strOf(raw.workflowId),
+              strOf(raw.workflowSig),
+              strOf(raw.baseId),
+              jsonOf(raw.bind),
+              jsonOf(raw.params),
+              jsonOf(raw.defaults),
+              raw.pinned === true ? 1 : 0,
+              jsonOf(raw.aliases),
+              jsonOf(raw.ui),
+              jsonOf(raw.output),
+              msOf(raw.updatedAt) ?? 0,
               JSON.stringify(raw)
             );
-            report.jobs.written += 1;
+            report.recipes.written += 1;
+          } catch (error) {
+            report.recipes.skipped += 1;
+            report.errors.push(kind + "/" + name2 + ": " + (error instanceof Error ? error.message : String(error)));
           }
         }
-      } catch (error) {
-        report.errors.push("jobs.json: " + (error instanceof Error ? error.message : String(error)));
       }
     }
-  }
-  db.db.prepare("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run("schema_version", "1");
-  db.db.prepare("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run("migrated_at", (/* @__PURE__ */ new Date()).toISOString());
-  return report;
+    if (only.has("media")) {
+      const outputs = join3(stateDir2, "outputs");
+      const metaDir = join3(outputs, ".meta");
+      const seen = /* @__PURE__ */ new Set();
+      const ownedByMeta = /* @__PURE__ */ new Set();
+      const intOf = (value) => typeof value === "number" && Number.isFinite(value) ? Math.round(value) : 0;
+      const put = (row) => {
+        if (seen.has(row.id)) return;
+        seen.add(row.id);
+        upsertMedia.run(
+          row.id,
+          row.promptId,
+          row.nodeId,
+          row.slotIndex === null ? null : intOf(row.slotIndex),
+          intOf(row.slotMid),
+          row.kind,
+          row.source,
+          row.absPath,
+          row.relDir,
+          row.filename,
+          row.ext,
+          intOf(row.bytes),
+          row.sha256,
+          row.state,
+          row.origin,
+          intOf(row.createdMs),
+          intOf(row.mtimeMs),
+          null,
+          null,
+          null,
+          null,
+          0,
+          jsonOf(row.raw)
+        );
+        report.media.written += 1;
+      };
+      for (const name2 of readDirSafe(metaDir)) {
+        if (!name2.endsWith(".json")) continue;
+        report.media.read += 1;
+        try {
+          const raw = asRecord(readJson(join3(metaDir, name2)));
+          const slot = asRecord(raw.slot);
+          const file = strOf(raw.file) ?? "";
+          if (file === "") {
+            report.media.skipped += 1;
+            continue;
+          }
+          const ext = strOf(raw.ext) ?? extname(file).toLowerCase();
+          ownedByMeta.add(file);
+          put({
+            id: strOf(raw.id) ?? basename(name2, ".json"),
+            promptId: strOf(raw.promptId),
+            nodeId: strOf(raw.nodeId),
+            slotIndex: typeof slot.index === "number" ? slot.index : null,
+            slotMid: slot.mid === true ? 1 : 0,
+            kind: strOf(raw.kind) ?? MEDIA_EXT[ext] ?? "image",
+            source: strOf(raw.source) ?? "studio",
+            absPath: file,
+            relDir: null,
+            filename: basename(file),
+            ext,
+            bytes: typeof raw.bytes === "number" ? raw.bytes : 0,
+            sha256: strOf(raw.sha256),
+            state: strOf(raw.state),
+            origin: strOf(raw.origin),
+            createdMs: msOf(raw.createdAt) ?? 0,
+            mtimeMs: 0,
+            raw
+          });
+        } catch (error) {
+          report.media.skipped += 1;
+          report.errors.push(".meta/" + name2 + ": " + (error instanceof Error ? error.message : String(error)));
+        }
+      }
+      const scanDir = (dir, relDir, prefixId) => {
+        for (const name2 of readDirSafe(dir)) {
+          const ext = extname(name2).toLowerCase();
+          const kind = MEDIA_EXT[ext];
+          if (kind === void 0) continue;
+          report.media.read += 1;
+          const file = join3(dir, name2);
+          if (ownedByMeta.has(file)) continue;
+          const stem = name2.slice(0, name2.length - ext.length);
+          const id = prefixId && relDir !== null ? relDir + "/" + stem : taskIdOf(name2);
+          if (seen.has(id)) continue;
+          let stat;
+          try {
+            const s = statSync(file);
+            if (!s.isFile()) continue;
+            stat = { size: s.size, mtimeMs: s.mtimeMs };
+          } catch (error) {
+            report.media.skipped += 1;
+            report.errors.push(file + ": " + (error instanceof Error ? error.message : String(error)));
+            continue;
+          }
+          const match = OUTPUT_ID_RE.exec(id);
+          put({
+            id,
+            promptId: match ? match[1] ?? null : null,
+            nodeId: match ? match[2] ?? null : null,
+            slotIndex: match ? Number(match[3]) : null,
+            slotMid: match && match[4] ? 1 : 0,
+            kind,
+            source: "studio",
+            absPath: file,
+            relDir,
+            filename: name2,
+            ext,
+            bytes: stat.size,
+            sha256: null,
+            state: "ready",
+            origin: "scan",
+            createdMs: stat.mtimeMs,
+            mtimeMs: stat.mtimeMs,
+            raw: null
+          });
+        }
+      };
+      scanDir(join3(outputs, "images"), "images", false);
+      scanDir(join3(outputs, "videos"), "videos", false);
+      for (const name2 of readDirSafe(outputs)) {
+        if (name2 === "images" || name2 === "videos" || name2 === ".meta" || name2 === ".thumbs") continue;
+        const dir = join3(outputs, name2);
+        try {
+          if (!statSync(dir).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        scanDir(dir, name2, true);
+      }
+      report.fts.read = Number(
+        db.db.prepare("SELECT COUNT(*) AS c FROM media").get().c ?? 0
+      );
+      report.fts.written = rebuildMediaFts(db.db);
+    }
+    if (only.has("jobs")) {
+      const file = join3(stateDir2, "jobs.json");
+      if (existsSync(file)) {
+        try {
+          const list = readJson(file);
+          if (Array.isArray(list)) {
+            for (const item of list) {
+              report.jobs.read += 1;
+              const raw = asRecord(item);
+              const promptId = strOf(raw.promptId);
+              if (promptId === null) {
+                report.jobs.skipped += 1;
+                continue;
+              }
+              upsertJob.run(
+                promptId,
+                msOf(raw.at) ?? 0,
+                strOf(raw.status),
+                strOf(raw.recipe),
+                strOf(raw.kind),
+                strOf(raw.file),
+                strOf(raw.note),
+                JSON.stringify(raw)
+              );
+              report.jobs.written += 1;
+            }
+          }
+        } catch (error) {
+          report.errors.push("jobs.json: " + (error instanceof Error ? error.message : String(error)));
+        }
+      }
+    }
+    db.db.prepare("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run("schema_version", "1");
+    db.db.prepare("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run("migrated_at", (/* @__PURE__ */ new Date()).toISOString());
+    return report;
+  });
 }
 
 // src/server/db/dao/runs.ts
@@ -25096,8 +25157,18 @@ function countRuns(db) {
 }
 
 // src/server/services/run-sync.ts
+import { createHash } from "node:crypto";
 import { existsSync as existsSync2, readdirSync as readdirSync2, statSync as statSync2 } from "node:fs";
-import { join as join4 } from "node:path";
+import { basename as basename2, join as join4 } from "node:path";
+function watermarkKey(file) {
+  return basename2(file);
+}
+function shouldIncludeByKey(watermark, atWatermark, file, mtimeMs) {
+  const rounded = Math.round(mtimeMs);
+  if (rounded > watermark) return true;
+  if (rounded < watermark) return false;
+  return !atWatermark.has(watermarkKey(file));
+}
 function scan(dir) {
   const result = { maxMs: 0, atMax: /* @__PURE__ */ new Set() };
   if (!existsSync2(dir)) return result;
@@ -25118,9 +25189,34 @@ function scan(dir) {
   }
   return result;
 }
+function outputsSignature(stateDir2) {
+  const outputs = join4(stateDir2, "outputs");
+  const hash = createHash("sha1");
+  const stamp = (target) => {
+    try {
+      return statSync2(target, { bigint: true }).mtimeNs.toString();
+    } catch {
+      return "0";
+    }
+  };
+  hash.update(stamp(outputs));
+  let entries = [];
+  try {
+    entries = readdirSync2(outputs).sort();
+  } catch {
+    entries = [];
+  }
+  for (const name2 of entries) {
+    hash.update(name2);
+    hash.update(stamp(join4(outputs, name2)));
+  }
+  return hash.digest("hex").slice(0, 16);
+}
 function createRunSync(options) {
-  const { stateDir: stateDir2, db, intervalMs, only = ["runs", "payloads"], onError } = options;
+  const { stateDir: stateDir2, db, intervalMs, only = ["runs", "payloads", "media"], onError } = options;
   const runsDir = join4(stateDir2, "runs");
+  const domains = new Set(only);
+  let lastOutputsSig = domains.has("media") ? outputsSignature(stateDir2) : "";
   const initial = scan(runsDir);
   let watermark = initial.maxMs;
   let atWatermark = initial.atMax;
@@ -25133,16 +25229,24 @@ function createRunSync(options) {
     totalUpserted: 0,
     errors: []
   };
-  const shouldInclude = (file, mtimeMs) => {
-    const rounded = Math.round(mtimeMs);
-    if (rounded > watermark) return true;
-    if (rounded < watermark) return false;
-    return !atWatermark.has(file.slice(file.lastIndexOf("\\") + 1));
-  };
+  const shouldInclude = (file, mtimeMs) => shouldIncludeByKey(watermark, atWatermark, file, mtimeMs);
   const syncNow = () => {
     const started = performance.now();
     try {
-      const report = migrateFromJson({ stateDir: stateDir2, db, shouldInclude, only });
+      const light = [...domains].filter((domain) => domain !== "media");
+      const report = migrateFromJson({ stateDir: stateDir2, db, shouldInclude, only: light });
+      if (domains.has("media")) {
+        const signature = outputsSignature(stateDir2);
+        if (signature !== lastOutputsSig) {
+          const mediaReport = migrateFromJson({ stateDir: stateDir2, db, only: ["media"] });
+          if (mediaReport !== null) {
+            report.media = mediaReport.media;
+            report.fts = mediaReport.fts;
+            for (const message2 of mediaReport.errors) report.errors.push(message2);
+          }
+          lastOutputsSig = signature;
+        }
+      }
       const next = scan(runsDir);
       if (next.maxMs > watermark) {
         watermark = next.maxMs;
@@ -25293,10 +25397,11 @@ var TOOL_SPECS = [
     properties: {
       sample_ms: { type: "integer", description: "\u5148\u7B49\u8FD9\u4E48\u4E45\uFF08\u6BEB\u79D2\uFF09\u518D\u53D6\u5FEB\u7167\uFF0C\u8BA9\u65B0\u7684 tqdm \u8FDB\u5EA6\u884C\u843D\u76D8\uFF1B\u9ED8\u8BA4 0 \u8868\u793A\u7ACB\u523B\u8FD4\u56DE\u7F13\u5B58\u5FEB\u7167\uFF1B\u4E0A\u9650 5000\u3002" },
       watch_hint: { type: "boolean", description: "true \u65F6\u8FFD\u52A0\u4E00\u53E5\u4E2D\u6587\u5EFA\u8BAE\uFF0C\u4F8B\u5982\u300C\u961F\u5217\u8FD8\u6709 2 \u4E2A\u4EFB\u52A1\u300D\u3002" },
-      prompt_id: { type: "string", description: "\u4F20\u4E86\u5C31\u67E5\u8FD9\u4E2A\u4EFB\u52A1\u7684\u6700\u7EC8\u72B6\u6001\u4E0E\u4EA7\u7269\uFF08\u542B\u56FE/\u89C6\u9891\u94FE\u63A5\uFF09\uFF1B\u4E0D\u4F20\u5219\u770B\u5B9E\u65F6\u5FEB\u7167\u3002" }
+      prompt_id: { type: "string", description: "\u4F20\u4E86\u5C31\u67E5\u8FD9\u4E2A\u4EFB\u52A1\u7684\u6700\u7EC8\u72B6\u6001\u4E0E\u4EA7\u7269\uFF08\u542B\u56FE/\u89C6\u9891\u94FE\u63A5\uFF09\uFF1B\u4E0D\u4F20\u5219\u770B\u5B9E\u65F6\u5FEB\u7167\u3002" },
+      wait_seconds: { type: "integer", description: "\u914D\u5408 prompt_id \u7528\uFF1A\u6700\u591A\u7B49\u8FD9\u4E48\u591A\u79D2\uFF0C\u6BCF 2 \u79D2\u67E5\u4E00\u6B21\uFF0C\u4EFB\u52A1\u8DD1\u5B8C\uFF08\u6216\u5931\u8D25/\u67E5\u4E0D\u5230\uFF09\u5C31\u7ACB\u523B\u8FD4\u56DE\u3002\u9ED8\u8BA4 0 = \u53EA\u67E5\u4E00\u6B21\u3002\u7528\u5B83\u66FF\u4EE3\u81EA\u5DF1 sleep\uFF1A\u5728\u77ED\u8D85\u65F6\u7684\u6267\u884C\u73AF\u5883\u91CC\u786C\u7B49\u4F1A\u628A\u6574\u6BB5\u4EE3\u7801\u62D6\u8D85\u65F6\u3002" }
     },
     required: [],
-    timeoutMs: 3e4,
+    timeoutMs: 9e5,
     outputProperties: {
       summary: { type: "string" },
       hint: { type: "string" },
@@ -25313,7 +25418,7 @@ var TOOL_SPECS = [
   },
   {
     name: "comfy_start_service",
-    description: "\u542F\u52A8\u672C\u673A\u7EDF\u4E00 ComfyUI\uFF088188\uFF0C\u4E00\u5957\u5B9E\u4F8B\u540C\u65F6\u670D\u52A1 Qwen \u56FE\u50CF\u4E0E H3 \u89C6\u9891\uFF09\u3002\u6D41\u7A0B\uFF1A\u5DF2\u5728\u7EBF\u5C31\u76F4\u63A5\u590D\u7528 \u2192 \u5426\u5219\u76F4\u542F python main.py \u2192 \u8F6E\u8BE2\u5230\u5728\u7EBF\u3002",
+    description: "\u542F\u52A8\u672C\u673A\u7EDF\u4E00 ComfyUI\uFF088188\uFF0C\u4E00\u5957\u5B9E\u4F8B\u540C\u65F6\u670D\u52A1 Qwen \u56FE\u50CF\u4E0E H3 \u89C6\u9891\uFF09\u3002\u8FD9\u662F\u552F\u4E00\u5141\u8BB8\u7684\u542F\u52A8\u5165\u53E3\uFF1A\u5DF2\u5728\u7EBF\u5C31\u76F4\u63A5\u590D\u7528 \u2192 \u5426\u5219\u8BA9 19488 \u7F51\u5173 spawn \u5B9E\u4F8B\uFF1B\u7F51\u5173\u6CA1\u5728\u8DD1\u4F1A\u5148\u628A\u5B83\u62C9\u8D77\u6765\u3002\u4E0D\u4F1A\u518D\u76F4\u542F python main.py\u2014\u2014\u90A3\u6837\u51FA\u6765\u7684\u5B9E\u4F8B\u6CA1\u6709\u5F52\u5C5E\u8BB0\u5F55\uFF08\u7F51\u5173\u63A5\u7BA1\u4E0D\u4E86\u3001\u663E\u5B58\u56DE\u6536\u4E0D\u4E86\uFF09\uFF0CComfyUI \u5165\u53E3\u5B88\u536B\u4E5F\u4F1A\u62D2\u7EDD\u3002\u5931\u8D25\u56DE\u6267\u5E26 howTo\uFF1A\u8BE5\u770B\u54EA\u4E2A\u65E5\u5FD7\u3001\u7AEF\u53E3\u88AB\u5916\u6765\u8FDB\u7A0B\u5360\u4E86\u600E\u4E48\u5904\u7406\u3002",
     properties: {},
     required: [],
     timeoutMs: 3e4,
@@ -25356,10 +25461,10 @@ var TOOL_SPECS = [
   },
   {
     name: "comfy_build",
-    description: '\u88C5\u914D\u5E76\u6821\u9A8C\u5DE5\u4F5C\u6D41\u3002\u4F20 workflow \u76F4\u63A5\u89C4\u8303\u5316\uFF08\u628A "3" \u8FD9\u7C7B\u5F15\u7528\u8F6C\u6210 ["3",0]\uFF0C\u81EA\u52A8\u8865\u5E03\u5C40\uFF09\uFF1B\u4F20 spec \u5219\u6309 {"nodes":[{id,class_type,inputs}],"links":[{"from":"3:0","to":"5.prompt"}]} \u7EC4\u88C5\u3002\u8FD4\u56DE\u6821\u9A8C\u540E\u7684 API \u683C\u5F0F\u5DE5\u4F5C\u6D41\u4E0E\u9519\u8BEF/\u63D0\u793A\u6E05\u5355\u3002\u4EA7\u7269\u662F\u300C\u5DE5\u4F5C\u6D41\u300D\u672C\u4F53\uFF1A\u8981\u957F\u671F\u590D\u7528\u5C31 comfy_workflow_save\uFF0C\u8981\u9884\u7F6E\u53C2\u6570\u5C31\u57FA\u4E8E\u5B83 comfy_recipe_save\u3002',
+    description: '\u88C5\u914D\u5E76\u6821\u9A8C\u5DE5\u4F5C\u6D41\u3002\u4F20 workflow \u76F4\u63A5\u89C4\u8303\u5316\uFF08\u628A "3" \u8FD9\u7C7B\u5F15\u7528\u8F6C\u6210 ["3",0]\uFF0C\u81EA\u52A8\u8865\u5E03\u5C40\uFF09\uFF1B\u4F20 spec \u5219\u6309 {"nodes":[{id,class_type,inputs,ui}],"links":[{"from":"3:0","to":"5.prompt"}]} \u7EC4\u88C5\u3002\u8FD4\u56DE\u6821\u9A8C\u540E\u7684 API \u683C\u5F0F\u5DE5\u4F5C\u6D41\u4E0E\u9519\u8BEF/\u63D0\u793A\u6E05\u5355\u3002\u4EA7\u7269\u662F\u300C\u5DE5\u4F5C\u6D41\u300D\u672C\u4F53\uFF1A\u8981\u957F\u671F\u590D\u7528\u5C31 comfy_workflow_save\uFF0C\u8981\u9884\u7F6E\u53C2\u6570\u5C31\u57FA\u4E8E\u5B83 comfy_recipe_save\u3002\u3010\u8282\u70B9\u547D\u540D\u662F\u786C\u8981\u6C42\u3011\u7ED9\u6BCF\u4E2A\u8282\u70B9\u7684 __ui.title \u5199\u8FD9\u4E2A\u8282\u70B9\u5728\u672C\u56FE\u91CC\u7684\u7528\u9014\uFF08\u5982\u300C\u98CE\u683C\u5316lora\u300D\u300C\u4EBA\u7269lora\u300D\u300C\u6B63\u5411\u63D0\u793A\u8BCD\u300D\u300C\u9996\u5E27\u53C2\u8003\u300D\u300C\u5C3A\u5BF8\u63A7\u5236\u300D\uFF09\uFF0C\u4E0D\u8BB8\u7559\u7A7A\u3001\u4E0D\u8BB8\u7167\u6284 class_type\uFF1A\u540C\u540D class_type \u5728\u4E00\u5F20\u56FE\u91CC\u5E38\u5E38\u6709\u597D\u51E0\u4E2A\uFF08\u4E24\u6761 LoraLoaderModelOnly\u3001\u4E09\u56DB\u4E2A CLIPTextEncode\uFF09\uFF0C\u4E0D\u5199\u7528\u9014\uFF0C\u56FE\u5B58\u4E0B\u6765\u4E4B\u540E\u4EBA\u548C agent \u90FD\u5206\u4E0D\u6E05\u54EA\u4E2A\u662F\u54EA\u4E2A\u3002spec \u5F62\u5F0F\u628A\u540C\u4E00\u5BF9\u8C61\u653E\u5728 nodes[].ui\u3002',
     properties: {
-      workflow: { type: "object", description: "API \u683C\u5F0F\u5DE5\u4F5C\u6D41\u5BF9\u8C61\uFF08\u8282\u70B9 id \u2192 {class_type, inputs}\uFF09\u3002" },
-      spec: { type: "object", description: "\u7B80\u5316\u88C5\u914D\u63CF\u8FF0\uFF1Anodes + links\u3002" },
+      workflow: { type: "object", description: "API \u683C\u5F0F\u5DE5\u4F5C\u6D41\u5BF9\u8C61\uFF08\u8282\u70B9 id \u2192 {class_type, inputs, __ui}\uFF09\u3002__ui \u5199 {title, x, y}\uFF1Atitle \u662F\u8282\u70B9\u7528\u9014\u540D\uFF0C\u5FC5\u987B\u6BCF\u4E2A\u8282\u70B9\u90FD\u7ED9\u3002" },
+      spec: { type: "object", description: "\u7B80\u5316\u88C5\u914D\u63CF\u8FF0\uFF1Anodes + links\u3002nodes[].ui \u4E0E workflow \u7684 __ui \u540C\u5F62\uFF08{title,x,y}\uFF09\uFF0C\u6309\u7528\u9014\u547D\u540D\u3002" },
       validate: { type: "boolean", description: "\u662F\u5426\u5BF9\u7167\u5728\u7EBF\u8282\u70B9\u5E93\u5F3A\u6821\u9A8C\uFF0C\u9ED8\u8BA4 true\u3002" }
     },
     required: [],
@@ -25392,24 +25497,47 @@ var TOOL_SPECS = [
   },
   {
     name: "comfy_workflow_save",
-    description: "\u628A\u5DE5\u4F5C\u6D41\u5B58\u8FDB DSH \u7684\u5DE5\u4F5C\u6D41\u5E93\uFF08~/.dsh/comfy-studio/workflows\uFF09\uFF0C\u4E4B\u540E\u9762\u677F\u91CC\u80FD\u76F4\u63A5\u7528 library_id \u6253\u5F00\u4E0E\u8FD0\u884C\u3002\u5B58\u7684\u662F\u300C\u5DE5\u4F5C\u6D41\u672C\u4F53\u300D\uFF1B\u8981\u5E26\u9884\u7F6E\u53C2\u6570\u7684\u7248\u672C\uFF0C\u7528 comfy_recipe_save \u57FA\u4E8E\u5B83\u521B\u5EFA\u914D\u65B9\uFF08\u4E00\u4E2A\u5DE5\u4F5C\u6D41\u53EF\u4EE5\u6709\u591A\u4E2A\u914D\u65B9\uFF09\u3002",
+    description: "\u628A\u5DE5\u4F5C\u6D41\u5B58\u8FDB DSH \u7684\u5DE5\u4F5C\u6D41\u5E93\uFF08~/.dsh/comfy-studio/workflows\uFF09\uFF0C\u4E4B\u540E\u9762\u677F\u91CC\u80FD\u76F4\u63A5\u7528 library_id \u6253\u5F00\u4E0E\u8FD0\u884C\u3002\u5B58\u7684\u662F\u300C\u5DE5\u4F5C\u6D41\u672C\u4F53\u300D\uFF1A\u8282\u70B9\u4E0E\u8FDE\u7EBF\u4E00\u7ECF\u4FDD\u5B58\u5C31\u51BB\u7ED3\uFF0C\u53C2\u6570\u503C\u53EF\u4EE5\u6539\uFF0C\u7ED3\u6784\u4E0D\u80FD\u6539 \u2014\u2014 \u8981\u6539\u7ED3\u6784\u8BF7\u65B0\u5EFA\u4E00\u6761\uFF08\u4E0D\u4F20 id \u6216 new_copy:true\uFF09\u3002bind \u662F\u300C\u53C2\u6570\u540D \u2192 \u8282\u70B9id.\u8F93\u5165\u540D\u300D\u7684\u6620\u5C04\uFF0C\u5C5E\u4E8E\u5DE5\u4F5C\u6D41\uFF1B\u53C2\u6570\u675F\u53EA\u5E26\u53C2\u6570\u503C\u3002\u8981\u5EFA\u53C2\u6570\u675F\u7528 comfy_recipe_save\u3002\u3010\u4FDD\u5B58\u524D\u7ED9\u6BCF\u4E2A\u8282\u70B9\u5199 __ui.title\u3011\u6309\u7528\u9014\u547D\u540D\uFF08\u300C\u98CE\u683C\u5316lora\u300D\u300C\u4EBA\u7269lora\u300D\u300C\u6B63\u5411\u63D0\u793A\u8BCD\u300D\u300C\u53C2\u8003\u56FE\u300D\u2026\uFF09\uFF0C\u8FD9\u662F\u9762\u677F\u4E0E\u540E\u7EED\u8BFB\u53D6\u552F\u4E00\u80FD\u8BA4\u51FA\u8282\u70B9\u7684\u4E1C\u897F\uFF1B\u7F3A\u4E86\u5B83\uFF0C\u4EE5\u540E\u6253\u5F00\u8FD9\u5F20\u56FE\u53EA\u80FD\u770B\u5230\u4E00\u7247 class_type\u3002title \u4E0D\u53C2\u4E0E\u7ED3\u6784\u7B7E\u540D\uFF0C\u6539\u540D\u4E0D\u4F1A\u628A\u56FE\u5224\u6210\u53D8\u4F53\uFF0C\u4E5F\u4E0D\u4F1A\u5F71\u54CD\u5DF2\u6709\u914D\u65B9\u3002",
     properties: {
       name: { type: "string" },
-      workflow: { type: "object" },
-      id: { type: "string", description: "\u8986\u76D6\u5DF2\u6709\u5DE5\u4F5C\u6D41\u65F6\u7ED9 id\u3002" },
+      workflow: { type: "object", description: "API \u683C\u5F0F\u5DE5\u4F5C\u6D41\uFF08\u8282\u70B9 id \u2192 {class_type, inputs, __ui:{title,x,y}}\uFF09\u3002__ui.title \u6309\u7528\u9014\u547D\u540D\uFF0C\u6BCF\u4E2A\u8282\u70B9\u90FD\u8981\u6709\u3002" },
+      id: { type: "string", description: "\u540C\u4E00\u6761\u5DE5\u4F5C\u6D41\u91CD\u5B58\u65F6\u7ED9 id\uFF08\u53EA\u5141\u8BB8\u6539\u53C2\u6570\u503C\uFF0C\u7ED3\u6784\u53D8\u4E86\u4F1A 400\uFF09\u3002" },
       note: { type: "string" },
       tags: {
         type: "array",
         items: { type: "string" }
-      }
+      },
+      bind: { type: "object", description: '{ \u53C2\u6570\u540D: "\u8282\u70B9id.\u8F93\u5165\u540D" }\uFF1A\u53C2\u6570\u675F\u6309\u8FD9\u5F20\u8868\u628A\u53C2\u6570\u5199\u8FDB\u8282\u70B9\u3002\u4E0D\u4F20\u5219\u6CBF\u7528\u65E2\u6709\u6620\u5C04\uFF1B\u4F20 {} \u6E05\u7A7A\u3002' },
+      new_copy: { type: "boolean", description: "true \u65F6\u8DF3\u8FC7\u590D\u7528\uFF0C\u5F3A\u5236\u65B0\u5EFA\u4E00\u6761\u540C\u5F62\u6001\u6761\u76EE\uFF08\u7528\u6237\u8981\u72EC\u7ACB\u547D\u540D\u7684\u526F\u672C\u65F6\u7528\uFF09\u3002" }
     },
     required: ["name", "workflow"],
     timeoutMs: 12e4,
     outputProperties: {}
   },
   {
+    name: "comfy_workflow_bind",
+    description: '\u53EA\u6539\u4E00\u6761\u5DE5\u4F5C\u6D41\u7684 bind\uFF08\u53C2\u6570\u540D \u2192 "\u8282\u70B9id.\u8F93\u5165\u540D" \u7684\u6620\u5C04\uFF09\uFF0C\u4E0D\u52A8\u8282\u70B9\u56FE\u3001\u4E0D\u52A8\u4EFB\u4F55\u53C2\u6570\u675F\u3002\u53C2\u6570\u675F\u53EA\u5B58\u53C2\u6570\u503C\uFF0C\u843D\u70B9\u5168\u9760\u8FD9\u5F20\u8868\uFF1Abind \u5C11\u4E00\u4E2A\u952E\uFF0C\u5BF9\u5E94\u53C2\u6570\u5728\u8FD0\u884C\u65F6\u5C31\u6CA1\u6709\u843D\u70B9\uFF08\u4F1A\u88AB\u62D2\u7EDD\uFF0C\u800C\u4E0D\u662F\u9759\u9ED8\u7528\u8282\u70B9\u9ED8\u8BA4\u503C\uFF09\u3002mode=merge\uFF08\u9ED8\u8BA4\uFF09\u9010\u952E\u8986\u76D6\u3001\u672A\u63D0\u5230\u7684\u952E\u6CBF\u7528\uFF1Bmode=replace \u6574\u8868\u66FF\u6362\u3002\u6BCF\u4E2A\u76EE\u6807\u8282\u70B9\u7684 nodeId \u5FC5\u987B\u771F\u7684\u5B58\u5728\u4E8E\u8FD9\u6761\u5DE5\u4F5C\u6D41\u91CC\uFF0C\u5426\u5219 400 \u70B9\u540D\u2014\u2014\u5199\u9519 nodeId \u7684\u540E\u679C\u662F\u300C\u53C2\u6570\u770B\u7740\u6709\u3001\u8DD1\u8D77\u6765\u4E0D\u751F\u6548\u300D\u3002',
+    properties: {
+      id: { type: "string", description: "\u5DE5\u4F5C\u6D41 id\uFF08\u5E93 id / wf-<\u7B7E\u540D>\uFF09\u3002" },
+      bind: { type: "object", description: '{ \u53C2\u6570\u540D: "\u8282\u70B9id.\u8F93\u5165\u540D" }\uFF1B\u53C2\u6570\u540D\u4E0D\u80FD\u7528\u4FDD\u7559\u540D recipe / wait_seconds\u3002' },
+      mode: {
+        type: "string",
+        enum: ["merge", "replace"],
+        description: "merge\uFF08\u9ED8\u8BA4\uFF09\u9010\u952E\u8986\u76D6\uFF1Breplace \u6574\u8868\u66FF\u6362\u3002"
+      }
+    },
+    required: ["id", "bind"],
+    timeoutMs: 12e4,
+    outputProperties: {
+      id: { type: "string" },
+      bindCount: { type: "integer" },
+      added: { type: "array", items: { type: "string" } },
+      removed: { type: "array", items: { type: "string" } }
+    }
+  },
+  {
     name: "comfy_workflow_list",
-    description: "\u5217\u51FA\u5DE5\u4F5C\u6D41\uFF08\u8282\u70B9\u56FE\u672C\u4F53\uFF09\uFF1A\u6A21\u677F\uFF08\u78C1\u76D8\u4E0A\u7684\u5386\u53F2\u5DE5\u4F5C\u6D41\uFF09\u3001\u5DE5\u4F5C\u6D41\u5E93\uFF08\u7528 workflow_save \u5B58\u7684\uFF09\u3001\u4EE5\u53CA\u53EA\u5B58\u5728\u4E8E\u914D\u65B9\u91CC\u7684 base \u5DE5\u4F5C\u6D41\u3002\u6BCF\u4E2A\u5DE5\u4F5C\u6D41\u5E26 recipeCount / recipeIds \u2014\u2014 \u914D\u65B9\u662F\u5B83\u7684\u4E0B\u4E00\u7EA7\uFF1A\u57FA\u4E8E\u5B83 + \u9884\u7F6E\u53C2\u6570\uFF0C\u4E0D\u590D\u5236\u8282\u70B9\u56FE\uFF0C\u4E5F\u4E0D\u80FD\u8131\u79BB\u5B83\u5B58\u5728\u3002\u8981\u56FE\u5C31\u7528\u672C\u5DE5\u5177\uFF08\u4F20 id\uFF09\uFF0C\u8981\u53C2\u6570\u5C31\u7528 comfy_recipe_list\u3002",
+    description: "\u5217\u51FA\u5DE5\u4F5C\u6D41\uFF08\u8282\u70B9\u56FE\u672C\u4F53\uFF09\uFF1A\u6A21\u677F\uFF08\u78C1\u76D8\u4E0A\u7684\u5386\u53F2\u5DE5\u4F5C\u6D41\uFF09\u3001\u5DE5\u4F5C\u6D41\u5E93\uFF08\u7528 workflow_save \u5B58\u7684\uFF09\u3001\u4EE5\u53CA\u53EA\u5B58\u5728\u4E8E\u914D\u65B9\u91CC\u7684 base \u5DE5\u4F5C\u6D41\u3002\u6BCF\u4E2A\u5DE5\u4F5C\u6D41\u5E26 recipeCount / recipeIds \u2014\u2014 \u914D\u65B9\u662F\u5B83\u7684\u4E0B\u4E00\u7EA7\uFF1A\u57FA\u4E8E\u5B83 + \u9884\u7F6E\u53C2\u6570\uFF0C\u4E0D\u590D\u5236\u8282\u70B9\u56FE\uFF0C\u4E5F\u4E0D\u80FD\u8131\u79BB\u5B83\u5B58\u5728\u3002\u8981\u56FE\u5C31\u7528\u672C\u5DE5\u5177\uFF08\u4F20 id\uFF09\uFF0C\u8981\u53C2\u6570\u5C31\u7528 comfy_recipe_list\u3002\u8BFB\u56FE\u5148\u770B\u6BCF\u4E2A\u8282\u70B9\u7684 __ui.title\uFF1A\u90A3\u662F\u4FDD\u5B58\u65F6\u5199\u7684\u7528\u9014\u540D\uFF08\u300C\u98CE\u683C\u5316lora\u300D\u300C\u6B63\u5411\u63D0\u793A\u8BCD\u300D\u2026\uFF09\uFF0C\u6CA1\u6709 title \u624D\u9000\u56DE\u53BB\u770B class_type\u3002",
     properties: {
       source: {
         type: "string",
@@ -25442,19 +25570,41 @@ var TOOL_SPECS = [
       workflowDeleted: { type: "boolean" },
       partial: { type: "boolean" },
       recipes: { type: "object" },
-      siblingsRemaining: { type: "integer" }
+      siblingsRemaining: { type: "integer" },
+      sharedWith: { type: "array", description: "\u540C\u7B7E\u540D\u4E0B\u7684\u5176\u4ED6\u5E93\u6761\u76EE\uFF08\u5B83\u4EEC\u7684\u914D\u65B9\u4E5F\u5728\u8FD9\u6279\u91CC\uFF09" },
+      recipeNames: { type: "array", description: "\u672C\u6B21\u771F\u5220\u6389\u7684\u914D\u65B9\u540D" }
+    }
+  },
+  {
+    name: "comfy_workflow_merge",
+    description: "\u628A\u51E0\u6761\u91CD\u590D\u7684\u5DE5\u4F5C\u6D41\u5408\u5E76\u6210\u4E00\u6761\uFF1Afrom \u91CC\u7684\u5F62\u6001\u526F\u672C\uFF08equal / shape-copy\uFF09\u5E76\u5165 into\uFF0C\u6302\u5728\u526F\u672C\u4E0B\u7684\u914D\u65B9\u6539\u5F52\u5C5E\u5230 into\uFF0C\u526F\u672C\u6761\u76EE\u5220\u9664\u3002\u4EFB\u4E00\u6761\u662F\u771F\u5B9E\u53D8\u4F53\u5C31\u6574\u6279 409 \u4E14\u4E00\u4E2A\u5B57\u8282\u90FD\u4E0D\u5199\uFF08\u5148\u5168\u91CF\u6821\u9A8C\u518D\u6267\u884C\u5199\uFF09\u3002\u5408\u5E76\u53EA\u6362\u5F52\u5C5E\uFF0C\u4E0D\u5220\u4EFB\u4F55\u914D\u65B9\u3002\u9762\u677F\u4E0E\u6E05\u7406\u811A\u672C\u5171\u7528\u8FD9\u6761\u80FD\u529B\u3002",
+    properties: {
+      from: { type: "array", items: { type: "string" }, description: "\u8981\u5408\u5E76\u6389\u7684\u5DE5\u4F5C\u6D41 id \u6570\u7EC4\uFF08\u53EA\u63A5\u53D7\u4E0E into \u7B49\u4EF7\u7684\u5F62\u6001\u526F\u672C\uFF1Bid \u6765\u81EA comfy_workflow_list\uFF09\u3002" },
+      into: { type: "string", description: "\u4FDD\u7559\u7684\u5DE5\u4F5C\u6D41 id\uFF1Aname / note / tags / \u8282\u70B9\u56FE\u4E00\u5F8B\u4FDD\u6301\u539F\u6837\u3002" }
+    },
+    required: ["from", "into"],
+    timeoutMs: 12e4,
+    outputProperties: {
+      moved: { type: "array", items: { type: "object" }, description: "\u88AB\u91CD\u7ED1\u7684\u914D\u65B9\uFF1A[{recipeId, from}]" },
+      deleted: { type: "array", items: { type: "string" }, description: "\u88AB\u5408\u5E76\u6389\u7684\uFF08\u5DF2\u5220\u9664\u7684\uFF09\u5DE5\u4F5C\u6D41 id" }
     }
   },
   {
     name: "comfy_recipe_list",
-    description: "\u5217\u51FA\u914D\u65B9\u3002\u914D\u65B9 = \u300C\u67D0\u4E2A\u5DE5\u4F5C\u6D41 + \u9884\u7F6E\u53C2\u6570\u300D\u7684\u4E0B\u4E00\u7EA7\u7248\u672C\uFF0C\u4E0D\u590D\u5236\u8282\u70B9\u56FE\uFF1AbaseSig/workflowSig \u5C31\u662F\u5B83\u7684\u5DE5\u4F5C\u6D41\u7ED3\u6784\u7B7E\u540D\uFF0C\u4E0E comfy_workflow_list \u7684 signature \u5BF9\u5E94\u3002\u53EF\u6309 kind \u8FC7\u6EE4\uFF0C\u4E5F\u53EF\u7528 workflowId \u53EA\u770B\u67D0\u4E2A\u5DE5\u4F5C\u6D41\u4E0B\u9762\u7684\u914D\u65B9\u3002",
+    description: '\u5217\u51FA\u53C2\u6570\u675F\u3002\u53C2\u6570\u675F = \u300C\u67D0\u6761\u5DE5\u4F5C\u6D41 + \u4E00\u7EC4\u7ED3\u6784\u6027\u53C2\u6570\u300D\uFF1A\u4E0D\u590D\u5236\u8282\u70B9\u56FE\u3001\u4E0D\u5B58 bind\uFF1B\u540C\u4E00\u5DE5\u4F5C\u6D41\u4E0B\u53C2\u6570\u7EC4\u5408\u552F\u4E00\uFF0C\u586B\u4E00\u6837\u7684\u53C2\u6570\u5C31\u662F\u540C\u4E00\u6761\u675F\uFF08\u649E\u952E\u81EA\u52A8\u590D\u7528\uFF09\u3002\u6BCF\u6761\u56DE\u6267\u90FD\u5E26 bind\uFF08{\u53C2\u6570\u540D:"\u8282\u70B9id.\u8F93\u5165\u540D"}\uFF09\u4E0E params\uFF0C\u62FF\u5230\u5C31\u80FD\u76F4\u63A5 comfy_recipe_run\u3002name \u5BF9 id / \u540D\u79F0 / label / \u522B\u540D\u505A\u6A21\u7CCA\u5339\u914D\uFF0C\u4E00\u5F8B\u8FD4\u56DE\u96C6\u5408\uFF1Bexact:true \u65F6\u8981\u6C42\u552F\u4E00\u547D\u4E2D\u3002',
     properties: {
       kind: {
         type: "string",
         enum: ["image", "video"],
-        description: "\u53EA\u770B\u56FE\u50CF\u914D\u65B9\u6216\u89C6\u9891\u914D\u65B9\uFF0C\u9ED8\u8BA4\u4E24\u7C7B\u90FD\u5217\u3002"
+        description: "\u53EA\u770B\u56FE\u50CF\u675F\u6216\u89C6\u9891\u675F\uFF0C\u9ED8\u8BA4\u4E24\u7C7B\u90FD\u5217\u3002"
       },
-      workflowId: { type: "string", description: "\u53EA\u770B\u6302\u5728\u67D0\u4E2A\u5DE5\u4F5C\u6D41\u4E0B\u9762\u7684\u914D\u65B9\uFF1A\u4F20 wf-<\u7B7E\u540D> \u6216\u7B7E\u540D\u672C\u8EAB\u3002" }
+      name: { type: "string", description: "\u6309\u540D\u79F0\u6A21\u7CCA\u67E5\uFF08\u540C\u65F6\u5339\u914D id / \u540D\u79F0 / label / \u522B\u540D\uFF09\u3002" },
+      workflowId: { type: "string", description: "\u53EA\u770B\u6302\u5728\u67D0\u6761\u5DE5\u4F5C\u6D41\u4E0B\u7684\u675F\uFF08\u5E93 id / wf-<\u7B7E\u540D> / \u6A21\u677F id \u90FD\u8BA4\uFF09\u3002" },
+      params: { type: "object", description: "\u6309\u7ED3\u6784\u6027\u53C2\u6570\u7CBE\u786E\u7B5B\u9009\uFF1A\u53EA\u8FD4\u56DE\u53C2\u6570\u4E0E\u8FD9\u51E0\u9879\u5B8C\u5168\u76F8\u540C\u7684\u675F\u3002" },
+      exact: { type: "boolean", description: "true \u65F6\u540D\u79F0\u5FC5\u987B\u7CBE\u786E\u547D\u4E2D\u4E00\u6761\uFF0C\u591A\u547D\u4E2D\u76F4\u63A5\u62A5\u9519\u3002" },
+      pinned: { type: "boolean", description: "true \u53EA\u770B\u5DF2\u56FA\u5B9A\uFF1Bfalse \u53EA\u770B\u672A\u56FA\u5B9A\u3002" },
+      limit: { type: "integer", description: "\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u6761\uFF0C\u9ED8\u8BA4 50\u3002" },
+      offset: { type: "integer", description: "\u8DF3\u8FC7\u524D N \u6761\uFF0C\u9ED8\u8BA4 0\u3002" }
     },
     required: [],
     timeoutMs: 12e4,
@@ -25477,33 +25627,37 @@ var TOOL_SPECS = [
   },
   {
     name: "comfy_recipe_save",
-    description: "\u628A\u4E00\u4EFD\u914D\u65B9\u5B58\u8FDB\u914D\u65B9\u5E93\uFF1A\u5DE5\u4F5C\u6D41 + bind \u53C2\u6570\u6620\u5C04 + \u4EA7\u7269\u7C7B\u578B\uFF0C\u5E76\u53EF\u5E26 ui\uFF08\u8868\u5355 schema\uFF09\u3001params\uFF08\u9ED8\u8BA4\u53C2\u6570\uFF09\u4E0E label\uFF08\u663E\u793A\u540D\uFF09\u2014\u2014\u4E0D\u5E26 ui \u7684\u914D\u65B9\u5728\u521B\u4F5C\u53F0\u91CC\u6CA1\u6709\u8868\u5355\u5B9A\u4E49\uFF0C\u53EA\u80FD\u5F53\u7EAF\u5DE5\u4F5C\u6D41\u7528\u3002id \u6052\u7531 sha256(kind:name) \u524D 16 \u4F4D\u6D3E\u751F\uFF08\u540C\u540D\u540C\u7C7B\u578B\u76F4\u63A5\u8986\u76D6\uFF09\uFF1Bbind \u7684\u53C2\u6570\u540D\u4E0D\u80FD\u7528\u4FDD\u7559\u540D recipe / wait_seconds\u3002\u5FC5\u987B\u6307\u5411\u4E00\u4E2A\u5DF2\u5B58\u5728\u7684\u5DE5\u4F5C\u6D41\uFF08workflowId\uFF0C\u6216\u7528\u5185\u8054 workflow \u7B97\u51FA\u540C\u4E00\u7ED3\u6784\u7B7E\u540D\uFF09\uFF1B\u540C\u4E00\u5DE5\u4F5C\u6D41\u53EF\u4EE5\u6709\u591A\u4E2A\u914D\u65B9\u3002",
+    description: "\u4FDD\u5B58\u53C2\u6570\u675F\uFF1A\u67D0\u6761\u5DE5\u4F5C\u6D41 + \u4E00\u7EC4\u7ED3\u6784\u6027\u53C2\u6570\uFF08\u6A21\u578B/lora \u540D\u4E0E\u5F3A\u5EA6\u3001\u5C3A\u5BF8/\u753B\u5E45\u3001\u65F6\u957F\u3001\u6B65\u6570\u3001cfg\u3001sampler\uFF09\u3002\u675F\u4E0D\u5B58\u8282\u70B9\u56FE\u3001\u4E0D\u5B58 bind\uFF1A\u56FE\u4E0E bind \u90FD\u5728\u5DE5\u4F5C\u6D41\u4E0A\u3002\u552F\u4E00\u6027\uFF1A\u540C\u4E00\u5DE5\u4F5C\u6D41\u4E0B\u53C2\u6570\u7EC4\u5408\u76F8\u540C\u5C31\u662F\u540C\u4E00\u6761\u675F \u2014\u2014 \u649E\u952E\u65F6\u4E0D\u65B0\u5EFA\uFF0C\u76F4\u63A5\u8FD4\u56DE\u65E2\u6709\u90A3\u6761\uFF08matched:true\uFF09\uFF0C\u4F60\u7ED9\u7684\u65B0\u540D\u5B57\u8BB0\u8FDB\u522B\u540D\u3002prompt / negative / seed / \u53C2\u8003\u56FE\u4E0D\u662F\u7ED3\u6784\u6027\u53C2\u6570\uFF0C\u4E0D\u53C2\u4E0E\u552F\u4E00\u6027\uFF08\u8FD0\u884C\u65F6\u4E34\u65F6\u8986\u76D6\u5373\u53EF\uFF09\uFF0C\u4F5C\u4E3A\u675F\u7684\u8FD0\u884C\u65F6\u9ED8\u8BA4\u503C\u4FDD\u5B58\u3002\u53EA\u4F20 workflowId \u8868\u793A\u6302\u5230\u5DF2\u6709\u5DE5\u4F5C\u6D41\uFF1B\u540C\u65F6\u4F20 workflow \u56FE\u4F1A\u5148\u6309\u300C\u7ED3\u6784\u51BB\u7ED3\u300D\u89C4\u5219\u5B58\u6210/\u590D\u7528\u4E00\u6761\u5DE5\u4F5C\u6D41\uFF08\u7ED3\u6784\u53D8\u4E86\u4F1A\u65B0\u5EFA\uFF09\u3002",
     properties: {
       kind: {
         type: "string",
         enum: ["image", "video"],
-        description: "\u914D\u65B9\u7C7B\u578B\uFF1Aimage \u51FA\u56FE\uFF0Cvideo \u51FA\u89C6\u9891\u3002"
+        description: "\u675F\u7C7B\u578B\uFF1Aimage \u51FA\u56FE\uFF0Cvideo \u51FA\u89C6\u9891\u3002"
       },
-      name: { type: "string", description: "\u914D\u65B9\u540D\uFF0C\u4F8B\u5982 h3-turbo480\u3002" },
-      workflow: { type: "object", description: "API \u683C\u5F0F\u5DE5\u4F5C\u6D41\uFF08\u8282\u70B9 id \u2192 {class_type, inputs}\uFF09\u3002" },
-      bind: { type: "object", description: '{ \u53C2\u6570\u540D: "\u8282\u70B9id.\u8F93\u5165\u540D" }\uFF0C\u8FD0\u884C\u65F6\u6309\u53C2\u6570\u5199\u8FDB\u5BF9\u5E94\u8282\u70B9\uFF1Brecipe \u4E0E wait_seconds \u662F\u4FDD\u7559\u540D\u3002' },
-      label: { type: "string", description: "\u663E\u793A\u540D\uFF08\u521B\u4F5C\u53F0\u914D\u65B9\u5217\u8868\u91CC\u663E\u793A\u7684\u540D\u5B57\uFF09\uFF1B\u4E0D\u4F20\u5C31\u7528 name\u3002" },
-      params: { type: "object", description: "\u53C2\u6570\u9ED8\u8BA4\u503C\uFF0C\u952E\u540D\u4E0E bind \u4E00\u81F4\uFF1B\u521B\u4F5C\u53F0\u4E00\u6253\u5F00\u5C31\u586B\u8FD9\u4E9B\u503C\u3002" },
-      ui: { type: "object", description: "\u8868\u5355 schema\uFF08{version:1, fields:[...]}\uFF09\uFF0C\u4E0E POST recipe/save \u7684 ui \u540C\u5F62\u72B6\uFF1B\u975E\u6CD5 ui \u5728\u5199\u76D8\u524D\u5C31\u4EE5 400 \u5931\u8D25\u3002" },
-      output: { type: "object", description: '{type:"image"|"video"}\uFF0C\u51B3\u5B9A\u4EA7\u7269\u843D images \u8FD8\u662F videos\u3002' }
+      name: { type: "string", description: "\u675F\u540D\uFF08\u6807\u7B7E\uFF09\u3002\u649E\u952E\u65F6\u65E2\u6709\u540D\u5B57\u4F18\u5148\uFF0C\u8FD9\u91CC\u7ED9\u7684\u540D\u5B57\u8FDB aliases\u3002" },
+      params: { type: "object", description: "\u7ED3\u6784\u6027\u53C2\u6570\u3002\u952E\u540D\u5BF9\u5E94\u5DE5\u4F5C\u6D41 bind\uFF08\u5982 width/lora_strength\uFF09\uFF1B\u63D0\u793A\u8BCD\u3001\u79CD\u5B50\u3001\u53C2\u8003\u56FE\u4E5F\u53EF\u653E\u8FDB\u6765\uFF0C\u5B83\u4EEC\u4E0D\u8FDB\u552F\u4E00\u952E\u3002" },
+      workflowId: { type: "string", description: "\u6302\u5230\u54EA\u6761\u5DE5\u4F5C\u6D41\uFF08\u5E93 id / wf-<\u7B7E\u540D> / \u6A21\u677F id\uFF09\u3002\u63A8\u8350\uFF1A\u5148 comfy_workflow_save\uFF0C\u518D\u53EA\u4F20 workflowId\u3002" },
+      workflow: { type: "object", description: "\u53EF\u9009\uFF1AAPI \u683C\u5F0F\u8282\u70B9\u56FE\u3002\u4E0D\u4F20 workflowId \u65F6\u5148\u7528\u5B83\u5B58\u6210\u4E00\u6761\u5DE5\u4F5C\u6D41\uFF1B\u5DE5\u4F5C\u6D41\u7ED3\u6784\u4E00\u7ECF\u4FDD\u5B58\u4E0D\u53EF\u8986\u76D6\u3002\u540C\u6837\u7ED9\u6BCF\u4E2A\u8282\u70B9\u5E26 __ui.title \u6309\u7528\u9014\u547D\u540D\u3002" },
+      workflowName: { type: "string", description: "\u540C\u65F6\u4F20 workflow \u65F6\uFF0C\u65B0\u5EFA\u5DE5\u4F5C\u6D41\u7528\u7684\u540D\u5B57\uFF1B\u4E0D\u4F20\u5C31\u7528 label \u6216 name\u3002" },
+      bind: { type: "object", description: '\u53EF\u9009\uFF1A{ \u53C2\u6570\u540D: "\u8282\u70B9id.\u8F93\u5165\u540D" }\uFF0C\u5199\u8FDB\u5DE5\u4F5C\u6D41\uFF08\u9996\u4E2A\u675F\u5EFA\u7ACB\u6620\u5C04\u65F6\u7528\uFF09\u3002' },
+      label: { type: "string", description: "\u663E\u793A\u540D\uFF08\u9762\u677F\u91CC\u663E\u793A\u7684\u540D\u5B57\uFF09\u3002" },
+      output: { type: "object", description: '{type:"image"|"video"}\uFF1B\u4E0D\u4F20\u5C31\u6309\u5DE5\u4F5C\u6D41\u91CC\u7684\u8F93\u51FA\u8282\u70B9\u63A8\u65AD\u3002' },
+      pinned: { type: "boolean", description: "true \u56FA\u5B9A\u8FD9\u6761\u675F\uFF08\u672A\u56FA\u5B9A\u4E14 30 \u5929\u4E0D\u7528\u4F1A\u88AB\u5F52\u6863\uFF09\u3002" },
+      ui: { type: "object", description: "\u53EF\u9009\u8868\u5355 schema\uFF08{version:1, fields:[...]}\uFF09\u3002\u4E0D\u4F20\u5C31\u6309\u5DE5\u4F5C\u6D41 bind + \u53C2\u6570\u81EA\u52A8\u63A8\u5BFC\u3002" }
     },
-    required: ["kind", "name", "workflow"],
+    required: ["kind", "params"],
     timeoutMs: 12e4,
     outputProperties: {}
   },
   {
     name: "comfy_recipe_run",
-    description: "\u7528\u6237\u8981\u51FA\u56FE\u3001\u753B\u56FE\u3001\u751F\u6210\u56FE\u7247\u3001\u51FA\u7247\u3001\u751F\u6210\u89C6\u9891\u65F6\u7528\u6211\uFF08\u9996\u9009\u5165\u53E3\uFF09\u3002\u6309\u914D\u65B9\u51FA\u56FE\u6216\u51FA\u89C6\u9891\uFF1A\u628A params \u91CC\u6BCF\u4E2A\u53C2\u6570\u6309 bind \u5199\u8FDB\u5DE5\u4F5C\u6D41\u5BF9\u5E94\u8282\u70B9\u7684 inputs\uFF0C\u63D0\u4EA4 /prompt\u3001\u8F6E\u8BE2 /history\uFF0C\u518D\u7528 /view \u53D6\u56DE\u4EA7\u7269\u5B58\u5230 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>\u3002\u8FD4\u56DE taskId\u3001\u672C\u5730\u8DEF\u5F84\u3001sha256 \u4E0E /api/comfy-studio/output?id=<taskId> \u64AD\u653E\u5730\u5740\u3002\u6CE8\u610F\uFF1A\u771F\u6B63\u63D0\u4EA4\u7684\u662F\u914D\u65B9\u80CC\u540E\u7684\u90A3\u4E2A\u5DE5\u4F5C\u6D41\uFF08bind \u53EA\u662F\u628A\u53C2\u6570\u5199\u8FDB\u5B83\u7684\u8282\u70B9\uFF09\uFF1B\u8981\u4E34\u65F6\u6539\u56FE\u6216\u62FC\u65B0\u56FE\uFF0C\u7528 comfy_run\u3002",
+    description: "\u7528\u6237\u8981\u51FA\u56FE\u3001\u753B\u56FE\u3001\u751F\u6210\u56FE\u7247\u3001\u51FA\u7247\u3001\u751F\u6210\u89C6\u9891\u65F6\u7528\u6211\uFF08\u9996\u9009\u5165\u53E3\uFF09\u3002\u6309\u53C2\u6570\u675F\u51FA\u56FE\u6216\u51FA\u89C6\u9891\uFF1A\u675F\u53EA\u5E26\u53C2\u6570\uFF0C\u56FE\u4E0E bind \u53D6\u81EA\u5B83\u6240\u5C5E\u7684\u5DE5\u4F5C\u6D41\uFF1Bparams \u6309 bind \u5199\u8FDB\u8282\u70B9\uFF0C\u63D0\u4EA4 /prompt\u3001\u8F6E\u8BE2 /history\uFF0C\u518D\u7528 /view \u53D6\u56DE\u4EA7\u7269\u5B58\u5230 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>\u3002\u8FD4\u56DE taskId\u3001\u672C\u5730\u8DEF\u5F84\u3001sha256 \u4E0E /api/comfy-studio/output?id=<taskId> \u64AD\u653E\u5730\u5740\u3002recipe \u53EF\u4F20\u675F id \u6216\u675F\u540D\uFF08\u552F\u4E00\u6A21\u7CCA\u547D\u4E2D\u5373\u53EF\uFF09\u3002params \u53EA\u653E\u884C\u8FD0\u884C\u65F6\u8986\u76D6\uFF1Aprompt / negative / seed / \u53C2\u8003\u56FE / wait_seconds \u2014\u2014 \u7ED3\u6784\u6027\u53C2\u6570\uFF08\u5C3A\u5BF8\u3001lora \u5F3A\u5EA6\u3001\u65F6\u957F\u3001\u6B65\u6570\uFF09\u8981\u6539\u5C31\u65B0\u5EFA\u4E00\u6761\u675F\uFF0C\u5426\u5219\u8DD1\u51FA\u6765\u7684\u4E1C\u897F\u6CA1\u6709\u5BF9\u5E94\u7684\u675F\u3002\u8981\u4E34\u65F6\u6539\u56FE\u6216\u62FC\u65B0\u56FE\uFF0C\u7528 comfy_run\u3002\u65F6\u957F\u4E0A\u9650 17 \u79D2\uFF0817 \u79D2 = 413 \u5E27\uFF0C17.2 \u79D2\u4EE5\u4E0A\u4E0D\u63A5\u53D7\uFF09\uFF1B\u300C\u65F6\u957F\u5FC5\u987B\u5728 1 \u5230 15 \u4E4B\u95F4\u300D\u662F\u65E7\u7248\u672C\u7684\u62A5\u9519\uFF0C\u5DF2\u7ECF\u653E\u5F00\u5230 17\uFF0C\u770B\u5230\u5B83\u8BF4\u660E\u4F60\u5728\u8DDF\u65E7\u6570\u636E/\u65E7\u4F1A\u8BDD\u5BF9\u8BDD\uFF0C\u4E0D\u8981\u636E\u6B64\u628A\u955C\u5934\u964D\u5230 15 \u79D2\u3002",
     properties: {
-      recipe: { type: "string", description: "\u914D\u65B9 id\uFF1B\u4E5F\u53EF\u4EE5\u628A\u914D\u65B9\u5BF9\u8C61 JSON.stringify \u540E\u4F20\u8FDB\u6765\u3002" },
-      workflowId: { type: "string", description: "\u53EF\u9009\uFF1A\u65AD\u8A00\u8FD9\u4EFD\u914D\u65B9\u786E\u5B9E\u57FA\u4E8E\u8BE5\u5DE5\u4F5C\u6D41\uFF08wf-<\u7B7E\u540D> \u6216\u7B7E\u540D\uFF09\uFF0C\u4E0D\u5339\u914D\u76F4\u63A5\u62A5\u9519\u3002" },
-      params: { type: "object", description: "\u8981\u5199\u8FDB\u5DE5\u4F5C\u6D41\u7684\u53C2\u6570\uFF0C\u952E\u540D\u5BF9\u5E94\u914D\u65B9\u7684 bind\uFF1B\u6CA1\u4F20\u7684\u53C2\u6570\u6CBF\u7528\u5DE5\u4F5C\u6D41\u9ED8\u8BA4\u503C\u3002wait_seconds \u4E5F\u53EF\u4EE5\u653E\u5728\u8FD9\u91CC\u3002" },
-      wait_seconds: { type: "integer", description: "\u7B49\u5F85\u7ED3\u679C\u7684\u79D2\u6570\uFF0C\u9ED8\u8BA4\u56FE\u50CF 600\u3001\u89C6\u9891 1800\u3002\u53EA\u5BF9\u300C\u5DF2\u7ECF\u5728\u8DD1 / \u6392\u5728\u961F\u9996\u300D\u7684\u4EFB\u52A1\u751F\u6548\uFF1A\u524D\u9762\u8FD8\u6709\u522B\u7684\u4EFB\u52A1\u65F6\u7ACB\u5373\u8FD4\u56DE status=queued + queue_position\uFF0C\u4E0D\u5360\u7528\u4F1A\u8BDD\u7A7A\u7B49\u3002" }
+      recipe: { type: "string", description: "\u53C2\u6570\u675F\uFF1Aid \u6216\u540D\u79F0\uFF08\u540D\u79F0\u591A\u547D\u4E2D\u4F1A\u5217\u51FA\u5019\u9009\u5E76\u62A5\u9519\uFF09\uFF1B\u4E5F\u53EF\u4EE5\u628A\u675F\u5BF9\u8C61 JSON.stringify \u540E\u4F20\u8FDB\u6765\u3002" },
+      workflowId: { type: "string", description: "\u53EF\u9009\u65AD\u8A00\uFF1A\u8FD9\u6761\u675F\u5FC5\u987B\u5C5E\u4E8E\u8BE5\u5DE5\u4F5C\u6D41\uFF08\u5E93 id / wf-<\u7B7E\u540D>\uFF09\uFF0C\u4E0D\u5339\u914D\u76F4\u63A5\u62A5\u9519\u3002" },
+      params: { type: "object", description: "\u8FD0\u884C\u65F6\u8986\u76D6\uFF0C\u653E\u884C prompt / negative / seed / \u53C2\u8003\u56FE\u8DEF\u5F84 / wait_seconds / duration_seconds\u3002**duration_seconds \u53EF\u5355\u6B21\u8986\u76D6**\uFF081\u201317 \u79D2\uFF0C17 \u79D2 = 413 \u5E27\uFF09\uFF1A\u60F3\u8DD1 17 \u79D2\u5C31\u76F4\u63A5\u4F20\uFF0C\u4E0D\u5FC5\u65B0\u5EFA\u675F\uFF1B\u9047\u5230\u300C\u65F6\u957F\u300D\u76F8\u5173\u62A5\u9519\u65F6\u5148\u786E\u8BA4\u4E0A\u9650\u662F 17\uFF0C\u4E0D\u8981\u81EA\u5DF1\u964D\u5230 15\u3002\u503C\u4E3A\u672C\u5730\u56FE\u7247\u8DEF\u5F84\uFF08\u7EDD\u5BF9\u6216\u76F8\u5BF9\uFF09\u65F6\u5148\u4E0A\u4F20\u5230 ComfyUI input \u7684 dsh-ref/\uFF0C\u6587\u4EF6\u540D\u53D6\u5185\u5BB9 sha256\uFF1A\u6362\u56FE\u5FC5\u6362\u540D\uFF0C\u4E0D\u53D7\u8282\u70B9\u7F13\u5B58\u5F71\u54CD\uFF1B\u8DEF\u5F84\u5199\u9519\u6216\u843D\u4E0D\u5230 LoadImage \u69FD\u4F4D\u4F1A\u76F4\u63A5\u62A5\u9519\u3002" },
+      wait_seconds: { type: "integer", description: "\u7B49\u5F85\u7ED3\u679C\u7684\u79D2\u6570\uFF0C\u9ED8\u8BA4\u56FE\u50CF 600\u3001\u89C6\u9891 1800\u3002\u53EA\u5BF9\u300C\u5DF2\u7ECF\u5728\u8DD1 / \u6392\u5728\u961F\u9996\u300D\u7684\u4EFB\u52A1\u751F\u6548\uFF1A\u524D\u9762\u8FD8\u6709\u522B\u7684\u4EFB\u52A1\u65F6\u7ACB\u5373\u8FD4\u56DE status=queued + queue_position\uFF0C\u4E0D\u5360\u7528\u4F1A\u8BDD\u7A7A\u7B49\u3002" },
+      dry_run: { type: "boolean", description: "true \u65F6\u53EA\u505A\u9884\u68C0\uFF1A\u628A\u4F60\u7ED9\u7684 params \u6309 bind \u8BD5\u5199\u4E00\u904D\uFF0C\u62A5\u51FA\u300C\u54EA\u4E9B\u53C2\u6570\u6CA1\u6709\u843D\u70B9 / bind \u6307\u5411\u4E0D\u5B58\u5728\u7684\u8282\u70B9 / \u5DE5\u4F5C\u6D41\u5DF2\u5931\u6548\u300D\uFF0C\u4E0D\u63D0\u4EA4\u4EFB\u4F55\u4EFB\u52A1\u3002\u8C03\u53C2\u6570\u65F6\u5148\u7528\u5B83\uFF0C\u522B\u9760\u8DD1\u5B9E\u9A8C\u8BD5\u3002" }
     },
     required: ["recipe"],
     timeoutMs: 18e5,
@@ -25558,7 +25712,7 @@ function createToolSet(deps) {
 }
 
 // src/server/services/gallery-query.ts
-import { basename as basename2, extname as extname2 } from "node:path";
+import { basename as basename3, extname as extname2 } from "node:path";
 var GALLERY_MAX_LIMIT = 200;
 var GALLERY_DEFAULT_LIMIT = 60;
 var GALLERY_KINDS = ["all", "image", "video"];
@@ -25610,7 +25764,7 @@ function asRecord2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 function mediaUrlFor(row, signUrl) {
-  const name2 = basename2(String(row.filename ?? "") || String(row.absPath ?? ""));
+  const name2 = basename3(String(row.filename ?? "") || String(row.absPath ?? ""));
   const stem = name2.slice(0, name2.length - extname2(name2).length);
   const id = URL_ID_RE.test(stem) ? stem : name2;
   const encode = (value) => encodeURIComponent(value);
@@ -26244,7 +26398,20 @@ var JSON_TEXT_INPUTS = [
       loras: []
     }
   },
-  { classType: "Krea2RegionsFromIdeogram", input: "caption_json", rootKind: "object" }
+  { classType: "Krea2RegionsFromIdeogram", input: "caption_json", rootKind: "object" },
+  {
+    classType: "MiniMaxH3AttachLoRAWindowsT8",
+    input: "windows_json",
+    rootKind: "array",
+    seed: [],
+    arrayItem: {
+      name: "",
+      strength: 1,
+      start_percent: 0,
+      end_percent: 1,
+      enabled: true
+    }
+  }
 ];
 var JSON_TEXT_NAME_HINTS = [
   "regions_data",
@@ -26491,9 +26658,6 @@ var NodeSchemaCache = class {
     }
   }
 };
-
-// src/server/entry.ts
-import { Buffer as Buffer3 } from "node:buffer";
 
 // src/server/http/app.ts
 import { METHODS } from "node:http";
@@ -28099,14 +28263,11 @@ function dispatchMiddleware(group, options) {
   return async (ctx) => {
     const method = String(ctx.method ?? "GET").toUpperCase();
     const handler = group.handlers.get(method);
-    if (handler === void 0) {
-      replyJson(ctx, 405, { error: "\u53EA\u652F\u6301 " + [...group.handlers.keys()].join(" / ") });
-      return;
-    }
     const mode = options.authMode();
     const guarded = !options.publicSuffixes.has(group.suffix);
     if (guarded && mode !== "off") {
-      const claims = options.verifyTicket(headerOf(ctx.req, "x-cfs-ticket"));
+      const need = method === "GET" || method === "HEAD" ? "read" : "write";
+      const claims = options.verifyTicket(headerOf(ctx.req, "x-cfs-ticket"), need);
       if (claims === void 0) {
         if (mode !== "warn") {
           replyJson(ctx, 401, TICKET_401_BODY);
@@ -28114,6 +28275,10 @@ function dispatchMiddleware(group, options) {
         }
         options.onWarn("[comfy-studio] \u65E0\u7968\u8BF7\u6C42\uFF08authMode=warn\uFF0C\u5DF2\u653E\u884C\uFF09\uFF1A" + group.suffix);
       }
+    }
+    if (handler === void 0) {
+      replyJson(ctx, 405, { error: "\u53EA\u652F\u6301 " + [...group.handlers.keys()].join(" / ") });
+      return;
     }
     ctx.respond = false;
     try {
@@ -28522,20 +28687,6 @@ function groupByPath(routes, prefix) {
   }
   return [...byPath.values()];
 }
-function formatAllowedMethods(methods) {
-  return "\u53EA\u652F\u6301 " + methods.join(" / ");
-}
-function jsonResponse(status, body) {
-  const text = JSON.stringify(body);
-  return new Response(text, {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      "content-length": String(Buffer3.byteLength(text))
-    }
-  });
-}
 function createKoaFetchHandlers(options = {}) {
   const prefix = normalizePrefix2(options.prefix);
   const groups = groupByPath(options.routes ?? [], prefix);
@@ -28552,13 +28703,10 @@ function createKoaFetchHandlers(options = {}) {
     });
     const streaming = streamingPaths.has(group.suffix) || streamingPaths.has(group.path);
     const koaFetch = streaming ? toStreamingFetchHandler(app) : toFetchHandler(app);
-    const allowed = new Set(group.methods);
     return {
       path: group.path,
       methods: group.methods.slice(),
       fetch: async (request) => {
-        const method = String(request.method ?? "GET").toUpperCase();
-        if (!allowed.has(method)) return jsonResponse(405, { error: formatAllowedMethods(group.methods) });
         return koaFetch(request);
       }
     };
@@ -28567,7 +28715,10 @@ function createKoaFetchHandlers(options = {}) {
 
 // src/server/plugin.ts
 var SCHEMA_SQL = `-- dsh-comfy-studio storage schema v1
--- \u8BBE\u8BA1\u539F\u5219\uFF1A\u70ED\u5B57\u6BB5\u4E0E\u51B7\u5BF9\u8C61\u5206\u8868\uFF1B\u6240\u6709\u5217\u8868\u67E5\u8BE2\u6709\u7D22\u5F15\u53EF\u7528\uFF1B\u8F6F\u5220\u9664\u66FF\u4EE3\u7269\u7406\u5220\u9664\u3002
+-- \u8BBE\u8BA1\u539F\u5219\uFF1A\u70ED\u5B57\u6BB5\u4E0E\u51B7\u5BF9\u8C61\u5206\u8868\uFF1B\u6240\u6709\u5217\u8868\u67E5\u8BE2\u6709\u7D22\u5F15\u53EF\u7528\u3002
+-- \u672C\u5E93\u662F**\u6D3E\u751F\u8BFB\u6A21\u578B**\uFF1A\u6743\u5A01\u6E90\u662F ~/.dsh/comfy-studio \u4E0B\u7684 JSON \u4E0E\u6587\u4EF6\u672C\u8EAB\u3002
+-- \u5220\u9664\u7684\u8F6F\u8BED\u4E49\u5728\u6587\u4EF6\u7CFB\u7EDF\u5C42\u8868\u8FBE\uFF08outputs/.trash \u56DE\u6536\u7AD9 + runs/.tombstone \u6E05\u5355\u91CD\u653E\uFF09\uFF0C
+-- \u4E0D\u5728\u8868\u91CC\u653E deleted_* \u4E4B\u7C7B\u7684\u5217\u2014\u2014\u4EFB\u4F55\u5199\u8FDB\u8FD9\u91CC\u7684\u503C\u90FD\u4F1A\u88AB\u4E0B\u4E00\u6B21\u5168\u91CF\u8FC1\u79FB\u8986\u76D6\u56DE null\u3002
 -- \u9A71\u52A8\uFF1Anode:sqlite (SQLite 3.53.4, \u5BBF\u4E3B\u5185\u7F6E)
 
 PRAGMA journal_mode = WAL;
@@ -28641,7 +28792,6 @@ CREATE TABLE IF NOT EXISTS media (
   duration_ms  INTEGER,
   thumb_path   TEXT,
   thumb_state  INTEGER NOT NULL DEFAULT 0,
-  deleted_ms   INTEGER,
   raw          TEXT
 ) STRICT;
 
@@ -28664,22 +28814,30 @@ CREATE TABLE IF NOT EXISTS workflows (
 
 CREATE INDEX IF NOT EXISTS workflows_updated ON workflows(updated_ms DESC);
 
--- \u914D\u65B9
+-- \u53C2\u6570\u675F\uFF082026-11-24 \u91CD\u6784\u540E\uFF1A\u675F = \u67D0\u6761\u5DE5\u4F5C\u6D41 + \u4E00\u7EC4\u7ED3\u6784\u6027\u53C2\u6570\uFF09
+-- workflow_sig / base_id / bind / ui \u662F\u65E7\u300C\u914D\u65B9\u300D\u6A21\u578B\u7684\u5217\uFF0C\u4FDD\u7559\u4EE5\u517C\u5BB9\u5386\u53F2\u5E93\u5FEB\u7167\uFF1B
+-- \u65B0\u6A21\u578B\u53EA\u586B workflow_id / params / defaults / pinned / aliases\u3002
 CREATE TABLE IF NOT EXISTS recipes (
   id           TEXT PRIMARY KEY,
   kind         TEXT NOT NULL,
   name         TEXT NOT NULL,
   label        TEXT,
+  workflow_id  TEXT,
   workflow_sig TEXT,
   base_id      TEXT,
   bind         TEXT,
   params       TEXT,
+  defaults     TEXT,
+  pinned       INTEGER NOT NULL DEFAULT 0,
+  aliases      TEXT,
   ui           TEXT,
   output       TEXT,
   updated_ms   INTEGER NOT NULL,
   raw          TEXT NOT NULL
 ) STRICT;
 
+-- \u7D22\u5F15\u53EA\u7559\u5386\u53F2\u5C31\u6709\u7684\u90A3\u4E00\u6761\uFF1A\u65B0\u5217\uFF08workflow_id / name \u7EC4\u5408\uFF09\u4E0A\u7684\u7D22\u5F15\u5FC5\u987B\u5728
+-- ensureColumns \u8865\u5B8C\u5217\u4E4B\u540E\u5EFA\uFF0C\u5426\u5219\u8001\u5E93\u6267\u884C\u672C\u6587\u4EF6\u65F6\u4F1A no such column\u3002
 CREATE INDEX IF NOT EXISTS recipes_kind ON recipes(kind);
 
 -- \u4EFB\u52A1\uFF08\u66FF\u4EE3 jobs.json\uFF09
@@ -28714,7 +28872,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
   tokenize = 'unicode61'
 );
 `.trim() !== "" ? `-- dsh-comfy-studio storage schema v1
--- \u8BBE\u8BA1\u539F\u5219\uFF1A\u70ED\u5B57\u6BB5\u4E0E\u51B7\u5BF9\u8C61\u5206\u8868\uFF1B\u6240\u6709\u5217\u8868\u67E5\u8BE2\u6709\u7D22\u5F15\u53EF\u7528\uFF1B\u8F6F\u5220\u9664\u66FF\u4EE3\u7269\u7406\u5220\u9664\u3002
+-- \u8BBE\u8BA1\u539F\u5219\uFF1A\u70ED\u5B57\u6BB5\u4E0E\u51B7\u5BF9\u8C61\u5206\u8868\uFF1B\u6240\u6709\u5217\u8868\u67E5\u8BE2\u6709\u7D22\u5F15\u53EF\u7528\u3002
+-- \u672C\u5E93\u662F**\u6D3E\u751F\u8BFB\u6A21\u578B**\uFF1A\u6743\u5A01\u6E90\u662F ~/.dsh/comfy-studio \u4E0B\u7684 JSON \u4E0E\u6587\u4EF6\u672C\u8EAB\u3002
+-- \u5220\u9664\u7684\u8F6F\u8BED\u4E49\u5728\u6587\u4EF6\u7CFB\u7EDF\u5C42\u8868\u8FBE\uFF08outputs/.trash \u56DE\u6536\u7AD9 + runs/.tombstone \u6E05\u5355\u91CD\u653E\uFF09\uFF0C
+-- \u4E0D\u5728\u8868\u91CC\u653E deleted_* \u4E4B\u7C7B\u7684\u5217\u2014\u2014\u4EFB\u4F55\u5199\u8FDB\u8FD9\u91CC\u7684\u503C\u90FD\u4F1A\u88AB\u4E0B\u4E00\u6B21\u5168\u91CF\u8FC1\u79FB\u8986\u76D6\u56DE null\u3002
 -- \u9A71\u52A8\uFF1Anode:sqlite (SQLite 3.53.4, \u5BBF\u4E3B\u5185\u7F6E)
 
 PRAGMA journal_mode = WAL;
@@ -28788,7 +28949,6 @@ CREATE TABLE IF NOT EXISTS media (
   duration_ms  INTEGER,
   thumb_path   TEXT,
   thumb_state  INTEGER NOT NULL DEFAULT 0,
-  deleted_ms   INTEGER,
   raw          TEXT
 ) STRICT;
 
@@ -28811,22 +28971,30 @@ CREATE TABLE IF NOT EXISTS workflows (
 
 CREATE INDEX IF NOT EXISTS workflows_updated ON workflows(updated_ms DESC);
 
--- \u914D\u65B9
+-- \u53C2\u6570\u675F\uFF082026-11-24 \u91CD\u6784\u540E\uFF1A\u675F = \u67D0\u6761\u5DE5\u4F5C\u6D41 + \u4E00\u7EC4\u7ED3\u6784\u6027\u53C2\u6570\uFF09
+-- workflow_sig / base_id / bind / ui \u662F\u65E7\u300C\u914D\u65B9\u300D\u6A21\u578B\u7684\u5217\uFF0C\u4FDD\u7559\u4EE5\u517C\u5BB9\u5386\u53F2\u5E93\u5FEB\u7167\uFF1B
+-- \u65B0\u6A21\u578B\u53EA\u586B workflow_id / params / defaults / pinned / aliases\u3002
 CREATE TABLE IF NOT EXISTS recipes (
   id           TEXT PRIMARY KEY,
   kind         TEXT NOT NULL,
   name         TEXT NOT NULL,
   label        TEXT,
+  workflow_id  TEXT,
   workflow_sig TEXT,
   base_id      TEXT,
   bind         TEXT,
   params       TEXT,
+  defaults     TEXT,
+  pinned       INTEGER NOT NULL DEFAULT 0,
+  aliases      TEXT,
   ui           TEXT,
   output       TEXT,
   updated_ms   INTEGER NOT NULL,
   raw          TEXT NOT NULL
 ) STRICT;
 
+-- \u7D22\u5F15\u53EA\u7559\u5386\u53F2\u5C31\u6709\u7684\u90A3\u4E00\u6761\uFF1A\u65B0\u5217\uFF08workflow_id / name \u7EC4\u5408\uFF09\u4E0A\u7684\u7D22\u5F15\u5FC5\u987B\u5728
+-- ensureColumns \u8865\u5B8C\u5217\u4E4B\u540E\u5EFA\uFF0C\u5426\u5219\u8001\u5E93\u6267\u884C\u672C\u6587\u4EF6\u65F6\u4F1A no such column\u3002
 CREATE INDEX IF NOT EXISTS recipes_kind ON recipes(kind);
 
 -- \u4EFB\u52A1\uFF08\u66FF\u4EE3 jobs.json\uFF09

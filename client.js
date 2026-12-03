@@ -807,7 +807,7 @@ window.__ModuleLoader__.load({id:'dsh-comfy-studio', factory(require) {
     return TICKET_CACHE.value;
   }
 
-  async function api(method, path, body, retried) {
+  async function api(method, path, body, retried, timeoutMs) {
     const init = {method, headers: {}};
     const ticket = await panelTicket();
     if (ticket !== '') init.headers['x-cfs-ticket'] = ticket;
@@ -815,12 +815,14 @@ window.__ModuleLoader__.load({id:'dsh-comfy-studio', factory(require) {
       init.headers['content-type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
+    // 慢链路必须有上限：拉起 ComfyUI 要等网关 spawn + 冷启动，没上限时面板会一直停在「启动中…」。
+    if (timeoutMs !== undefined && timeoutMs > 0) init.signal = AbortSignal.timeout(timeoutMs);
     const response = await fetch('/api/comfy-studio/' + path, init);
     // 票据过期（TTL 12h）不该让面板"点了报缺票"直到刷新页面：清缓存、重取一次、再试一次。
     if (response.status === 401 && retried !== true) {
       TICKET_CACHE.value = '';
       TICKET_CACHE.at = 0;
-      return api(method, path, body, true);
+      return api(method, path, body, true, timeoutMs);
     }
     const text = await response.text();
     let data;
@@ -2297,8 +2299,8 @@ window.__ModuleLoader__.load({id:'dsh-comfy-studio', factory(require) {
   const H3_GRID_BASE = 5;
   const H3_GRID_STEP = 17;
   const H3_MIN_SECONDS = 1;
-  const H3_MAX_SECONDS = 15;
-  const H3_MAX_FRAMES = 362;
+  const H3_MAX_SECONDS = 17;
+  const H3_MAX_FRAMES = 413;
   const DURATION_GRID_HINT = '帧网格 1 秒 = 39 · 5 秒 = 124 · 10 秒 = 243 · 15 秒 = 362 帧（24 fps，17k+5 取整）';
 
   /** 秒 → 帧数，与 recipe-h3.js framesFor 逐字同式。 */
@@ -5941,14 +5943,20 @@ const GALLERY_LINK_LABEL = {all: '全部', linked: '已关联', unlinked: '未�
     async function startService() {
       setBusy('启动中…');
       try {
-        const data = await api('POST', 'start', {});
+        // 90 秒上限：超时只说明还没回来，不代表失败（后台可能仍在拉起）。
+        const data = await api('POST', 'start', {}, false, 90000);
         notify(data.hint || '已触发启动');
         setTimeout(() => loadStatus(true), 8000);
         setTimeout(() => loadStatus(true), 20000);
         setTimeout(() => loadStatus(true), 45000);
       } catch (error) {
-        const detail = error.hint ? ' — ' + error.hint : (Array.isArray(error.attempts) && error.attempts.length ? ' — ' + error.attempts.join('；') : '');
-        notify('启动失败：' + error.message + detail, 'err');
+        const timedOut = error && (error.name === 'TimeoutError' || /timeout|abort/i.test(String(error.message || '')));
+        if (timedOut) {
+          notify('启动请求 90 秒未返回：后台可能仍在拉起实例。先看状态；仍失败就查 comfy.log 与 gateway.log（comfy_status 的 howTo 有完整路径）。', 'err');
+        } else {
+          const detail = error.hint ? ' — ' + error.hint : (Array.isArray(error.attempts) && error.attempts.length ? ' — ' + error.attempts.join('；') : '');
+          notify('启动失败：' + error.message + detail, 'err');
+        }
         loadStatus(true);
       } finally { setBusy(''); }
     }

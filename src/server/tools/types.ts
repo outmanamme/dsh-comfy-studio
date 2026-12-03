@@ -2,8 +2,8 @@
  * 工具层的类型契约（M3-A）。
  *
  * 把三件事拆开：宿主看到的「注册定义」、注册表收到的「依赖」、每个工具真正的
- * 「执行体」。拆开的理由很实际——registry 只负责形状（16 条 schema 不重复），
- * M3-B 只负责把 16 个 run 接进 runtime，两边都能单独测试，业务逻辑也不会被
+ * 「执行体」。拆开的理由很实际——registry 只负责形状（17 条 schema 不重复），
+ * M3-B 只负责把 17 个 run 接进 runtime，两边都能单独测试，业务逻辑也不会被
  * 类型文件拖进来。
  */
 
@@ -52,7 +52,7 @@ export type ToolResult = Record<string, unknown>;
 /** 单个工具的执行体：返回值原样交给 lossless 净化，不做形状假设。 */
 export type ToolRuntime = (args: ToolArgs, exec?: ToolExec) => Promise<unknown>;
 
-/** 16 个工具名，顺序与 index.js toolSpecs() 的声明顺序一致。 */
+/** 17 个工具名，顺序与 index.js toolSet() 的声明顺序一致。 */
 export type ToolName =
   | 'comfy_status'
   | 'comfy_monitor'
@@ -64,8 +64,10 @@ export type ToolName =
   | 'comfy_run'
   | 'comfy_cancel'
   | 'comfy_workflow_save'
+  | 'comfy_workflow_bind'
   | 'comfy_workflow_list'
   | 'comfy_workflow_delete'
+  | 'comfy_workflow_merge'
   | 'comfy_recipe_list'
   | 'comfy_recipe_delete'
   | 'comfy_recipe_save'

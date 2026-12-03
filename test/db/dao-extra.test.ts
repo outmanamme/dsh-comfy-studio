@@ -48,15 +48,15 @@ function seedMedia(handle: DbHandle): void {
   const stmt = handle.db.prepare(
     `INSERT INTO media (id, prompt_id, node_id, slot_index, slot_mid, kind, source, abs_path, rel_dir,
        filename, ext, bytes, sha256, state, origin, created_ms, mtime_ms, width, height, duration_ms,
-       thumb_path, thumb_state, deleted_ms, raw)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       thumb_path, thumb_state, raw)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   );
   stmt.run('m-new', 'p-1', '9', 0, 0, 'image', 'canvas', 'C:/o/c.png', 'images',
-    'c.png', '.png', 300, null, 'ready', 'tool', 3000, 3000, 512, 512, null, null, 0, null, null);
+    'c.png', '.png', 300, null, 'ready', 'tool', 3000, 3000, 512, 512, null, null, 0, null);
   stmt.run('m-old', 'p-2', null, null, 0, 'video', 'studio', 'C:/o/b.mp4', 'videos',
-    'b.mp4', '.mp4', 100, null, 'ready', 'scan', 1000, 1000, null, null, 8000, null, 0, null, null);
+    'b.mp4', '.mp4', 100, null, 'ready', 'scan', 1000, 1000, null, null, 8000, null, 0, null);
   stmt.run('m-mid', 'p-1', '3', 1, 1, 'image', 'legacy', 'C:/o/a.png', 'images',
-    'a.png', '.png', 200, 'ab'.repeat(32), 'ready', 'submit', 2000, 2000, 256, 256, null, null, 0, null,
+    'a.png', '.png', 200, 'ab'.repeat(32), 'ready', 'submit', 2000, 2000, 256, 256, null, null, 0,
     JSON.stringify({ v: 2, id: 'm-mid' }));
 }
 

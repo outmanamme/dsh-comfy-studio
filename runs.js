@@ -226,6 +226,17 @@ export function recordSubmit(stateDir, input = {}) {
     kind: input.kind === 'image' || input.kind === 'video' ? input.kind : deriveKind(input.workflow),
     recipe,
     params,
+    // 名字三件套：队列与记录列表要显示「工作流名-配方名」，靠这三个字段回溯，
+    // 而不是只能显示一个人认不出的配方 id。
+    //   workflowName —— 提交方给的图名（画布名 / 工具 name / 配方所属名）
+    //   libraryId    —— 库条目的 id，名字被改过时仍能查回当前名
+    //   workflowSig  —— 结构签名；名字完全没有时用它到统一清单里反查工作流名
+    // 签名由调用方算好传进来：submit.js 不能 import recipes.js（后者已 import submit.js）。
+    workflowName: typeof input.workflowName === 'string' && input.workflowName.trim() !== ''
+      ? input.workflowName.trim().slice(0, 120) : null,
+    libraryId: typeof input.libraryId === 'string' && input.libraryId.trim() !== ''
+      ? input.libraryId.trim() : null,
+    workflowSig: typeof input.workflowSig === 'string' && input.workflowSig !== '' ? input.workflowSig : null,
     workflow: input.workflow !== null && typeof input.workflow === 'object' && !Array.isArray(input.workflow) ? input.workflow : {},
     nodeCount: summarized.nodeCount,
     nodes: summarized.nodes,

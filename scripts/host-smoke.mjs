@@ -45,6 +45,8 @@ const { apply, createRunTracker, issueTicket, recipeRunInput, recipeRunMeta } = 
 const { listRuns, pruneRuns, readRun, recordHistory, recordSubmit, runPath } = await import('../runs.js');
 const { STATE_DIR, discoverBase, releaseService } = await import('../comfy.js');
 const { deleteRecipe, loadRecipes, readRecipe, RECIPES_DIR } = await import('../recipes.js');
+// 过滤口径与 loadRecipes 同源：这两个脚本的「盘上条数」必须与 API 条数一致。
+const { isLoadableJsonFile } = await import('../signature.js');
 
 // 用户随时会改配方库（改名、删除、新增）：别把 id 写死。
 // 优先挑一个「ui 里有 width 上限」的图像配方，越界用例才有确定的判定值。
@@ -232,8 +234,8 @@ await check('apply 不抛错', () => {
 console.log('\n[2] 路由（connection.fetch exact Fetch 注册）');
 
 /**
- * 35 条路由的声明表（与 index.js 的 ROUTES 一一对应；M5-SSE 加 monitor/stream 得 34，
- * 本轮加 runs/prune 得 35）。
+ * 37 条路由的声明表（与 index.js 的 ROUTES 一一对应；M5-SSE 加 monitor/stream 得 34，
+ * runs/prune 得 35，配方归属加 library/attribution 得 36，合并重复工作流加 library/merge 得 37）。
  * host-smoke 显式写死这张表：断言的是「注册出来的东西」而不是「代码里的常量」，
  * 否则 ROUTES 写错时测试会跟着一起错。
  */
@@ -255,6 +257,8 @@ const EXPECTED_ROUTES = [
   ['GET', 'library'],
   ['POST', 'library'],
   ['POST', 'library/delete'],
+  ['GET', 'library/attribution'],
+  ['POST', 'library/merge'],
   ['GET', 'templates'],
   ['POST', 'template/delete'],
   ['GET', 'workflows'],
@@ -274,11 +278,11 @@ const EXPECTED_ROUTES = [
   ['POST', 'runs/prune'],
   ['GET', 'ticket'],
 ];
-await check('connection.fetch 注册了 35 条路由', () => {
-  // 35 条 ROUTES 声明按 path 合并：queue 与 library 各带 GET+POST，所以落在 33 个 path 上。
+await check('connection.fetch 注册了 37 条路由', () => {
+  // 37 条 ROUTES 声明按 path 合并：queue 与 library 各带 GET+POST，所以落在 35 个 path 上。
   const paths = new Set(collected.connectionRoutes.map((r) => r.path));
   assert.equal(collected.connectionRoutes.length, paths.size, '同一 path 不应重复注册');
-  assert.equal(paths.size, 33,
+  assert.equal(paths.size, 35,
     '实际 ' + paths.size + ' 个 path：' + [...paths].join(', '));
 });
 await check('路径、方法集逐条对齐 ROUTES 声明', () => {
@@ -395,13 +399,13 @@ await check('probe 注册在 webServer 的 /__comfy-probe，且只回三键', as
   const response = makeResponse();
   await probe.handler({ method: 'GET', url: '/__comfy-probe', headers: { 'sec-fetch-site': 'same-origin' } }, response);
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(JSON.parse(response.body), { ok: true, plugin: 'dsh-comfy-studio', routes: 35 });
+  assert.deepEqual(JSON.parse(response.body), { ok: true, plugin: 'dsh-comfy-studio', routes: 37 });
 });
 
-await check('单条 connection 注册失败不连坐：其余 32 个 path 仍注册', () => {
+await check('单条 connection 注册失败不连坐：其余 34 个 path 仍注册', () => {
   const fb = { routes: [], connection: [], tools: [], skills: [] };
   apply(makeContext({ ...fb, failConnectionPath: '/api/comfy-studio/status' }));
-  assert.equal(fb.connection.length, 32, '应注册 32 个 path（33 减去被刻意打断的那一条），实际 ' + fb.connection.length);
+  assert.equal(fb.connection.length, 34, '应注册 34 个 path（35 减去被刻意打断的那一条），实际 ' + fb.connection.length);
   assert.ok(!fb.connection.some((route) => route.path === '/api/comfy-studio/status'), '失败的那条不该在列表里');
   assert.ok(fb.routes.some((route) => route.path === '/__comfy-probe'), '探针不能被连坐');
 });
@@ -415,14 +419,14 @@ await check('协议不支持 connection 时也退回 webServer', () => {
     const ctx = makeContext({ ...fb });
     ctx.get('connection').fetch = undefined;
     apply(ctx);
-    // 回退分支按 path 合并后注册 33 个 path：35 条路由里 queue / library 各把 GET+POST 合成一条。
-    assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 33);
+    // 回退分支按 path 合并后注册 35 个 path：37 条路由里 queue / library 各把 GET+POST 合成一条。
+    assert.equal(fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/')).length, 35);
   } finally {
     if (prev === undefined) delete process.env.CFS_CONNECTION_PROBE_MS; else process.env.CFS_CONNECTION_PROBE_MS = prev;
   }
 });
 
-await check('connection 缺席时回退：35 条仍注册到 webServer', () => {
+await check('connection 缺席时回退：37 条仍注册到 webServer', () => {
   const prev = process.env.CFS_CONNECTION_PROBE_MS;
   process.env.CFS_CONNECTION_PROBE_MS = '0';
   const fb = { routes: [], connection: [], tools: [], skills: [] };
@@ -433,7 +437,7 @@ await check('connection 缺席时回退：35 条仍注册到 webServer', () => {
   }
   assert.equal(fb.connection.length, 0, '没有 connection 服务时不该往它上面注册');
   const api = fb.routes.filter((route) => route.path.startsWith('/api/comfy-studio/'));
-  assert.equal(api.length, 33, '回退路径注册了 ' + api.length + ' 个 path（35 条路由合并掉 queue/library 的重复方法）');
+  assert.equal(api.length, 35, '回退路径注册了 ' + api.length + ' 个 path（37 条路由合并掉 queue/library 的重复方法）');
   for (const route of api) {
     assert.equal(route.kind, 'exact', route.path);
     assert.equal(typeof route.handler, 'function', route.path);
@@ -458,8 +462,8 @@ await check('POST template/delete 未知 id 回 404 且不误删', async () => {
 });
 
 console.log('\n[3] 工具');
-await check('注册了 16 个工具', () => {
-  assert.equal(collected.tools.length, 16, '实际：' + collected.tools.map((tool) => tool.name).join(', '));
+await check('注册了 17 个工具', () => {
+  assert.equal(collected.tools.length, 17, '实际：' + collected.tools.map((tool) => tool.name).join(', '));
 });
 await check('工具名唯一且带完整 schema', () => {
   const names = new Set();
@@ -518,6 +522,7 @@ await check('工具名单符合技能文档', () => {
     'comfy_status',
     'comfy_workflow_delete',
     'comfy_workflow_list',
+    'comfy_workflow_merge',
     'comfy_workflow_save',
   ]);
 });
@@ -776,11 +781,12 @@ async function countHttp(fn) {
 
 const sandboxImageIds = () => (existsSync(join(RECIPES_DIR, 'image')) ? readdirSync(join(RECIPES_DIR, 'image')) : []);
 /**
- * 沙箱里某一类配方的文件名（只数 .json，与 loadRecipes 的过滤一致）。
- * 数量一律从磁盘推导：真实配方库会随用户保存配方增长，写死数量会让本套件误红。
+ * 沙箱里某一类配方的文件名（与 loadRecipes 的过滤逐字一致：.json 且不含 .bak）。
+ * 数量一律从磁盘推导：真实配方库会随用户保存配方增长，写死数量会让本套件误红；
+ * 过滤规则两处必须同一口径，否则真实库里混一个 .bak-…json 就会让「盘上数量 ≠ API 条数」。
  */
 const sandboxRecipeFiles = (kind) => (existsSync(join(RECIPES_DIR, kind))
-  ? readdirSync(join(RECIPES_DIR, kind)).filter((name) => name.endsWith('.json'))
+  ? readdirSync(join(RECIPES_DIR, kind)).filter((name) => isLoadableJsonFile(name))
   : []);
 
 await check('GET recipes 列出磁盘上全部配方：每项无 workflow、一定带 ui', async () => {

@@ -1,8 +1,8 @@
 /**
  * 装配层（src/server/entry.ts）的行为测试。
  *
- * 结构类断言用真实的 index.js ROUTES（35 条 / 33 path 是当前 ROUTES 的硬数字：M5-SSE 加 monitor/stream 得 34/32，
- * 本轮加 runs/prune 得 35/33）；
+ * 结构类断言用真实的 index.js ROUTES（37 条 / 35 path 是当前 ROUTES 的硬数字：M5-SSE 加 monitor/stream 得 34/32，
+ * 本轮加 runs/prune 得 35/33，配方归属加 library/attribution 得 36/34，合并重复工作流加 library/merge 得 37/35）；
  * 行为类断言用测试内自造路由，避免真实 handler 把测试拖进 ComfyUI / 磁盘状态。
  * 只有「公开路由 200」一条故意走真 status handler —— 它证明真 handler 能穿过 Koa 装配。
  */
@@ -48,10 +48,10 @@ function fetchAt(routes: readonly RouteRow[], options: Record<string, unknown> =
   };
 }
 
-test('真实 ROUTES 的 35 条按 path 合并成 33 条，顺序与旧 groupRoutesByPath 一致', async () => {
+test('真实 ROUTES 的 38 条按 path 合并成 36 条，顺序与旧 groupRoutesByPath 一致', async () => {
   const legacy = await loadLegacy();
   const rows = legacy.ROUTES as RouteRow[];
-  assert.equal(rows.length, 35, 'index.js 的 ROUTES 应当是 35 条');
+  assert.equal(rows.length, 38, 'index.js 的 ROUTES 应当是 38 条');
 
   // 独立算一遍旧实现的期望值：按 ROUTES 顺序首次出现建 Map，methods 按出现顺序。
   const expected = new Map<string, string[]>();
@@ -62,10 +62,10 @@ test('真实 ROUTES 的 35 条按 path 合并成 33 条，顺序与旧 groupRout
     if (!methods.includes(method)) methods.push(method);
     expected.set(path, methods);
   }
-  assert.equal(expected.size, 33, '分组后应当是 33 个 distinct path');
+  assert.equal(expected.size, 36, '分组后应当是 36 个 distinct path');
 
   const handlers = createKoaFetchHandlers({ routes: rows });
-  assert.equal(handlers.length, 33);
+  assert.equal(handlers.length, 36);
   assert.deepEqual(handlers.map((item) => item.path), [...expected.keys()], 'path 顺序必须与旧实现一致');
   for (const handler of handlers) {
     assert.deepEqual(handler.methods, expected.get(handler.path), handler.path + ' 的 methods 必须与旧实现同序');
@@ -125,10 +125,12 @@ test('显式传 verifyTicket 时按它的返回值放行 / 拒绝', async () => 
 
 test('未声明方法 405，文案与旧实现一致（真 ROUTES 的 queue：GET / POST）', async () => {
   const legacy = await loadLegacy();
-  const queue = createKoaFetchHandlers({ routes: legacy.ROUTES }).find((item) => item.path === PREFIX + '/queue');
+  // 405 现在排在鉴权之后，所以这里必须带票才看得到方法判定。
+  const queue = createKoaFetchHandlers({ routes: legacy.ROUTES, verifyTicket: () => ({ kind: 'ui' }) })
+    .find((item) => item.path === PREFIX + '/queue');
   assert.ok(queue !== undefined);
   assert.deepEqual(queue.methods, ['GET', 'POST'], 'queue 的 methods 顺序按 ROUTES 出现顺序');
-  const res = await queue.fetch(new Request(url(PREFIX + '/queue'), { method: 'DELETE' }));
+  const res = await queue.fetch(new Request(url(PREFIX + '/queue'), { method: 'DELETE', headers: { 'x-cfs-ticket': 'ok' } }));
   assert.equal(res.status, 405);
   assert.match(res.headers.get('content-type') ?? '', /^application\/json/);
   assert.equal(res.headers.get('cache-control'), 'no-store');
@@ -136,12 +138,12 @@ test('未声明方法 405，文案与旧实现一致（真 ROUTES 的 queue：GE
   assert.equal(formatAllowedMethods(['GET', 'POST']), '只支持 GET / POST');
 });
 
-test('405 优先于票据校验（与旧 toFetchDispatch 的判定顺序一致）', async () => {
+test('先验票、再判方法：无票 + 未声明方法 → 401（有意变更，见 CHANGELOG）', async () => {
   const legacy = await loadLegacy();
   const queue = createKoaFetchHandlers({ routes: legacy.ROUTES }).find((item) => item.path === PREFIX + '/queue');
   assert.ok(queue !== undefined);
   const noTicket = await queue.fetch(new Request(url(PREFIX + '/queue'), { method: 'PUT' }));
-  assert.equal(noTicket.status, 405, '方法不符先回 405，不该被 401 抢答');
+  assert.equal(noTicket.status, 401, '无票先撞鉴权：方法表不再免费暴露给未授权调用方');
 });
 
 test('POST body 完整穿过桥到达 handler', async () => {

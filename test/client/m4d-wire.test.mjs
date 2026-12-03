@@ -238,7 +238,11 @@ test('小列表不虚拟化：阈值 60 时 10 条图库/运行都走原路径�
 
 test('接线点：Page 的两处内联列表已改成调用 galleryGridNode / jobListNodes', () => {
   assert.ok(PAGE_SOURCE.includes('galleryGridNode({'), '图库列表没有接到组件');
-  assert.ok(PAGE_SOURCE.includes('perRow: GALLERY_GRID_COLUMNS'), '图库列数必须显式注入，不能在组件里猜');
+  // 2026-11-22 图库分页白屏的根因就是这里写死了列数：面板 1260px 实际 9 列，
+  // 写死 4 列会让虚拟窗口只挂 1/3 的内容、其余撑成 padding 空白。
+  // 现在列数/行高/视口由 GalleryGrid 挂载后实测，Page 只负责把 items 交出去。
+  assert.ok(!/perRow:\s*GALLERY_GRID_COLUMNS/.test(PAGE_SOURCE), '图库列数不能写死在 Page 里');
+  assert.ok(PAGE_SOURCE.includes('scrollGalleryToTop'), '翻页 / 换每页条数必须把图库滚回顶部');
   assert.ok(PAGE_SOURCE.includes('jobListNodes(rows'), '运行列表没有接到组件');
   assert.ok(!PAGE_SOURCE.includes("h('div', {key: 'ggrid', className: 'cfs-ggrid', role: 'list'}"),
     '图库的内联写法还在');

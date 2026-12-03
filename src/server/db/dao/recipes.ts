@@ -5,17 +5,23 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 /** 列表列白名单：不含 raw。 */
-const LIST_COLUMNS = 'id, kind, name, label, workflow_sig, base_id, bind, params, ui, output, updated_ms';
+const LIST_COLUMNS = 'id, kind, name, label, workflow_id, workflow_sig, base_id, bind, params, defaults, pinned, aliases, ui, output, updated_ms';
 
 export interface RecipeListItem {
   id: string;
   kind: string;
   name: string;
   label: string | null;
+  /** 参数束所属的工作流（新模型；旧配方为 null）。 */
+  workflowId: string | null;
   workflowSig: string | null;
   baseId: string | null;
   bind: unknown;
   params: unknown;
+  /** 不进唯一键的运行时默认值（prompt / seed / 参考图）。 */
+  defaults: unknown;
+  pinned: boolean;
+  aliases: unknown;
   ui: unknown;
   output: unknown;
   updatedAt: string;
@@ -27,6 +33,9 @@ export interface RecipeFull extends RecipeListItem {
 
 export interface ListRecipesOptions {
   kind?: string;
+  /** 只看挂在某条工作流下的束。 */
+  workflowId?: string;
+  pinned?: boolean;
   limit?: number;
   offset?: number;
   q?: string;
@@ -52,10 +61,14 @@ function rowToItem(row: Record<string, unknown>): RecipeListItem {
     kind: String(row.kind ?? ''),
     name: String(row.name ?? ''),
     label: (row.label as string | null) ?? null,
+    workflowId: (row.workflow_id as string | null) ?? null,
     workflowSig: (row.workflow_sig as string | null) ?? null,
     baseId: (row.base_id as string | null) ?? null,
     bind: parseJson(row.bind),
     params: parseJson(row.params),
+    defaults: parseJson(row.defaults),
+    pinned: Number(row.pinned ?? 0) === 1,
+    aliases: parseJson(row.aliases),
     ui: parseJson(row.ui),
     output: parseJson(row.output),
     updatedAt: toIso(row.updated_ms as number),
@@ -69,10 +82,12 @@ export function listRecipes(db: DatabaseSync, options: ListRecipesOptions = {}):
   const where: string[] = [];
   const params: Array<string | number> = [];
   if (options.kind) { where.push('kind = ?'); params.push(options.kind); }
+  if (options.workflowId) { where.push('workflow_id = ?'); params.push(options.workflowId); }
+  if (typeof options.pinned === 'boolean') { where.push('pinned = ?'); params.push(options.pinned ? 1 : 0); }
   if (options.q) {
     const needle = '%' + options.q.toLowerCase() + '%';
-    where.push("(lower(id) LIKE ? OR lower(name) LIKE ? OR lower(coalesce(label, '')) LIKE ?)");
-    params.push(needle, needle, needle);
+    where.push("(lower(id) LIKE ? OR lower(name) LIKE ? OR lower(coalesce(label, '')) LIKE ? OR lower(coalesce(aliases, '')) LIKE ?)");
+    params.push(needle, needle, needle, needle);
   }
 
   const whereSql = where.length > 0 ? ' WHERE ' + where.join(' AND ') : '';

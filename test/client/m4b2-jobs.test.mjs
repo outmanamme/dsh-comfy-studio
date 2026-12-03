@@ -40,6 +40,38 @@ function eq(name, args, label = '') {
   assert.deepEqual(after, before, name + (label === '' ? '' : ' / ' + label));
 }
 
+/**
+ * 输出网格的 <img> 在「缩略图破图」修复里刻意改了行为：
+ *   去掉 loading="lazy"（盒子在加载前没有固有尺寸，lazy 的可见性判定会一直不触发）、
+ *   加 decoding="async"、加 onError 回退到原图。
+ * 这是有意的契约变更，先把它归一化回旧形状再比等价性；
+ * 变更本身由下面的专项测试锁住，这里的豁免只是让护栏继续管住其余部分。
+ */
+function normalizeOutputImgContract(encoded) {
+  const walk = (node) => {
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child);
+      return;
+    }
+    if (node === null || typeof node !== 'object') return;
+    if (node.type === 'img' && node.props !== null && typeof node.props === 'object'
+      && node.props.className === 'cfs-outimg') {
+      delete node.props.decoding;
+      delete node.props.onError;
+      node.props.loading = 'lazy';
+      // 同一批修复还给 /view 加了 w=320（让 ComfyUI 回 webp 小图，原图几 MB 会画出白框）。
+      // 这是有意的契约变更，由下面那条专项测试锁住；这里只把它归一回旧形状再比等价性。
+      if (typeof node.props.src === 'string') {
+        node.props.src = node.props.src.replace(/([?&])w=\d+(&|$)/, (whole, lead, tail) => (tail === '&' ? lead : ''));
+      }
+      return;
+    }
+    for (const value of Object.values(node)) walk(value);
+  };
+  walk(encoded);
+  return encoded;
+}
+
 /** 固定时钟：把「现在」钉在本地 2026-11-21 10:00:00，跑完立刻还原。 */
 function withClock(nowMs, run) {
   mock.timers.enable({ apis: ['Date'], now: nowMs });
@@ -282,10 +314,52 @@ test('详情内容：三态外壳 / 参数表 / 工作流折叠 / 输出网格 /
   };
   for (const input of [null, undefined, {}, { phase: 'loading' }, { phase: 'error', error: '读取失败' },
     { phase: 'ready', record }, { phase: 'loading', record }, { phase: 'error', record }, record]) {
-    eq('runDetailSections', [input, view], JSON.stringify(input && input.phase ? input.phase : 'raw'));
+    const label = JSON.stringify(input && input.phase ? input.phase : 'raw');
+    const before = encodeValue(legacy.runDetailSections(input, view));
+    const after = normalizeOutputImgContract(encodeValue(jobs.runDetailSections(input, view)));
+    assert.deepEqual(after, before, 'runDetailSections / ' + label);
   }
   eq('runDetailSections', [{ phase: 'ready', record: { promptId: 'p', params: {}, nodes: [], outputs: {}, executed: [] } }, {}]);
   eq('runDetailSections', [{ phase: 'ready', record: { promptId: 'p', params: null, nodes: [], outputs: {} } }, { busy: true }]);
+});
+
+test('输出缩略图：优先本地副本 webp，缺副本回退 /view 原图，且不再懒加载', () => {
+  const view = { onPreview() {} };
+  const collectImgs = (tree) => {
+    const found = [];
+    const walk = (node) => {
+      if (Array.isArray(node)) {
+        for (const child of node) walk(child);
+        return;
+      }
+      if (node === null || typeof node !== 'object') return;
+      if (node.type === 'img') found.push(node.props);
+      for (const value of Object.values(node)) walk(value);
+    };
+    walk(tree);
+    return found;
+  };
+  const outputs = { 9: { images: [{ filename: 'krea2_compare_00001_.png', subfolder: '', type: 'output' }] } };
+
+  // 记录里带 files（插件落盘副本）→ 缩略图走 /output?id=&w=320，读本地 webp。
+  const withLocal = encodeValue(jobs.runDetailSections({ phase: 'ready', record: {
+    promptId: 'p', status: 'done', executed: ['9'], outputs,
+    files: [{ id: 'task__s9-0', nodeId: '9', index: 0, kind: 'image' }],
+  } }, view));
+  const imgs = collectImgs(withLocal);
+  assert.equal(imgs.length, 1);
+  assert.equal(imgs[0].src, '/api/comfy-studio/output?id=task__s9-0&w=320');
+  assert.equal(imgs[0].loading, undefined, '不能再用 loading=lazy：盒子没有固有尺寸时会一直不加载');
+  assert.equal(imgs[0].decoding, 'async');
+  assert.deepEqual(imgs[0].onError, { '$': 'function' }, '本地副本取不到要能回退原图');
+
+  // 老记录没有 files → 回退 ComfyUI 的 /view，但仍然带 w=320：
+  // 原图动辄几 MB，ComfyUI 采样时一张要十几秒，浏览器等不到字节只画白框。
+  const noLocal = encodeValue(jobs.runDetailSections({ phase: 'ready', record: {
+    promptId: 'p', status: 'done', executed: ['9'], outputs,
+  } }, view));
+  assert.equal(collectImgs(noLocal)[0].src,
+    '/api/comfy-studio/view?filename=krea2_compare_00001_.png&subfolder=&type=output&w=320');
 });
 
 test('jobRecordNodes：无 files 给 null 缩略图、视频/图片两种、脏 job 返回 null', () => {

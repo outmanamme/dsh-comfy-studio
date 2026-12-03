@@ -1,5 +1,5 @@
 /**
- * 16 个 comfy_* 工具的 schema 单源（M3-A）。
+ * 17 个 comfy_* 工具的 schema 单源（M3-A）。
  *
  * 下面的常量是 index.js toolSpecs() 里每条 tool({...}) 实参的值：描述、参数
  * properties、required 顺序、timeoutMs、outputProperties 一律不动。模型看到的
@@ -66,10 +66,11 @@ export const TOOL_SPECS: readonly ToolSchemaSpec[] = [
     properties: {
       sample_ms: { type: 'integer', description: '先等这么久（毫秒）再取快照，让新的 tqdm 进度行落盘；默认 0 表示立刻返回缓存快照；上限 5000。' },
       watch_hint: { type: 'boolean', description: 'true 时追加一句中文建议，例如「队列还有 2 个任务」。' },
-      prompt_id: { type: 'string', description: '传了就查这个任务的最终状态与产物（含图/视频链接）；不传则看实时快照。' }
+      prompt_id: { type: 'string', description: '传了就查这个任务的最终状态与产物（含图/视频链接）；不传则看实时快照。' },
+      wait_seconds: { type: 'integer', description: '配合 prompt_id 用：最多等这么多秒，每 2 秒查一次，任务跑完（或失败/查不到）就立刻返回。默认 0 = 只查一次。用它替代自己 sleep：在短超时的执行环境里硬等会把整段代码拖超时。' }
     },
     required: [],
-    timeoutMs: 30000,
+    timeoutMs: 900000,
     outputProperties: {
       summary: { type: 'string' },
       hint: { type: 'string' },
@@ -86,7 +87,7 @@ export const TOOL_SPECS: readonly ToolSchemaSpec[] = [
   },
   {
     name: 'comfy_start_service',
-    description: '启动本机统一 ComfyUI（8188，一套实例同时服务 Qwen 图像与 H3 视频）。流程：已在线就直接复用 → 否则直启 python main.py → 轮询到在线。',
+    description: '启动本机统一 ComfyUI（8188，一套实例同时服务 Qwen 图像与 H3 视频）。这是唯一允许的启动入口：已在线就直接复用 → 否则让 19488 网关 spawn 实例；网关没在跑会先把它拉起来。不会再直启 python main.py——那样出来的实例没有归属记录（网关接管不了、显存回收不了），ComfyUI 入口守卫也会拒绝。失败回执带 howTo：该看哪个日志、端口被外来进程占了怎么处理。',
     properties: {},
     required: [],
     timeoutMs: 30000,
@@ -129,10 +130,10 @@ export const TOOL_SPECS: readonly ToolSchemaSpec[] = [
   },
   {
     name: 'comfy_build',
-    description: "装配并校验工作流。传 workflow 直接规范化（把 \"3\" 这类引用转成 [\"3\",0]，自动补布局）；传 spec 则按 {\"nodes\":[{id,class_type,inputs}],\"links\":[{\"from\":\"3:0\",\"to\":\"5.prompt\"}]} 组装。返回校验后的 API 格式工作流与错误/提示清单。产物是「工作流」本体：要长期复用就 comfy_workflow_save，要预置参数就基于它 comfy_recipe_save。",
+    description: "装配并校验工作流。传 workflow 直接规范化（把 \"3\" 这类引用转成 [\"3\",0]，自动补布局）；传 spec 则按 {\"nodes\":[{id,class_type,inputs,ui}],\"links\":[{\"from\":\"3:0\",\"to\":\"5.prompt\"}]} 组装。返回校验后的 API 格式工作流与错误/提示清单。产物是「工作流」本体：要长期复用就 comfy_workflow_save，要预置参数就基于它 comfy_recipe_save。【节点命名是硬要求】给每个节点的 __ui.title 写这个节点在本图里的用途（如「风格化lora」「人物lora」「正向提示词」「首帧参考」「尺寸控制」），不许留空、不许照抄 class_type：同名 class_type 在一张图里常常有好几个（两条 LoraLoaderModelOnly、三四个 CLIPTextEncode），不写用途，图存下来之后人和 agent 都分不清哪个是哪个。spec 形式把同一对象放在 nodes[].ui。",
     properties: {
-      workflow: { type: 'object', description: 'API 格式工作流对象（节点 id → {class_type, inputs}）。' },
-      spec: { type: 'object', description: '简化装配描述：nodes + links。' },
+      workflow: { type: 'object', description: 'API 格式工作流对象（节点 id → {class_type, inputs, __ui}）。__ui 写 {title, x, y}：title 是节点用途名，必须每个节点都给。' },
+      spec: { type: 'object', description: '简化装配描述：nodes + links。nodes[].ui 与 workflow 的 __ui 同形（{title,x,y}），按用途命名。' },
       validate: { type: 'boolean', description: '是否对照在线节点库强校验，默认 true。' }
     },
     required: [],
@@ -165,24 +166,47 @@ export const TOOL_SPECS: readonly ToolSchemaSpec[] = [
   },
   {
     name: 'comfy_workflow_save',
-    description: '把工作流存进 DSH 的工作流库（~/.dsh/comfy-studio/workflows），之后面板里能直接用 library_id 打开与运行。存的是「工作流本体」；要带预置参数的版本，用 comfy_recipe_save 基于它创建配方（一个工作流可以有多个配方）。',
+    description: '把工作流存进 DSH 的工作流库（~/.dsh/comfy-studio/workflows），之后面板里能直接用 library_id 打开与运行。存的是「工作流本体」：节点与连线一经保存就冻结，参数值可以改，结构不能改 —— 要改结构请新建一条（不传 id 或 new_copy:true）。bind 是「参数名 → 节点id.输入名」的映射，属于工作流；参数束只带参数值。要建参数束用 comfy_recipe_save。【保存前给每个节点写 __ui.title】按用途命名（「风格化lora」「人物lora」「正向提示词」「参考图」…），这是面板与后续读取唯一能认出节点的东西；缺了它，以后打开这张图只能看到一片 class_type。title 不参与结构签名，改名不会把图判成变体，也不会影响已有配方。',
     properties: {
       name: { type: 'string' },
-      workflow: { type: 'object' },
-      id: { type: 'string', description: '覆盖已有工作流时给 id。' },
+      workflow: { type: 'object', description: 'API 格式工作流（节点 id → {class_type, inputs, __ui:{title,x,y}}）。__ui.title 按用途命名，每个节点都要有。' },
+      id: { type: 'string', description: '同一条工作流重存时给 id（只允许改参数值，结构变了会 400）。' },
       note: { type: 'string' },
       tags: {
         type: 'array',
         items: { type: 'string' }
-      }
+      },
+      bind: { type: 'object', description: '{ 参数名: "节点id.输入名" }：参数束按这张表把参数写进节点。不传则沿用既有映射；传 {} 清空。' },
+      new_copy: { type: 'boolean', description: 'true 时跳过复用，强制新建一条同形态条目（用户要独立命名的副本时用）。' }
     },
     required: ['name', 'workflow'],
     timeoutMs: 120000,
     outputProperties: {},
   },
   {
+    name: 'comfy_workflow_bind',
+    description: '只改一条工作流的 bind（参数名 → "节点id.输入名" 的映射），不动节点图、不动任何参数束。参数束只存参数值，落点全靠这张表：bind 少一个键，对应参数在运行时就没有落点（会被拒绝，而不是静默用节点默认值）。mode=merge（默认）逐键覆盖、未提到的键沿用；mode=replace 整表替换。每个目标节点的 nodeId 必须真的存在于这条工作流里，否则 400 点名——写错 nodeId 的后果是「参数看着有、跑起来不生效」。',
+    properties: {
+      id: { type: 'string', description: '工作流 id（库 id / wf-<签名>）。' },
+      bind: { type: 'object', description: '{ 参数名: "节点id.输入名" }；参数名不能用保留名 recipe / wait_seconds。' },
+      mode: {
+        type: 'string',
+        enum: ['merge', 'replace'],
+        description: 'merge（默认）逐键覆盖；replace 整表替换。'
+      }
+    },
+    required: ['id', 'bind'],
+    timeoutMs: 120000,
+    outputProperties: {
+      id: { type: 'string' },
+      bindCount: { type: 'integer' },
+      added: { type: 'array', items: { type: 'string' } },
+      removed: { type: 'array', items: { type: 'string' } }
+    },
+  },
+  {
     name: 'comfy_workflow_list',
-    description: '列出工作流（节点图本体）：模板（磁盘上的历史工作流）、工作流库（用 workflow_save 存的）、以及只存在于配方里的 base 工作流。每个工作流带 recipeCount / recipeIds —— 配方是它的下一级：基于它 + 预置参数，不复制节点图，也不能脱离它存在。要图就用本工具（传 id），要参数就用 comfy_recipe_list。',
+    description: '列出工作流（节点图本体）：模板（磁盘上的历史工作流）、工作流库（用 workflow_save 存的）、以及只存在于配方里的 base 工作流。每个工作流带 recipeCount / recipeIds —— 配方是它的下一级：基于它 + 预置参数，不复制节点图，也不能脱离它存在。要图就用本工具（传 id），要参数就用 comfy_recipe_list。读图先看每个节点的 __ui.title：那是保存时写的用途名（「风格化lora」「正向提示词」…），没有 title 才退回去看 class_type。',
     properties: {
       source: {
         type: 'string',
@@ -215,19 +239,41 @@ export const TOOL_SPECS: readonly ToolSchemaSpec[] = [
       workflowDeleted: { type: 'boolean' },
       partial: { type: 'boolean' },
       recipes: { type: 'object' },
-      siblingsRemaining: { type: 'integer' }
+      siblingsRemaining: { type: 'integer' },
+      sharedWith: { type: 'array', description: '同签名下的其他库条目（它们的配方也在这批里）' },
+      recipeNames: { type: 'array', description: '本次真删掉的配方名' }
+    },
+  },
+  {
+    name: 'comfy_workflow_merge',
+    description: '把几条重复的工作流合并成一条：from 里的形态副本（equal / shape-copy）并入 into，挂在副本下的配方改归属到 into，副本条目删除。任一条是真实变体就整批 409 且一个字节都不写（先全量校验再执行写）。合并只换归属，不删任何配方。面板与清理脚本共用这条能力。',
+    properties: {
+      from: { type: 'array', items: { type: 'string' }, description: '要合并掉的工作流 id 数组（只接受与 into 等价的形态副本；id 来自 comfy_workflow_list）。' },
+      into: { type: 'string', description: '保留的工作流 id：name / note / tags / 节点图一律保持原样。' }
+    },
+    required: ['from', 'into'],
+    timeoutMs: 120000,
+    outputProperties: {
+      moved: { type: 'array', items: { type: 'object' }, description: '被重绑的配方：[{recipeId, from}]' },
+      deleted: { type: 'array', items: { type: 'string' }, description: '被合并掉的（已删除的）工作流 id' }
     },
   },
   {
     name: 'comfy_recipe_list',
-    description: '列出配方。配方 = 「某个工作流 + 预置参数」的下一级版本，不复制节点图：baseSig/workflowSig 就是它的工作流结构签名，与 comfy_workflow_list 的 signature 对应。可按 kind 过滤，也可用 workflowId 只看某个工作流下面的配方。',
+    description: '列出参数束。参数束 = 「某条工作流 + 一组结构性参数」：不复制节点图、不存 bind；同一工作流下参数组合唯一，填一样的参数就是同一条束（撞键自动复用）。每条回执都带 bind（{参数名:"节点id.输入名"}）与 params，拿到就能直接 comfy_recipe_run。name 对 id / 名称 / label / 别名做模糊匹配，一律返回集合；exact:true 时要求唯一命中。',
     properties: {
       kind: {
         type: 'string',
         enum: ['image', 'video'],
-        description: '只看图像配方或视频配方，默认两类都列。'
+        description: '只看图像束或视频束，默认两类都列。'
       },
-      workflowId: { type: 'string', description: '只看挂在某个工作流下面的配方：传 wf-<签名> 或签名本身。' }
+      name: { type: 'string', description: '按名称模糊查（同时匹配 id / 名称 / label / 别名）。' },
+      workflowId: { type: 'string', description: '只看挂在某条工作流下的束（库 id / wf-<签名> / 模板 id 都认）。' },
+      params: { type: 'object', description: '按结构性参数精确筛选：只返回参数与这几项完全相同的束。' },
+      exact: { type: 'boolean', description: 'true 时名称必须精确命中一条，多命中直接报错。' },
+      pinned: { type: 'boolean', description: 'true 只看已固定；false 只看未固定。' },
+      limit: { type: 'integer', description: '最多返回多少条，默认 50。' },
+      offset: { type: 'integer', description: '跳过前 N 条，默认 0。' }
     },
     required: [],
     timeoutMs: 120000,
@@ -250,33 +296,37 @@ export const TOOL_SPECS: readonly ToolSchemaSpec[] = [
   },
   {
     name: 'comfy_recipe_save',
-    description: '把一份配方存进配方库：工作流 + bind 参数映射 + 产物类型，并可带 ui（表单 schema）、params（默认参数）与 label（显示名）——不带 ui 的配方在创作台里没有表单定义，只能当纯工作流用。id 恒由 sha256(kind:name) 前 16 位派生（同名同类型直接覆盖）；bind 的参数名不能用保留名 recipe / wait_seconds。必须指向一个已存在的工作流（workflowId，或用内联 workflow 算出同一结构签名）；同一工作流可以有多个配方。',
+    description: '保存参数束：某条工作流 + 一组结构性参数（模型/lora 名与强度、尺寸/画幅、时长、步数、cfg、sampler）。束不存节点图、不存 bind：图与 bind 都在工作流上。唯一性：同一工作流下参数组合相同就是同一条束 —— 撞键时不新建，直接返回既有那条（matched:true），你给的新名字记进别名。prompt / negative / seed / 参考图不是结构性参数，不参与唯一性（运行时临时覆盖即可），作为束的运行时默认值保存。只传 workflowId 表示挂到已有工作流；同时传 workflow 图会先按「结构冻结」规则存成/复用一条工作流（结构变了会新建）。',
     properties: {
       kind: {
         type: 'string',
         enum: ['image', 'video'],
-        description: '配方类型：image 出图，video 出视频。'
+        description: '束类型：image 出图，video 出视频。'
       },
-      name: { type: 'string', description: '配方名，例如 h3-turbo480。' },
-      workflow: { type: 'object', description: 'API 格式工作流（节点 id → {class_type, inputs}）。' },
-      bind: { type: 'object', description: "{ 参数名: \"节点id.输入名\" }，运行时按参数写进对应节点；recipe 与 wait_seconds 是保留名。" },
-      label: { type: 'string', description: '显示名（创作台配方列表里显示的名字）；不传就用 name。' },
-      params: { type: 'object', description: '参数默认值，键名与 bind 一致；创作台一打开就填这些值。' },
-      ui: { type: 'object', description: '表单 schema（{version:1, fields:[...]}），与 POST recipe/save 的 ui 同形状；非法 ui 在写盘前就以 400 失败。' },
-      output: { type: 'object', description: "{type:\"image\"|\"video\"}，决定产物落 images 还是 videos。" }
+      name: { type: 'string', description: '束名（标签）。撞键时既有名字优先，这里给的名字进 aliases。' },
+      params: { type: 'object', description: '结构性参数。键名对应工作流 bind（如 width/lora_strength）；提示词、种子、参考图也可放进来，它们不进唯一键。' },
+      workflowId: { type: 'string', description: '挂到哪条工作流（库 id / wf-<签名> / 模板 id）。推荐：先 comfy_workflow_save，再只传 workflowId。' },
+      workflow: { type: 'object', description: '可选：API 格式节点图。不传 workflowId 时先用它存成一条工作流；工作流结构一经保存不可覆盖。同样给每个节点带 __ui.title 按用途命名。' },
+      workflowName: { type: 'string', description: '同时传 workflow 时，新建工作流用的名字；不传就用 label 或 name。' },
+      bind: { type: 'object', description: '可选：{ 参数名: "节点id.输入名" }，写进工作流（首个束建立映射时用）。' },
+      label: { type: 'string', description: '显示名（面板里显示的名字）。' },
+      output: { type: 'object', description: '{type:"image"|"video"}；不传就按工作流里的输出节点推断。' },
+      pinned: { type: 'boolean', description: 'true 固定这条束（未固定且 30 天不用会被归档）。' },
+      ui: { type: 'object', description: '可选表单 schema（{version:1, fields:[...]}）。不传就按工作流 bind + 参数自动推导。' }
     },
-    required: ['kind', 'name', 'workflow'],
+    required: ['kind', 'params'],
     timeoutMs: 120000,
     outputProperties: {},
   },
   {
     name: 'comfy_recipe_run',
-    description: '用户要出图、画图、生成图片、出片、生成视频时用我（首选入口）。按配方出图或出视频：把 params 里每个参数按 bind 写进工作流对应节点的 inputs，提交 /prompt、轮询 /history，再用 /view 取回产物存到 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>。返回 taskId、本地路径、sha256 与 /api/comfy-studio/output?id=<taskId> 播放地址。注意：真正提交的是配方背后的那个工作流（bind 只是把参数写进它的节点）；要临时改图或拼新图，用 comfy_run。',
+    description: '用户要出图、画图、生成图片、出片、生成视频时用我（首选入口）。按参数束出图或出视频：束只带参数，图与 bind 取自它所属的工作流；params 按 bind 写进节点，提交 /prompt、轮询 /history，再用 /view 取回产物存到 ~/.dsh/comfy-studio/outputs/{images,videos}/<taskId>.<ext>。返回 taskId、本地路径、sha256 与 /api/comfy-studio/output?id=<taskId> 播放地址。recipe 可传束 id 或束名（唯一模糊命中即可）。params 只放行运行时覆盖：prompt / negative / seed / 参考图 / wait_seconds —— 结构性参数（尺寸、lora 强度、时长、步数）要改就新建一条束，否则跑出来的东西没有对应的束。要临时改图或拼新图，用 comfy_run。时长上限 17 秒（17 秒 = 413 帧，17.2 秒以上不接受）；「时长必须在 1 到 15 之间」是旧版本的报错，已经放开到 17，看到它说明你在跟旧数据/旧会话对话，不要据此把镜头降到 15 秒。',
     properties: {
-      recipe: { type: 'string', description: '配方 id；也可以把配方对象 JSON.stringify 后传进来。' },
-      workflowId: { type: 'string', description: '可选：断言这份配方确实基于该工作流（wf-<签名> 或签名），不匹配直接报错。' },
-      params: { type: 'object', description: '要写进工作流的参数，键名对应配方的 bind；没传的参数沿用工作流默认值。wait_seconds 也可以放在这里。' },
-      wait_seconds: { type: 'integer', description: '等待结果的秒数，默认图像 600、视频 1800。只对「已经在跑 / 排在队首」的任务生效：前面还有别的任务时立即返回 status=queued + queue_position，不占用会话空等。' }
+      recipe: { type: 'string', description: '参数束：id 或名称（名称多命中会列出候选并报错）；也可以把束对象 JSON.stringify 后传进来。' },
+      workflowId: { type: 'string', description: '可选断言：这条束必须属于该工作流（库 id / wf-<签名>），不匹配直接报错。' },
+      params: { type: 'object', description: '运行时覆盖，放行 prompt / negative / seed / 参考图路径 / wait_seconds / duration_seconds。**duration_seconds 可单次覆盖**（1–17 秒，17 秒 = 413 帧）：想跑 17 秒就直接传，不必新建束；遇到「时长」相关报错时先确认上限是 17，不要自己降到 15。值为本地图片路径（绝对或相对）时先上传到 ComfyUI input 的 dsh-ref/，文件名取内容 sha256：换图必换名，不受节点缓存影响；路径写错或落不到 LoadImage 槽位会直接报错。' },
+      wait_seconds: { type: 'integer', description: '等待结果的秒数，默认图像 600、视频 1800。只对「已经在跑 / 排在队首」的任务生效：前面还有别的任务时立即返回 status=queued + queue_position，不占用会话空等。' },
+      dry_run: { type: 'boolean', description: 'true 时只做预检：把你给的 params 按 bind 试写一遍，报出「哪些参数没有落点 / bind 指向不存在的节点 / 工作流已失效」，不提交任何任务。调参数时先用它，别靠跑实验试。' }
     },
     required: ['recipe'],
     timeoutMs: 1800000,
@@ -316,7 +366,7 @@ function buildOutput(spec: ToolSchemaSpec): RegisteredTool['output'] {
 }
 
 /**
- * 注册表出口：16 条 schema + 注入的 runtime。
+ * 注册表出口：18 条 schema + 注入的 runtime。
  *
  * 缺执行体时在构建阶段就指名报错，而不是等到某次工具调用才发现——一半工具静默
  * 注册成功、调用时报 "run is not a function"，排查成本高得多。

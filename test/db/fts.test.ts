@@ -36,8 +36,8 @@ function withDb<T>(fn: (handle: DbHandle) => T): T {
 const INSERT_MEDIA = `
   INSERT INTO media (id, prompt_id, node_id, slot_index, slot_mid, kind, source, abs_path, rel_dir,
     filename, ext, bytes, sha256, state, origin, created_ms, mtime_ms, width, height, duration_ms,
-    thumb_path, thumb_state, deleted_ms, raw)
-  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+    thumb_path, thumb_state, raw)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
 
 interface SeedRow {
   id: string;
@@ -58,7 +58,7 @@ function seed(handle: DbHandle, rows: SeedRow[]): void {
       row.id, row.promptId, null, null, 0, row.kind, 'studio', 'C:/o/' + row.filename, row.relDir,
       row.filename, '.png', 100, null, 'ready', 'scan',
       Math.round(row.createdMs), Math.round(row.createdMs),
-      row.width ?? null, row.height ?? null, null, null, 0, null, null,
+      row.width ?? null, row.height ?? null, null, null, 0, null,
     );
   }
 }

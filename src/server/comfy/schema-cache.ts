@@ -38,6 +38,15 @@ export const JSON_TEXT_INPUTS: ReadonlyArray<{
     },
   },
   { classType: 'Krea2RegionsFromIdeogram', input: 'caption_json', rootKind: 'object' },
+  {
+    classType: 'MiniMaxH3AttachLoRAWindowsT8',
+    input: 'windows_json',
+    rootKind: 'array',
+    seed: [],
+    arrayItem: {
+      name: '', strength: 1, start_percent: 0, end_percent: 1, enabled: true,
+    },
+  },
 ];
 
 /** 名字兜底档：命中时按 'auto' 处理，只有当前值真能解析成对象/数组才上树。 */
